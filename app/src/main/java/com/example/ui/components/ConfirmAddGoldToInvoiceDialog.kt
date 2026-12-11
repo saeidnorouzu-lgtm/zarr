@@ -335,10 +335,11 @@ fun ConfirmAddGoldToInvoiceDialog(
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    AsyncImage(
-                                        model = resolvedImageUri,
+                                    ProductThumbnailImage(
+                                        imageRef = resolvedImageUri,
                                         contentDescription = "عکس قطعه طلا",
                                         contentScale = ContentScale.Crop,
+                                        preferThumbnail = true,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                     // نشان ذره‌بین روی تصویر
@@ -833,8 +834,23 @@ fun ConfirmAddGoldToInvoiceDialog(
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
+                                    val viewerContext = androidx.compose.ui.platform.LocalContext.current
+                                    val resolvedOriginalFile = remember(resolvedImageUri) {
+                                        com.example.data.util.ProductImageStorage.resolveOriginalFile(viewerContext, resolvedImageUri)
+                                    }
+                                    val fullImageModel = remember(resolvedOriginalFile) {
+                                        resolvedOriginalFile?.let { file ->
+                                            val key = "${file.absolutePath}_${file.length()}_${file.lastModified()}"
+                                            coil.request.ImageRequest.Builder(viewerContext)
+                                                .data(file)
+                                                .memoryCacheKey(key)
+                                                .diskCacheKey(key)
+                                                .crossfade(true)
+                                                .build()
+                                        }
+                                    }
                                     AsyncImage(
-                                        model = resolvedImageUri,
+                                        model = fullImageModel,
                                         contentDescription = "تصویر بزرگ قطعه طلا",
                                         contentScale = ContentScale.Fit,
                                         modifier = Modifier

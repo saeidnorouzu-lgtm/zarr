@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,20 +20,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.SettingsBackupRestore
@@ -44,11 +47,15 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,17 +74,21 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.data.backup.DataBackupManager
+import com.example.data.backup.ZipBackupManager
 import com.example.data.db.CustomerEntity
 import com.example.data.db.SalesInvoiceEntity
 import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.LocalAppColors
 import com.example.ui.viewmodel.GoldCalculatorViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * دیالوگ جامع و شیک پشتیبان‌گیری و بازیابی اطلاعات
- * پشتیبان‌گیری یکپارچه از فاکتورها، مشتریان، اعتبارات، انبار، ذوب، چک‌ها، هشدارها و تنظیمات فروشگاه در یک فایل JSON
+ * دیالوگ جامع پشتیبان‌گیری و بازیابی اطلاعات زرنگار:
+ * - تهیه فایل پشتیبان یکپارچه ZIP شامل backup.json، manifest.json (با SHA-256) و تصاویر کالاهای انبار
+ * - بازیابی امن از هر دو فرمت ZIP جدید و JSON قدیمی با Staging، اعتبارسنجی کامل و نمایش پیشرفت
+ * - نمایش تعداد تصاویر یکتا، حجم تقریبی، هشدار کمبود فضای ذخیره‌سازی و امکان لغو امن عملیات
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -114,75 +125,155 @@ fun UnifiedBackupRestoreModalDialog(
             hasSettingsData
     }
 
+    var backupEstimate by remember { mutableStateOf<ZipBackupManager.BackupEstimate?>(null) }
     var isProcessing by remember { mutableStateOf(false) }
+    var progressState by remember { mutableStateOf<ZipBackupManager.BackupProgress?>(null) }
+    var activeJob by remember { mutableStateOf<Job?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
-    // اطلاعات فایل انتخاب شده جهت بازیابی
-    var parsedBackupPayload by remember { mutableStateOf<DataBackupManager.BackupPayload?>(null) }
+    // اطلاعات فایل انتخاب‌شده جهت بازیابی (ZIP جدید یا JSON قدیمی)
+    var inspectedBackup by remember { mutableStateOf<ZipBackupManager.InspectedBackup?>(null) }
     var replaceExistingData by remember { mutableStateOf(false) } // پیش‌فرض: ادغام (Merge)
     var parseError by remember { mutableStateOf<String?>(null) }
 
-    // موقت برای ذخیره مستقیم
-    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(allInventory.size, allInvoices.size, allCredits.size) {
+        backupEstimate = runCatching { viewModel.estimateCurrentBackup() }.getOrNull()
+    }
 
-    // Launcher برای ذخیره مستقیم فایل در حافظه (SAF CreateDocument)
-    val createDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null && pendingExportJson != null) {
-            val success = DataBackupManager.writeBackupToUri(context, uri, pendingExportJson!!)
-            if (success) {
-                Toast.makeText(context, "فایل پشتیبان با موفقیت در دستگاه ذخیره شد", Toast.LENGTH_LONG).show()
-                statusMessage = "فایل پشتیبان با موفقیت ذخیره شد."
-            } else {
-                Toast.makeText(context, "خطا در نوشتن فایل در حافظه", Toast.LENGTH_SHORT).show()
-            }
-            pendingExportJson = null
+    // پاکسازی Staging در صورت بستن دیالوگ بدون انجام بازیابی
+    DisposableEffect(Unit) {
+        onDispose {
+            activeJob?.cancel()
+            (inspectedBackup as? ZipBackupManager.InspectedBackup.ZipBackup)?.cleanupStaging()
         }
     }
 
-    // Launcher برای انتخاب و باز کردن فایل پشتیبان (SAF OpenDocument)
+    fun clearPreviousInspected() {
+        (inspectedBackup as? ZipBackupManager.InspectedBackup.ZipBackup)?.cleanupStaging()
+        inspectedBackup = null
+    }
+
+    fun cancelActiveOperation() {
+        activeJob?.cancel()
+        activeJob = null
+        isProcessing = false
+        progressState = null
+        statusMessage = "عملیات به‌صورت امن لغو شد و داده‌های فعلی بدون تغییر باقی ماندند."
+    }
+
+    // Launcher برای ذخیره مستقیم فایل ZIP در حافظه (SAF CreateDocument)
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        activeJob?.cancel()
+        statusMessage = null
+        isProcessing = true
+        progressState = ZipBackupManager.BackupProgress("در حال آماده‌سازی Snapshot پشتیبان...", 5)
+
+        activeJob = scope.launch {
+            var tempZipFile: java.io.File? = null
+            try {
+                val dataBundle = viewModel.getAllDataForBackup()
+                if (!hasBackupableData(dataBundle)) {
+                    Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val result = viewModel.exportZipBackupToFile(
+                    onProgress = { p ->
+                        progressState = p.copy(percent = (p.percent * 85) / 100)
+                    }
+                )
+                tempZipFile = result.zipFile
+                val copied = ZipBackupManager.streamFileToUri(
+                    context = context,
+                    sourceFile = result.zipFile,
+                    destUri = uri,
+                    onProgress = { p ->
+                        val mapped = 85 + (p.percent * 15) / 100
+                        progressState = p.copy(percent = mapped.coerceIn(85, 100))
+                    }
+                )
+                if (copied) {
+                    val imgInfo = if (result.manifest.images.isNotEmpty()) {
+                        " همراه با ${PersianFormatters.toPersianDigits(result.manifest.images.size.toString())} تصویر"
+                    } else ""
+                    val msg = "فایل پشتیبان ZIP$imgInfo (${ZipBackupManager.formatBytesPersian(result.totalZipBytes)}) با موفقیت ذخیره شد."
+                    statusMessage = msg
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                } else {
+                    statusMessage = "خطا در نوشتن فایل پشتیبان در مسیر انتخابی."
+                    Toast.makeText(context, statusMessage, Toast.LENGTH_SHORT).show()
+                }
+            } catch (_: CancellationException) {
+                statusMessage = "تهیه فایل پشتیبان به‌صورت امن لغو شد."
+            } catch (ex: Exception) {
+                val err = ex.localizedMessage ?: "خطا در تهیه فایل پشتیبان ZIP"
+                statusMessage = err
+                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+            } finally {
+                runCatching { tempZipFile?.delete() }
+                isProcessing = false
+                progressState = null
+                activeJob = null
+            }
+        }
+    }
+
+    // Launcher برای انتخاب و باز کردن فایل پشتیبان (ZIP یا JSON قدیمی)
     val openDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            isProcessing = true
-            parseError = null
-            parsedBackupPayload = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        activeJob?.cancel()
+        clearPreviousInspected()
+        isProcessing = true
+        parseError = null
+        statusMessage = null
+        progressState = ZipBackupManager.BackupProgress("در حال خواندن و بررسی صحت فایل پشتیبان...", 10)
 
-            scope.launch {
-                val jsonString = DataBackupManager.readBackupFromUri(context, uri)
-                if (jsonString.isNullOrBlank()) {
-                    parseError = "امکان خواندن محتوای فایل انتخابی وجود ندارد."
-                    isProcessing = false
-                    return@launch
-                }
-
-                val parseResult = DataBackupManager.parseBackupJson(jsonString)
-                parseResult.onSuccess { payload ->
-                    parsedBackupPayload = payload
+        activeJob = scope.launch {
+            try {
+                val inspectResult = ZipBackupManager.inspectBackupUri(
+                    context = context,
+                    uri = uri,
+                    onProgress = { p -> progressState = p }
+                )
+                inspectResult.onSuccess { inspected ->
+                    inspectedBackup = inspected
                     parseError = null
                 }.onFailure { ex ->
-                    parseError = ex.localizedMessage ?: "فرمت فایل پشتیبان معتبر نیست."
-                    parsedBackupPayload = null
+                    if (ex is CancellationException) throw ex
+                    parseError = ex.localizedMessage ?: "فرمت یا صحت فایل پشتیبان معتبر نیست."
+                    inspectedBackup = null
                 }
+            } catch (_: CancellationException) {
+                statusMessage = "بررسی فایل پشتیبان لغو شد."
+            } finally {
                 isProcessing = false
+                progressState = null
+                activeJob = null
             }
         }
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (!isProcessing) {
+                clearPreviousInspected()
+                onDismiss()
+            }
+        },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
-            dismissOnBackPress = true,
-            dismissOnClickOutside = true
+            dismissOnBackPress = !isProcessing,
+            dismissOnClickOutside = !isProcessing
         )
     ) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.95f)
-                .fillMaxHeight(0.90f)
+                .fillMaxHeight(0.92f)
                 .clip(RoundedCornerShape(22.dp))
                 .border(1.dp, colors.cardBorder, RoundedCornerShape(22.dp)),
             color = colors.cardElevated,
@@ -200,7 +291,13 @@ fun UnifiedBackupRestoreModalDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
-                        onClick = onDismiss,
+                        onClick = {
+                            if (!isProcessing) {
+                                clearPreviousInspected()
+                                onDismiss()
+                            }
+                        },
+                        enabled = !isProcessing,
                         modifier = Modifier
                             .size(36.dp)
                             .clip(CircleShape)
@@ -220,13 +317,13 @@ fun UnifiedBackupRestoreModalDialog(
                     ) {
                         Column(horizontalAlignment = Alignment.End) {
                             Text(
-                                text = "پشتیبان‌گیری و بازیابی",
+                                text = "پشتیبان‌گیری و بازیابی جامع",
                                 color = colors.textPrimary,
                                 fontSize = 16.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "پشتیبان جامع انبار، فاکتور، مشتری، چک و ذوب",
+                                text = "بسته ZIP شامل کل داده‌ها و تصاویر انبار",
                                 color = GoldPrimary,
                                 fontSize = 11.sp
                             )
@@ -254,6 +351,111 @@ fun UnifiedBackupRestoreModalDialog(
                     modifier = Modifier.padding(vertical = 12.dp)
                 )
 
+                // کارت پیشرفت عملیات با دکمه لغو امن
+                if (isProcessing && progressState != null) {
+                    val prog = progressState!!
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(GoldPrimary.copy(alpha = 0.12f))
+                            .border(1.dp, GoldPrimary.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${PersianFormatters.toPersianDigits(prog.percent.toString())}٪",
+                                color = GoldPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = prog.stage,
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { (prog.percent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = GoldPrimary,
+                            trackColor = colors.cardBorder
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = { cancelActiveOperation() },
+                                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.7f)),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .testTag("backup_cancel_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Cancel,
+                                    contentDescription = "لغو عملیات",
+                                    tint = Color(0xFFEF4444),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.size(4.dp))
+                                Text(
+                                    text = "لغو امن عملیات",
+                                    color = Color(0xFFEF4444),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            if (prog.totalCount > 0) {
+                                Text(
+                                    text = "${PersianFormatters.toPersianDigits(prog.processedCount.toString())} از ${PersianFormatters.toPersianDigits(prog.totalCount.toString())}",
+                                    color = colors.textSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // پیام وضعیت عملیات قبلی
+                if (!statusMessage.isNullOrBlank() && !isProcessing) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF10B981).copy(alpha = 0.14f))
+                            .border(1.dp, Color(0xFF10B981).copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = Color(0xFF10B981),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = statusMessage!!,
+                            color = colors.textPrimary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                }
+
                 // محتوای اسکرول‌پذیر
                 Column(
                     modifier = Modifier
@@ -261,7 +463,7 @@ fun UnifiedBackupRestoreModalDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    // کارت آمار وضعیت فعلی پایگاه داده
+                    // کارت آمار وضعیت فعلی پایگاه داده و تصاویر
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -287,9 +489,9 @@ fun UnifiedBackupRestoreModalDialog(
                                             .background(Color(0xFF10B981))
                                     )
                                     Text(
-                                        text = "پایگاه داده آفلاین فعال",
+                                        text = "ذخیره‌سازی ۱۰۰٪ محلی و آفلاین",
                                         color = colors.textSecondary,
-                                        fontSize = 11.5.sp
+                                        fontSize = 11.sp
                                     )
                                 }
                                 Text(
@@ -309,7 +511,6 @@ fun UnifiedBackupRestoreModalDialog(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                // فاکتورها
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
@@ -328,13 +529,9 @@ fun UnifiedBackupRestoreModalDialog(
                                             modifier = Modifier.size(20.dp)
                                         )
                                         Column {
+                                            Text("کل فاکتورها", color = colors.textSecondary, fontSize = 10.5.sp)
                                             Text(
-                                                text = "کل فاکتورها",
-                                                color = colors.textSecondary,
-                                                fontSize = 10.5.sp
-                                            )
-                                            Text(
-                                                text = "${PersianFormatters.toPersianDigits(allInvoices.size.toString())} عدد",
+                                                "${PersianFormatters.toPersianDigits(allInvoices.size.toString())} عدد",
                                                 color = colors.textPrimary,
                                                 fontSize = 13.5.sp,
                                                 fontWeight = FontWeight.Bold
@@ -343,7 +540,6 @@ fun UnifiedBackupRestoreModalDialog(
                                     }
                                 }
 
-                                // مشتریان
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
@@ -362,13 +558,9 @@ fun UnifiedBackupRestoreModalDialog(
                                             modifier = Modifier.size(20.dp)
                                         )
                                         Column {
+                                            Text("دفترچه مشتریان", color = colors.textSecondary, fontSize = 10.5.sp)
                                             Text(
-                                                text = "دفترچه مشتریان",
-                                                color = colors.textSecondary,
-                                                fontSize = 10.5.sp
-                                            )
-                                            Text(
-                                                text = "${PersianFormatters.toPersianDigits(allCustomers.size.toString())} نفر",
+                                                "${PersianFormatters.toPersianDigits(allCustomers.size.toString())} نفر",
                                                 color = colors.textPrimary,
                                                 fontSize = 13.5.sp,
                                                 fontWeight = FontWeight.Bold
@@ -377,11 +569,11 @@ fun UnifiedBackupRestoreModalDialog(
                                     }
                                 }
                             }
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                // انبار طلا
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
@@ -400,13 +592,9 @@ fun UnifiedBackupRestoreModalDialog(
                                             modifier = Modifier.size(20.dp)
                                         )
                                         Column {
+                                            Text("پارت‌های انبار", color = colors.textSecondary, fontSize = 10.5.sp)
                                             Text(
-                                                text = "پارت‌های انبار",
-                                                color = colors.textSecondary,
-                                                fontSize = 10.5.sp
-                                            )
-                                            Text(
-                                                text = "${PersianFormatters.toPersianDigits(allInventory.size.toString())} قلم",
+                                                "${PersianFormatters.toPersianDigits(allInventory.size.toString())} قلم",
                                                 color = colors.textPrimary,
                                                 fontSize = 13.5.sp,
                                                 fontWeight = FontWeight.Bold
@@ -415,7 +603,6 @@ fun UnifiedBackupRestoreModalDialog(
                                     }
                                 }
 
-                                // چک‌ها
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
@@ -434,18 +621,77 @@ fun UnifiedBackupRestoreModalDialog(
                                             modifier = Modifier.size(20.dp)
                                         )
                                         Column {
+                                            Text("چک‌های ثبت‌شده", color = colors.textSecondary, fontSize = 10.5.sp)
                                             Text(
-                                                text = "چک‌های ثبت‌شده",
-                                                color = colors.textSecondary,
-                                                fontSize = 10.5.sp
-                                            )
-                                            Text(
-                                                text = "${PersianFormatters.toPersianDigits(allCheques.size.toString())} فقره",
+                                                "${PersianFormatters.toPersianDigits(allCheques.size.toString())} فقره",
                                                 color = colors.textPrimary,
                                                 fontSize = 13.5.sp,
                                                 fontWeight = FontWeight.Bold
                                             )
                                         }
+                                    }
+                                }
+                            }
+
+                            // نمایش تعداد تصاویر یکتا و حجم تقریبی پشتیبان ZIP
+                            backupEstimate?.let { est ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(GoldPrimary.copy(alpha = 0.08f))
+                                        .border(0.8.dp, GoldPrimary.copy(alpha = 0.3f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PhotoLibrary,
+                                            contentDescription = null,
+                                            tint = GoldPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "تصاویر یکتا: ${PersianFormatters.toPersianDigits(est.uniqueImagesCount.toString())} فایل",
+                                            color = colors.textPrimary,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    Text(
+                                        text = "حجم تقریبی: ${ZipBackupManager.formatBytesPersian(est.estimatedTotalBytes)}",
+                                        color = GoldPrimary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+
+                                if (!est.hasEnoughSpace) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xFFEF4444).copy(alpha = 0.14f))
+                                            .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                            .padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.WarningAmber,
+                                            contentDescription = null,
+                                            tint = Color(0xFFEF4444),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "هشدار کمبود فضا: فضای آزاد دستگاه (${ZipBackupManager.formatBytesPersian(est.availableStorageBytes)}) ممکن است برای ساخت فایل پشتیبان کافی نباشد.",
+                                            color = Color(0xFFEF4444),
+                                            fontSize = 11.sp
+                                        )
                                     }
                                 }
                             }
@@ -473,7 +719,7 @@ fun UnifiedBackupRestoreModalDialog(
                     }
 
                     // ==========================================
-                    // بخش ۱: تهیه و خروجی فایل پشتیبان
+                    // بخش ۱: تهیه و خروجی فایل پشتیبان ZIP
                     // ==========================================
                     Column(
                         modifier = Modifier
@@ -496,14 +742,14 @@ fun UnifiedBackupRestoreModalDialog(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    Icons.Default.SaveAlt,
+                                    Icons.Default.FolderZip,
                                     contentDescription = null,
                                     tint = GoldPrimary,
                                     modifier = Modifier.size(17.dp)
                                 )
                             }
                             Text(
-                                text = "۱. تهیه فایل پشتیبان (خروجی جامع)",
+                                text = "۱. تهیه فایل پشتیبان جامع (ZIP)",
                                 color = colors.textPrimary,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Bold
@@ -511,7 +757,7 @@ fun UnifiedBackupRestoreModalDialog(
                         }
 
                         Text(
-                            text = "تمام فاکتورها، مشتریان، اعتبارات خرید، موجودی و پارت‌های انبار، اسناد ذوب و ری‌گیری، چک‌ها، هشدارهای قیمت و تنظیمات فروشگاه و چاپ لیبل در یک فایل واحد با فرمت استاندارد زرنگر (JSON) ذخیره می‌شوند.",
+                            text = "تمام فاکتورها، مشتریان، اعتبارات، انبار، ذوب، چک‌ها، هشدارها، تنظیمات فروشگاه و تصاویر اصلی کالاها (بدون تکرار فایل‌های مشترک و همراه با کد اعتبارسنجی SHA-256) در یک فایل استاندارد ZIP ذخیره می‌شوند.",
                             color = colors.textSecondary,
                             fontSize = 11.5.sp,
                             lineHeight = 18.sp
@@ -521,32 +767,40 @@ fun UnifiedBackupRestoreModalDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            // دکمه اشتراک‌گذاری و ارسال فایل پشتیبان
+                            // دکمه اشتراک‌گذاری و ارسال فایل پشتیبان ZIP
                             Button(
                                 onClick = {
-                                    scope.launch {
-                                        isProcessing = true
-                                        val dataBundle = viewModel.getAllDataForBackup()
-                                        if (!hasBackupableData(dataBundle)) {
-                                            Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
+                                    activeJob?.cancel()
+                                    statusMessage = null
+                                    isProcessing = true
+                                    progressState = ZipBackupManager.BackupProgress("در حال آماده‌سازی Snapshot پشتیبان...", 5)
+
+                                    activeJob = scope.launch {
+                                        try {
+                                            val dataBundle = viewModel.getAllDataForBackup()
+                                            if (!hasBackupableData(dataBundle)) {
+                                                Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
+                                                return@launch
+                                            }
+                                            val result = viewModel.exportZipBackupToFile(
+                                                onProgress = { p -> progressState = p }
+                                            )
+                                            ZipBackupManager.shareZipBackupFile(context, result.zipFile)
+                                            statusMessage = "فایل پشتیبان ZIP (${ZipBackupManager.formatBytesPersian(result.totalZipBytes)}) آماده اشتراک‌گذاری شد."
+                                        } catch (_: CancellationException) {
+                                            statusMessage = "تهیه فایل پشتیبان لغو شد."
+                                        } catch (ex: Exception) {
+                                            val err = ex.localizedMessage ?: "خطا در تهیه فایل پشتیبان ZIP"
+                                            statusMessage = err
+                                            Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                        } finally {
                                             isProcessing = false
-                                            return@launch
+                                            progressState = null
+                                            activeJob = null
                                         }
-                                        val json = DataBackupManager.createBackupJson(
-                                            customers = dataBundle.customers,
-                                            invoices = dataBundle.invoices,
-                                            inventory = dataBundle.inventory,
-                                            customerCredits = dataBundle.customerCredits,
-                                            meltBatches = dataBundle.meltBatches,
-                                            cheques = dataBundle.cheques,
-                                            priceAlerts = dataBundle.priceAlerts,
-                                            storeSettings = dataBundle.storeSettings
-                                        )
-                                        val file = DataBackupManager.createBackupFileForSharing(context, json)
-                                        DataBackupManager.shareBackupFile(context, file)
-                                        isProcessing = false
                                     }
                                 },
+                                enabled = !isProcessing,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
@@ -566,34 +820,22 @@ fun UnifiedBackupRestoreModalDialog(
                                 }
                             }
 
-                            // دکمه ذخیره مستقیم در حافظه گوشی
+                            // دکمه ذخیره مستقیم فایل ZIP در حافظه گوشی
                             Button(
                                 onClick = {
                                     scope.launch {
-                                        isProcessing = true
                                         val dataBundle = viewModel.getAllDataForBackup()
                                         if (!hasBackupableData(dataBundle)) {
                                             Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
-                                            isProcessing = false
                                             return@launch
                                         }
-                                        val json = DataBackupManager.createBackupJson(
-                                            customers = dataBundle.customers,
-                                            invoices = dataBundle.invoices,
-                                            inventory = dataBundle.inventory,
-                                            customerCredits = dataBundle.customerCredits,
-                                            meltBatches = dataBundle.meltBatches,
-                                            cheques = dataBundle.cheques,
-                                            priceAlerts = dataBundle.priceAlerts,
-                                            storeSettings = dataBundle.storeSettings
-                                        )
-                                        pendingExportJson = json
                                         val jalali = PersianFormatters.getShamsiDateDaysAgo(0)
-                                        val defaultFileName = "پشتیبان_زرنگر_${jalali.year}${jalali.month.toString().padStart(2, '0')}${jalali.day.toString().padStart(2, '0')}.json"
+                                        val defaultFileName =
+                                            "پشتیبان_زرنگر_${jalali.year}${jalali.month.toString().padStart(2, '0')}${jalali.day.toString().padStart(2, '0')}.zip"
                                         createDocumentLauncher.launch(defaultFileName)
-                                        isProcessing = false
                                     }
                                 },
+                                enabled = !isProcessing,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
@@ -616,7 +858,7 @@ fun UnifiedBackupRestoreModalDialog(
                     }
 
                     // ==========================================
-                    // بخش ۲: ورودی و بازیابی از فایل پشتیبان
+                    // بخش ۲: ورودی و بازیابی از فایل پشتیبان (ZIP یا JSON قدیمی)
                     // ==========================================
                     Column(
                         modifier = Modifier
@@ -654,7 +896,7 @@ fun UnifiedBackupRestoreModalDialog(
                         }
 
                         Text(
-                            text = "فایل پشتیبان زرنگر (.json) را انتخاب نمایید تا تمام اطلاعات (نسخه‌های جدید و قدیمی) با حفظ ارتباط بین بخش‌ها بازیابی شوند.",
+                            text = "فایل پشتیبان جامع (.zip) یا فایل پشتیبان قدیمی (.json) را انتخاب نمایید. تمام ساختار، داده‌های مالی و سلامت تصاویر پیش از ثبت نهایی بررسی می‌شوند.",
                             color = colors.textSecondary,
                             fontSize = 11.5.sp,
                             lineHeight = 18.sp
@@ -663,30 +905,40 @@ fun UnifiedBackupRestoreModalDialog(
                         // دکمه انتخاب فایل
                         Button(
                             onClick = {
-                                openDocumentLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                                openDocumentLauncher.launch(
+                                    arrayOf(
+                                        "application/zip",
+                                        "application/x-zip-compressed",
+                                        "application/json",
+                                        "application/octet-stream",
+                                        "text/*",
+                                        "*/*"
+                                    )
+                                )
                             },
+                            enabled = !isProcessing,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
                                 .testTag("backup_pick_file_button"),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (parsedBackupPayload != null) colors.cardElevated else Color(0xFF059669),
-                                contentColor = if (parsedBackupPayload != null) colors.textPrimary else Color.White
+                                containerColor = if (inspectedBackup != null) colors.cardElevated else Color(0xFF059669),
+                                contentColor = if (inspectedBackup != null) colors.textPrimary else Color.White
                             ),
-                            border = if (parsedBackupPayload != null) androidx.compose.foundation.BorderStroke(1.dp, colors.cardBorder) else null
+                            border = if (inspectedBackup != null) BorderStroke(1.dp, colors.cardBorder) else null
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (parsedBackupPayload != null) Icons.Default.Check else Icons.Default.FolderOpen,
+                                    imageVector = if (inspectedBackup != null) Icons.Default.Check else Icons.Default.FolderOpen,
                                     contentDescription = null,
                                     modifier = Modifier.size(19.dp)
                                 )
                                 Text(
-                                    text = if (parsedBackupPayload != null) "تغییر یا انتخاب فایل دیگر" else "انتخاب فایل پشتیبان از حافظه",
+                                    text = if (inspectedBackup != null) "تغییر یا انتخاب فایل دیگر" else "انتخاب فایل پشتیبان (ZIP یا JSON)",
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -715,8 +967,12 @@ fun UnifiedBackupRestoreModalDialog(
                         }
 
                         // نمایش پیش‌نمایش فایل تایید شده
-                        if (parsedBackupPayload != null) {
-                            val payload = parsedBackupPayload!!
+                        if (inspectedBackup != null) {
+                            val inspected = inspectedBackup!!
+                            val payload = inspected.payload
+                            val zipInspect = inspected as? ZipBackupManager.InspectedBackup.ZipBackup
+                            val legacyInspect = inspected as? ZipBackupManager.InspectedBackup.LegacyJsonBackup
+
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -744,7 +1000,11 @@ fun UnifiedBackupRestoreModalDialog(
                                     ) {
                                         Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(18.dp))
                                         Text(
-                                            text = "فایل پشتیبان معتبر (نسخه ${PersianFormatters.toPersianDigits(payload.version.toString())})",
+                                            text = if (zipInspect != null) {
+                                                "بکاپ جامع ZIP معتبر (نسخه ${PersianFormatters.toPersianDigits(zipInspect.manifest.formatVersion.toString())})"
+                                            } else {
+                                                "بکاپ قدیمی JSON معتبر (نسخه ${PersianFormatters.toPersianDigits(payload.version.toString())})"
+                                            },
                                             color = Color(0xFF10B981),
                                             fontSize = 11.5.sp,
                                             fontWeight = FontWeight.Bold
@@ -794,6 +1054,12 @@ fun UnifiedBackupRestoreModalDialog(
                                     if (payload.inventory.isNotEmpty()) {
                                         PreviewStatBadge("انبار: ${PersianFormatters.toPersianDigits(payload.inventory.size.toString())} قلم")
                                     }
+                                    if (zipInspect != null) {
+                                        PreviewStatBadge(
+                                            "تصاویر تاییدشده: ${PersianFormatters.toPersianDigits(zipInspect.manifest.images.size.toString())} فایل",
+                                            highlight = true
+                                        )
+                                    }
                                     if (payload.customerCredits.isNotEmpty()) {
                                         PreviewStatBadge("اعتبارها: ${PersianFormatters.toPersianDigits(payload.customerCredits.size.toString())}", highlight = true)
                                     }
@@ -811,6 +1077,33 @@ fun UnifiedBackupRestoreModalDialog(
                                     }
                                 }
 
+                                // اطلاع‌رسانی شفاف برای فایل‌های JSON قدیمی بدون تصویر داخلی
+                                if (legacyInspect != null && legacyInspect.missingLocalImagesCount > 0) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFFF59E0B).copy(alpha = 0.14f))
+                                            .border(0.8.dp, Color(0xFFF59E0B).copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                            .padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Info,
+                                            contentDescription = null,
+                                            tint = Color(0xFFF59E0B),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "این فایل پشتیبان قدیمی (JSON) فاقد فایل تصویر است و ${PersianFormatters.toPersianDigits(legacyInspect.missingLocalImagesCount.toString())} تصویر ارجاع‌شده روی این دستگاه یافت نشد؛ تمامی اطلاعات متنی و مالی بدون خطا بازیابی می‌شوند.",
+                                            color = colors.textPrimary,
+                                            fontSize = 10.5.sp,
+                                            lineHeight = 16.sp
+                                        )
+                                    }
+                                }
+
                                 HorizontalDivider(color = colors.cardBorder.copy(alpha = 0.5f), thickness = 0.8.dp)
 
                                 // انتخاب نحوه بازیابی: ادغام یا جایگزینی کامل
@@ -822,18 +1115,17 @@ fun UnifiedBackupRestoreModalDialog(
                                 )
 
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    // گزینه ۱: ادغام هوشمند
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
-                                            .clickable { replaceExistingData = false }
+                                            .clickable(enabled = !isProcessing) { replaceExistingData = false }
                                             .padding(vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         RadioButton(
                                             selected = !replaceExistingData,
-                                            onClick = { replaceExistingData = false },
+                                            onClick = { if (!isProcessing) replaceExistingData = false },
                                             colors = RadioButtonDefaults.colors(selectedColor = GoldPrimary)
                                         )
                                         Column {
@@ -844,25 +1136,24 @@ fun UnifiedBackupRestoreModalDialog(
                                                 fontWeight = FontWeight.Bold
                                             )
                                             Text(
-                                                text = "موارد جدید از جمله فاکتور، مشتری، انبار، ذوب، چک و اعتبار به داده‌های فعلی افزوده می‌شوند.",
+                                                text = "موارد جدید و تصاویر بدون حذف داده‌های قبلی به برنامه افزوده می‌شوند.",
                                                 color = colors.textSecondary,
                                                 fontSize = 10.5.sp
                                             )
                                         }
                                     }
 
-                                    // گزینه ۲: جایگزینی کامل
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
-                                            .clickable { replaceExistingData = true }
+                                            .clickable(enabled = !isProcessing) { replaceExistingData = true }
                                             .padding(vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         RadioButton(
                                             selected = replaceExistingData,
-                                            onClick = { replaceExistingData = true },
+                                            onClick = { if (!isProcessing) replaceExistingData = true },
                                             colors = RadioButtonDefaults.colors(selectedColor = Color(0xFFEF4444))
                                         )
                                         Column {
@@ -873,7 +1164,7 @@ fun UnifiedBackupRestoreModalDialog(
                                                 fontWeight = FontWeight.Bold
                                             )
                                             Text(
-                                                text = "کلیه داده‌های فعلی فروشگاه پاک شده و دقیقاً محتویات این فایل پشتیبان جایگزین می‌شوند.",
+                                                text = "پس از تایید کامل و ثبت امن، داده‌ها و تصاویر فعلی با محتوای پشتیبان جایگزین می‌شوند.",
                                                 color = colors.textSecondary,
                                                 fontSize = 10.5.sp
                                             )
@@ -887,15 +1178,22 @@ fun UnifiedBackupRestoreModalDialog(
                                 Button(
                                     onClick = {
                                         isProcessing = true
-                                        viewModel.restoreBackup(
+                                        progressState = ZipBackupManager.BackupProgress("در حال آغاز بازیابی ایمن اطلاعات...", 5)
+                                        activeJob = viewModel.restoreBackup(
                                             payload = payload,
-                                            replaceExisting = replaceExistingData
+                                            replaceExisting = replaceExistingData,
+                                            stagedZipBackup = zipInspect,
+                                            onProgress = { p -> progressState = p }
                                         ) { success, msg ->
                                             isProcessing = false
+                                            progressState = null
+                                            activeJob = null
                                             if (success) {
+                                                inspectedBackup = null
                                                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                                 onDismiss()
                                             } else {
+                                                statusMessage = msg
                                                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                             }
                                         }
@@ -935,7 +1233,7 @@ fun UnifiedBackupRestoreModalDialog(
                         }
                     }
 
-                    // راهنمای استفاده و امنیت
+                    // راهنمای استفاده، حریم خصوصی و آفلاین بودن کامل
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -952,7 +1250,7 @@ fun UnifiedBackupRestoreModalDialog(
                             modifier = Modifier.size(16.dp).padding(top = 2.dp)
                         )
                         Text(
-                            text = "نکته امنیتی: فایل پشتیبان به صورت استاندارد ذخیره می‌شود. پیشنهاد می‌کنیم در فواصل زمانی منظم نسخه پشتیبان را در حافظه ابری (مانند گوگل درایو یا پیام‌رسان‌ها) برای خود ذخیره کنید.",
+                            text = "نکته امنیتی و حریم خصوصی: پشتیبان‌گیری ۱۰۰٪ به‌صورت محلی روی دستگاه انجام می‌شود و هیچ فایل یا تصویری به‌صورت خودکار به هیچ سروری ارسال نمی‌گردد. پیشنهاد می‌کنیم فایل ZIP پشتیبان را در حافظه مطمئن شخصی نگهداری کنید.",
                             color = colors.textSecondary,
                             fontSize = 11.sp,
                             lineHeight = 17.sp

@@ -258,6 +258,7 @@ fun ModelKardexDialog(
 
     var barcodeSearchQuery by remember { mutableStateOf("") }
     var showScanner by remember { mutableStateOf(false) }
+    var fullScreenBatchImage by remember { mutableStateOf<Triple<String, String, String>?>(null) }
 
     // استخراج تمام پارت‌های مربوط به این خانواده کالایی بر اساس parentId / id
     val matchingBatches = remember(allInventory, modelTitle, targetItem) {
@@ -968,10 +969,14 @@ fun ModelKardexDialog(
                                                     )
                                                     if (batch.imageUri.isNotBlank()) {
                                                         Spacer(modifier = Modifier.width(4.dp))
-                                                        AsyncImage(
-                                                            model = batch.imageUri,
+                                                        ProductThumbnailImage(
+                                                            imageRef = batch.imageUri,
                                                             contentDescription = "عکس کالا",
                                                             contentScale = ContentScale.Crop,
+                                                            preferThumbnail = true,
+                                                            onClick = {
+                                                                fullScreenBatchImage = Triple(batch.imageUri, batch.title, batch.barcode)
+                                                            },
                                                             modifier = Modifier
                                                                 .size(22.dp)
                                                                 .clip(RoundedCornerShape(4.dp))
@@ -1705,6 +1710,16 @@ fun ModelKardexDialog(
                 showScanner = false
             },
             onDismiss = { showScanner = false }
+        )
+    }
+
+    if (fullScreenBatchImage != null) {
+        val (imgRef, imgTitle, imgBarcode) = fullScreenBatchImage!!
+        ProductImageViewerDialog(
+            imageRef = imgRef,
+            title = imgTitle,
+            subtitle = imgBarcode,
+            onDismiss = { fullScreenBatchImage = null }
         )
     }
 

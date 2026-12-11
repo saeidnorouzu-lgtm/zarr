@@ -177,7 +177,12 @@ import com.example.data.model.GoldType
 import com.example.data.model.InvoiceGoldItem
 import com.example.data.util.GoldBarcodeUtil
 import com.example.data.util.InventoryStockChecker
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.rememberCoroutineScope
 import com.example.ui.components.BarcodeScannerModal
+import com.example.ui.components.ProductImageViewerDialog
+import com.example.ui.components.ProductThumbnailImage
+import kotlinx.coroutines.launch
 import com.example.ui.components.CalculatedNetWeightBanner
 import com.example.ui.components.DualCalculationSummaryCard
 import com.example.ui.components.GoldInputField
@@ -293,6 +298,7 @@ fun InventoryBottomSheet(
     var itemToDelete by remember { mutableStateOf<GoldItemEntity?>(null) }
     var itemToCancelMelting by remember { mutableStateOf<GoldItemEntity?>(null) }
     var itemToEdit by remember { mutableStateOf<GoldItemEntity?>(null) }
+    var fullScreenProductImage by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     var batchToEditPart by remember { mutableStateOf<GoldItemEntity?>(null) }
     var blockedEditPartMessage by remember { mutableStateOf<String?>(null) }
     val openEditForBatch: (GoldItemEntity) -> Unit = { targetBatch ->
@@ -1337,7 +1343,10 @@ fun InventoryBottomSheet(
                             onViewKardex = { itemForKardex = item },
                             onProcessReturned = { itemToProcessReturn = item },
                             onCompleteMelting = { itemForCompleteMelting = item },
-                            onCancelMelting = { itemToCancelMelting = item }
+                            onCancelMelting = { itemToCancelMelting = item },
+                            onOpenFullImage = { uri, title, subtitle ->
+                                fullScreenProductImage = Triple(uri, title, subtitle)
+                            }
                         )
                     }
                 }
@@ -1414,7 +1423,10 @@ fun InventoryBottomSheet(
                             },
                             onEditBatch = { batch -> openEditForBatch(batch) },
                             onDeleteBatch = { batch -> itemToDelete = batch },
-                            onShowBatchBarcode = { batch -> selectedItemForBarcodeView = batch }
+                            onShowBatchBarcode = { batch -> selectedItemForBarcodeView = batch },
+                            onOpenFullImage = { uri, title, subtitle ->
+                                fullScreenProductImage = Triple(uri, title, subtitle)
+                            }
                         )
                     }
                 }
@@ -2256,6 +2268,17 @@ fun InventoryBottomSheet(
             }
         )
     }
+
+    // نمایشگر تمام‌صفحه تصویر اصلی کالا با زوم و جابه‌جایی
+    if (fullScreenProductImage != null) {
+        val (imgRef, imgTitle, imgSubtitle) = fullScreenProductImage!!
+        ProductImageViewerDialog(
+            imageRef = imgRef,
+            title = imgTitle,
+            subtitle = imgSubtitle,
+            onDismiss = { fullScreenProductImage = null }
+        )
+    }
 }
 }
 }
@@ -2277,7 +2300,8 @@ private fun MasterInventoryItemCard(
     onCancelMelting: () -> Unit = {},
     onEditBatch: (GoldItemEntity) -> Unit = {},
     onDeleteBatch: (GoldItemEntity) -> Unit = {},
-    onShowBatchBarcode: (GoldItemEntity) -> Unit = {}
+    onShowBatchBarcode: (GoldItemEntity) -> Unit = {},
+    onOpenFullImage: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     val colors = LocalAppColors.current
     var isExpanded by remember { mutableStateOf(false) }
@@ -2400,14 +2424,19 @@ private fun MasterInventoryItemCard(
                         group.batches.firstOrNull { it.imageUri.isNotBlank() }?.imageUri ?: ""
                     }
                     if (displayImageUri.isNotBlank()) {
-                        coil.compose.AsyncImage(
-                            model = displayImageUri,
+                        ProductThumbnailImage(
+                            imageRef = displayImageUri,
                             contentDescription = group.rootItem.title,
                             contentScale = ContentScale.Crop,
+                            preferThumbnail = true,
+                            onClick = {
+                                onOpenFullImage(displayImageUri, group.rootItem.title, group.primaryBarcode)
+                            },
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .border(1.dp, GoldPrimary.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .testTag("inventory_card_thumbnail_${group.familyId}")
                         )
                     }
 
@@ -3066,7 +3095,8 @@ private fun InventoryItemCard(
     onViewKardex: () -> Unit = {},
     onProcessReturned: () -> Unit = {},
     onCompleteMelting: () -> Unit = {},
-    onCancelMelting: () -> Unit = {}
+    onCancelMelting: () -> Unit = {},
+    onOpenFullImage: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     val colors = LocalAppColors.current
 
@@ -3114,14 +3144,19 @@ private fun InventoryItemCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     if (item.imageUri.isNotBlank()) {
-                        coil.compose.AsyncImage(
-                            model = item.imageUri,
+                        ProductThumbnailImage(
+                            imageRef = item.imageUri,
                             contentDescription = item.title,
                             contentScale = ContentScale.Crop,
+                            preferThumbnail = true,
+                            onClick = {
+                                onOpenFullImage(item.imageUri, item.title, item.barcode)
+                            },
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .border(1.dp, GoldPrimary.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .testTag("inventory_batch_thumbnail_${item.id}")
                         )
                     }
 
@@ -3946,15 +3981,22 @@ private fun AddGoldItemDialog(
     val categorySuggestions = remember(selectedCategory, context, suggestionRefreshKey) {
         com.example.data.preferences.InventorySuggestionPreferences.getSuggestionsForCategory(context, selectedCategory)
     }
+    val imageScope = rememberCoroutineScope()
+    var isCompressingImage by remember { mutableStateOf(false) }
     var tempCameraUri by remember { mutableStateOf<Uri?>(null) }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        if (success && tempCameraUri != null) {
-            val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageToInternalStorage(context, tempCameraUri!!)
-            if (savedInternalUri != null) {
-                imageUri = savedInternalUri
+        val capturedUri = tempCameraUri
+        if (success && capturedUri != null) {
+            isCompressingImage = true
+            imageScope.launch {
+                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(context, capturedUri)
+                if (savedInternalUri != null) {
+                    imageUri = savedInternalUri
+                }
+                isCompressingImage = false
             }
         }
     }
@@ -3963,9 +4005,13 @@ private fun AddGoldItemDialog(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageToInternalStorage(context, uri)
-            if (savedInternalUri != null) {
-                imageUri = savedInternalUri
+            isCompressingImage = true
+            imageScope.launch {
+                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(context, uri)
+                if (savedInternalUri != null) {
+                    imageUri = savedInternalUri
+                }
+                isCompressingImage = false
             }
         }
     }
@@ -4077,11 +4123,18 @@ private fun AddGoldItemDialog(
                                 .border(1.5.dp, GoldPrimary.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (imageUri.isNotBlank()) {
-                                coil.compose.AsyncImage(
-                                    model = imageUri,
+                            if (isCompressingImage) {
+                                CircularProgressIndicator(
+                                    color = GoldPrimary,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            } else if (imageUri.isNotBlank()) {
+                                ProductThumbnailImage(
+                                    imageRef = imageUri,
                                     contentDescription = "عکس محصول",
                                     contentScale = ContentScale.Crop,
+                                    preferThumbnail = false,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
@@ -7082,15 +7135,22 @@ private fun OldEditDialogUnused(
     var showConfirmEditDialog by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
+    val imageScope = rememberCoroutineScope()
+    var isCompressingImage by remember { mutableStateOf(false) }
     var tempCameraUri by remember { mutableStateOf<Uri?>(null) }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        if (success && tempCameraUri != null) {
-            val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageToInternalStorage(context, tempCameraUri!!)
-            if (savedInternalUri != null) {
-                imageUri = savedInternalUri
+        val capturedUri = tempCameraUri
+        if (success && capturedUri != null) {
+            isCompressingImage = true
+            imageScope.launch {
+                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(context, capturedUri)
+                if (savedInternalUri != null) {
+                    imageUri = savedInternalUri
+                }
+                isCompressingImage = false
             }
         }
     }
@@ -7099,9 +7159,13 @@ private fun OldEditDialogUnused(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageToInternalStorage(context, uri)
-            if (savedInternalUri != null) {
-                imageUri = savedInternalUri
+            isCompressingImage = true
+            imageScope.launch {
+                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(context, uri)
+                if (savedInternalUri != null) {
+                    imageUri = savedInternalUri
+                }
+                isCompressingImage = false
             }
         }
     }
@@ -7174,11 +7238,18 @@ private fun OldEditDialogUnused(
                                 .border(1.5.dp, GoldPrimary.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (imageUri.isNotBlank()) {
-                                coil.compose.AsyncImage(
-                                    model = imageUri,
+                            if (isCompressingImage) {
+                                CircularProgressIndicator(
+                                    color = GoldPrimary,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            } else if (imageUri.isNotBlank()) {
+                                ProductThumbnailImage(
+                                    imageRef = imageUri,
                                     contentDescription = "عکس محصول",
                                     contentScale = ContentScale.Crop,
+                                    preferThumbnail = false,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {

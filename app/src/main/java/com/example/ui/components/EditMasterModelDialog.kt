@@ -62,9 +62,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -245,14 +248,21 @@ fun EditMasterModelDialog(
         com.example.data.preferences.InventorySuggestionPreferences.getSuggestionsForCategory(context, selectedCategory)
     }
 
+    val imageScope = rememberCoroutineScope()
+    var isCompressingImage by remember { mutableStateOf(false) }
     var tempCameraUri by remember { mutableStateOf<Uri?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        if (success && tempCameraUri != null) {
-            val savedInternalUri = ImageCompressorUtil.compressAndSaveImageToInternalStorage(context, tempCameraUri!!)
-            if (savedInternalUri != null) {
-                imageUri = savedInternalUri
+        val capturedUri = tempCameraUri
+        if (success && capturedUri != null) {
+            isCompressingImage = true
+            imageScope.launch {
+                val savedInternalUri = ImageCompressorUtil.compressAndSaveImageAsync(context, capturedUri)
+                if (savedInternalUri != null) {
+                    imageUri = savedInternalUri
+                }
+                isCompressingImage = false
             }
         }
     }
@@ -261,9 +271,13 @@ fun EditMasterModelDialog(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            val savedInternalUri = ImageCompressorUtil.compressAndSaveImageToInternalStorage(context, uri)
-            if (savedInternalUri != null) {
-                imageUri = savedInternalUri
+            isCompressingImage = true
+            imageScope.launch {
+                val savedInternalUri = ImageCompressorUtil.compressAndSaveImageAsync(context, uri)
+                if (savedInternalUri != null) {
+                    imageUri = savedInternalUri
+                }
+                isCompressingImage = false
             }
         }
     }
@@ -442,11 +456,18 @@ fun EditMasterModelDialog(
                                 .border(1.5.dp, GoldPrimary.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (imageUri.isNotBlank()) {
-                                coil.compose.AsyncImage(
-                                    model = imageUri,
+                            if (isCompressingImage) {
+                                CircularProgressIndicator(
+                                    color = GoldPrimary,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            } else if (imageUri.isNotBlank()) {
+                                ProductThumbnailImage(
+                                    imageRef = imageUri,
                                     contentDescription = "عکس محصول",
                                     contentScale = ContentScale.Crop,
+                                    preferThumbnail = false,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {

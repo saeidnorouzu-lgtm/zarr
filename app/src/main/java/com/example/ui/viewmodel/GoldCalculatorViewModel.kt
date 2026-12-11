@@ -49,6 +49,7 @@ import com.example.widget.WidgetDataSyncHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -274,6 +275,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 inventoryDao.unlockAllInSaleItems()
                 inventoryDao.normalizeLegacyZeroQuantityWeightedItems()
                 inventoryDao.normalizeLegacyReturnedLocations()
+                com.example.data.util.ProductImageStorage.recoverInterruptedOperations(application, db)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1782,6 +1784,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun deleteInventoryItem(id: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                var deletedImageCandidate: String? = null
                 val blockedReason = financialMutex.withLock {
                     db.withTransaction {
                         val target = inventoryDao.getItemById(id)
@@ -1796,6 +1799,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             if (decision is com.example.data.util.InventoryStockChecker.DeleteDecision.Blocked) {
                                 return@withTransaction decision.reason
                             }
+
+                            deletedImageCandidate = target.imageUri.takeIf { it.isNotBlank() }
 
                             val oldFamilyId = if (target.parentId > 0L) target.parentId else target.id
                             val survivingFamily = inventoryDao.getAllInventoryList()
@@ -1826,6 +1831,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 if (blockedReason != null) {
                     _toastEvents.emit("⛔ $blockedReason")
                 } else {
+                    deletedImageCandidate?.let { ref ->
+                        runCatching {
+                            com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
+                                context = getApplication(),
+                                db = db,
+                                candidateRefs = listOf(ref)
+                            )
+                        }
+                    }
                     _toastEvents.emit("قطعه طلا از انبار حذف شد.")
                 }
             } catch (e: CancellationException) {
@@ -1914,7 +1928,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun updateInventoryItem(item: com.example.data.db.GoldItemEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val errorOrNull = financialMutex.withLock {
+                val updateResult = financialMutex.withLock {
                     db.withTransaction {
                         val normalizedBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(item.barcode)
                             .ifBlank { item.barcode.trim() }
@@ -1952,9 +1966,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             candidateSerialsOverride = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(syncedItem).toList()
                         )
                         if (conflictCode != null) {
-                            return@withTransaction "❌ خطا: بارکد یا سریال «$conflictCode» قبلاً برای کالای دیگری در انبار ثبت شده است."
+                            return@withTransaction Pair("❌ خطا: بارکد یا سریال «$conflictCode» قبلاً برای کالای دیگری در انبار ثبت شده است.", null as String?)
                         }
                         val existingBeforeEdit = inventoryDao.getItemById(syncedItem.id)
+                        val oldImageRef = existingBeforeEdit?.imageUri?.takeIf { it.isNotBlank() }
                         val editDecision = if (existingBeforeEdit != null) {
                             com.example.data.util.InventoryStockChecker.checkEditPermission(
                                 existingItem = existingBeforeEdit,
@@ -1965,7 +1980,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             com.example.data.util.InventoryStockChecker.checkBatchPartEditPermission(syncedItem)
                         }
                         if (editDecision is com.example.data.util.InventoryStockChecker.EditDecision.Blocked) {
-                            return@withTransaction "⛔ ${editDecision.reason}"
+                            return@withTransaction Pair("⛔ ${editDecision.reason}", null as String?)
                         }
                         inventoryDao.updateItem(syncedItem)
                         val familyId = if (syncedItem.parentId > 0L) syncedItem.parentId else syncedItem.id
@@ -1999,7 +2014,22 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 )
                             )
                         }
-                        null
+                        val replacedImageCandidate = if (
+                            oldImageRef != null &&
+                            com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(oldImageRef) !=
+                            com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(syncedItem.imageUri)
+                        ) oldImageRef else null
+                        Pair(null as String?, replacedImageCandidate)
+                    }
+                }
+                val (errorOrNull, replacedImageCandidate) = updateResult
+                if (errorOrNull == null && replacedImageCandidate != null) {
+                    runCatching {
+                        com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
+                            context = getApplication(),
+                            db = db,
+                            candidateRefs = listOf(replacedImageCandidate)
+                        )
                     }
                 }
                 _toastEvents.emit(errorOrNull ?: "مشخصات کالا در انبار به‌روزرسانی شد.")
@@ -2031,6 +2061,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     val applyTechnicalSpecs: Boolean = false
                 )
 
+                val pendingObsoleteFamilyImages = mutableListOf<String>()
                 val outcome = financialMutex.withLock {
                     db.withTransaction {
                         val familyId = if (rootItem.parentId > 0L) rootItem.parentId else rootItem.id
@@ -2121,6 +2152,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             false
                         }
 
+                        val oldFamilyImageRefs = familyBatches
+                            .mapNotNull { it.imageUri.takeIf { u -> u.isNotBlank() } }
+                            .distinct()
                         val updatedBatches = mutableListOf<com.example.data.db.GoldItemEntity>()
                         for (batch in familyBatches) {
                             val auditSegments = batch.notes
@@ -2197,13 +2231,31 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             blockedMessage = null,
                             updatedBatches = updatedBatches,
                             applyTechnicalSpecs = applyTechnicalSpecs
-                        )
+                        ).also {
+                            val newCanonical = com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(newImageUri)
+                            val obsolete = oldFamilyImageRefs.filter {
+                                com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(it) != newCanonical
+                            }
+                            if (obsolete.isNotEmpty()) {
+                                pendingObsoleteFamilyImages.addAll(obsolete)
+                            }
+                        }
                     }
                 }
 
                 if (outcome.blockedMessage != null) {
                     _toastEvents.emit(outcome.blockedMessage)
                     return@launch
+                }
+
+                if (pendingObsoleteFamilyImages.isNotEmpty()) {
+                    runCatching {
+                        com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
+                            context = getApplication(),
+                            db = db,
+                            candidateRefs = pendingObsoleteFamilyImages
+                        )
+                    }
                 }
 
                 val currentScanned = _uiState.value.scannedBarcode?.trim().orEmpty()
@@ -6510,20 +6562,159 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    /**
+     * تهیه Snapshot کاملاً سازگار از کل جداول دیتابیس در یک تراکنش واحد همراه با قفل (Pin) هم‌زمان تصاویر
+     * تا تغییر یا حذف کالا حین ساخت فایل ZIP نتواند باعث ناقص شدن بکاپ شود.
+     */
+    suspend fun captureConsistentBackupSnapshot(operationId: String): BackupDataBundle {
+        return withContext(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val (customers, invoices, inventory, credits, meltBatches, cheques, priceAlerts) = financialMutex.withLock {
+                db.withTransaction {
+                    val c = customerDao.getAllCustomersList()
+                    val i = salesInvoiceDao.getAllInvoicesList()
+                    val inv = inventoryDao.getAllInventoryList()
+                    val cr = customerCreditDao.getAllCreditsList()
+                    val mb = meltBatchDao.getAllMeltBatchesList()
+                    val ch = chequeDao.getAllChequesList()
+                    val pa = priceAlertDao.getAllAlertsList()
+                    val refs = com.example.data.util.ProductImageStorage.collectAllReferencedImageRefs(
+                        inventory = inv,
+                        invoices = i,
+                        customerCredits = cr
+                    )
+                    // قفل کردن تمام تصاویر ارجاع‌شده پیش از آزادسازی تراکنش و قفل دیتابیس
+                    com.example.data.util.ProductImageStorage.pinImagesForBackup(operationId, refs)
+                    SnapshotRows(c, i, inv, cr, mb, ch, pa)
+                }
+            }
+
+            val profile = SellerProfilePreferences.getProfile(app)
+            val storeSettings = com.example.data.backup.DataBackupManager.StoreBackupSettings(
+                storeName = profile.storeName,
+                storePhone = profile.phone,
+                storeAddress = profile.address,
+                isSellerProfileEnabled = profile.isEnabled,
+                isSellerMode = SellerProfilePreferences.isSellerMode(app),
+                logoBase64 = SellerProfilePreferences.getLogoBase64(app),
+                bankAccounts = SellerProfilePreferences.getBankAccounts(app),
+                posDevices = SellerProfilePreferences.getPosDevices(app),
+                discountPresets = SellerProfilePreferences.getDiscountPresets(app),
+                labelPrintConfig = com.example.data.preferences.LabelPrintPreferences.getConfig(app),
+                inventoryCategories = _uiState.value.inventoryCategories
+            )
+
+            BackupDataBundle(
+                customers = customers,
+                invoices = invoices,
+                inventory = inventory,
+                customerCredits = credits,
+                meltBatches = meltBatches,
+                cheques = cheques,
+                priceAlerts = priceAlerts,
+                storeSettings = storeSettings
+            )
+        }
+    }
+
+    private data class SnapshotRows(
+        val customers: List<com.example.data.db.CustomerEntity>,
+        val invoices: List<com.example.data.db.SalesInvoiceEntity>,
+        val inventory: List<com.example.data.db.GoldItemEntity>,
+        val credits: List<com.example.data.db.CustomerCreditEntity>,
+        val meltBatches: List<com.example.data.db.MeltBatchEntity>,
+        val cheques: List<com.example.data.db.ChequeEntity>,
+        val priceAlerts: List<com.example.data.db.PriceAlertEntity>
+    )
+
+    suspend fun estimateCurrentBackup(): com.example.data.backup.ZipBackupManager.BackupEstimate {
+        return withContext(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val inventory = inventoryDao.getAllInventoryList()
+            val invoices = salesInvoiceDao.getAllInvoicesList()
+            val credits = customerCreditDao.getAllCreditsList()
+            val totalRecords = inventory.size + invoices.size + credits.size +
+                customerDao.getAllCustomersList().size +
+                chequeDao.getAllChequesList().size +
+                meltBatchDao.getAllMeltBatchesList().size +
+                priceAlertDao.getAllAlertsList().size
+            com.example.data.backup.ZipBackupManager.estimateBackup(
+                context = app,
+                inventory = inventory,
+                invoices = invoices,
+                customerCredits = credits,
+                approxRecordsCount = totalRecords
+            )
+        }
+    }
+
+    /**
+     * تهیه فایل پشتیبان جامع ZIP از روی Snapshot سازگار با قفل تصاویر تا پایان عملیات.
+     */
+    suspend fun exportZipBackupToFile(
+        outputFile: java.io.File? = null,
+        onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit = {}
+    ): com.example.data.backup.ZipBackupManager.ExportResult {
+        val opId = "vm_zip_export_${java.util.UUID.randomUUID()}"
+        try {
+            val snapshot = captureConsistentBackupSnapshot(opId)
+            return com.example.data.backup.ZipBackupManager.exportZipBackupToFile(
+                context = getApplication(),
+                customers = snapshot.customers,
+                invoices = snapshot.invoices,
+                inventory = snapshot.inventory,
+                customerCredits = snapshot.customerCredits,
+                meltBatches = snapshot.meltBatches,
+                cheques = snapshot.cheques,
+                priceAlerts = snapshot.priceAlerts,
+                storeSettings = snapshot.storeSettings,
+                outputFile = outputFile,
+                alreadyPinnedOperationId = opId,
+                onProgress = onProgress
+            )
+        } finally {
+            com.example.data.util.ProductImageStorage.unpinImagesForBackup(opId)
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal var onBeforeRestoreDbCommitForTest: (() -> Unit)? = null
+
     @androidx.annotation.VisibleForTesting
     internal var onAfterRestoreCommitForTest: (() -> Unit)? = null
 
     /**
-     * بازیابی کامل و یکپارچه تمامی داده‌ها از فایل پشتیبان (JSON) همراه با نگاشت دقیق شناسه‌های رابطه‌ای
-     * و بازگردانی هشدارها، چک‌ها، ذوب و تنظیمات فروشگاه در دو حالت ادغام (Merge) یا جایگزینی کامل (Replace)
+     * بازیابی کامل و یکپارچه تمامی داده‌ها از فایل پشتیبان (ZIP یا JSON قدیمی) همراه با نگاشت دقیق شناسه‌های رابطه‌ای،
+     * Staging ایمن تصاویر، ژورنال بازیابی پس از کرش و بازسازی Thumbnailها پس از Commit قطعی.
      */
     fun restoreBackup(
         payload: com.example.data.backup.DataBackupManager.BackupPayload,
         replaceExisting: Boolean,
+        stagedZipBackup: com.example.data.backup.ZipBackupManager.InspectedBackup.ZipBackup? = null,
+        onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit = {},
         onComplete: (Boolean, String) -> Unit
-    ) {
-        viewModelScope.launch(Dispatchers.IO) {
+    ): kotlinx.coroutines.Job {
+        return viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
+            val restoreOpId = "restore_${java.util.UUID.randomUUID()}"
+            com.example.data.util.ProductImageStorage.registerActiveRestoreOperation(restoreOpId)
+            val newlyAddedImageRefs = mutableListOf<String>()
+            try {
+
+            // نرمال‌سازی مسیرهای تصاویر در تمام موجودیت‌ها به مسیر نسبی پایدار (مستقل از گوشی)
+            val (normInventory, normInvoices, normCredits) =
+                com.example.data.util.ProductImageStorage.rewriteAllEntityImageRefs(
+                    inventory = payload.inventory,
+                    invoices = payload.invoices,
+                    customerCredits = payload.customerCredits
+                ) { rawUri ->
+                    com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(rawUri) ?: ""
+                }
+            val payload = payload.copy(
+                inventory = normInventory,
+                invoices = normInvoices,
+                customerCredits = normCredits
+            )
 
             fun normalizePhone(raw: String): String =
                 PersianFormatters.normalizeToEnglishDigits(raw.trim())
@@ -6575,11 +6766,73 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             }
 
             val commitResult = try {
-                // پیش‌اعتبارسنجی کامل ساختار، مقادیر عددی، تراز حسابداری و رشته‌های JSON قبل از لمس دیتابیس یا هشدارها
+                onProgress(
+                    com.example.data.backup.ZipBackupManager.BackupProgress(
+                        "اعتبارسنجی نهایی اطلاعات مالی و ساختار پشتیبان...",
+                        10
+                    )
+                )
+                // پیش‌اعتبارسنجی کامل ساختار، مقادیر عددی، تراز حسابداری و رشته‌های JSON قبل از لمس دیتابیس یا فایل‌ها
                 com.example.data.backup.DataBackupManager.validateBackupPayload(
                     payload = payload,
                     strictReferentialIntegrity = replaceExisting
                 )
+
+                // مرحله ۱ (در بکاپ ZIP): انتقال امن تصاویر از Staging به product_images بدون حذف تصاویر قبلی
+                if (stagedZipBackup != null) {
+                    val entries = stagedZipBackup.manifest.images
+                    com.example.data.util.ProductImageStorage.writeRestoreJournal(
+                        context = context,
+                        operationId = restoreOpId,
+                        state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_STAGING,
+                        addedCanonicalRefs = emptyList(),
+                        replaceExisting = replaceExisting
+                    )
+                    entries.forEachIndexed { idx, imgMeta ->
+                        coroutineContext.ensureActive()
+                        val stagedFile = stagedZipBackup.stagedImageFilesByPath[imgMeta.path]
+                            ?: throw IllegalArgumentException("فایل موقت تصویر «${imgMeta.fileName}» یافت نشد.")
+                        if (!stagedFile.exists()) {
+                            throw IllegalArgumentException("فایل موقت تصویر «${imgMeta.fileName}» پیش از تکمیل بازیابی حذف شده است.")
+                        }
+                        val (canonicalRef, wasNew) = com.example.data.util.ProductImageStorage.commitStagedImageFile(
+                            context = context,
+                            stagedFile = stagedFile,
+                            expectedSha256 = imgMeta.sha256
+                        )
+                        if (wasNew) {
+                            newlyAddedImageRefs.add(canonicalRef)
+                        }
+                        if (entries.isNotEmpty() && (idx % 25 == 0 || idx == entries.lastIndex)) {
+                            val pct = 15 + ((idx + 1) * 35 / entries.size)
+                            onProgress(
+                                com.example.data.backup.ZipBackupManager.BackupProgress(
+                                    "آماده‌سازی تصاویر (${idx + 1}/${entries.size})...",
+                                    pct,
+                                    idx + 1,
+                                    entries.size
+                                )
+                            )
+                        }
+                    }
+                    com.example.data.util.ProductImageStorage.writeRestoreJournal(
+                        context = context,
+                        operationId = restoreOpId,
+                        state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTING,
+                        addedCanonicalRefs = newlyAddedImageRefs,
+                        replaceExisting = replaceExisting
+                    )
+                }
+
+                coroutineContext.ensureActive()
+                onProgress(
+                    com.example.data.backup.ZipBackupManager.BackupProgress(
+                        "ثبت اتمی اطلاعات در پایگاه داده...",
+                        55
+                    )
+                )
+                onBeforeRestoreDbCommitForTest?.invoke()
+
                 financialMutex.withLock {
                     db.withTransaction {
                         val invoiceIdsToCancelAlarms = mutableListOf<Long>()
@@ -7161,8 +7414,33 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }
                 }
             } catch (e: CancellationException) {
+                // پاک‌سازی فایل‌های جدیدِ بی‌ارجاع در صورت لغو پیش از Commit دیتابیس (بدون آسیب به فایل‌های قبلی)
+                if (newlyAddedImageRefs.isNotEmpty()) {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching {
+                            com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
+                                context = context,
+                                db = db,
+                                candidateRefs = newlyAddedImageRefs
+                            )
+                        }
+                        com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                    }
+                }
+                stagedZipBackup?.cleanupStaging()
                 throw e
             } catch (e: IllegalArgumentException) {
+                if (newlyAddedImageRefs.isNotEmpty()) {
+                    runCatching {
+                        com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
+                            context = context,
+                            db = db,
+                            candidateRefs = newlyAddedImageRefs
+                        )
+                    }
+                }
+                com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                stagedZipBackup?.cleanupStaging()
                 val err = "⛔ ${e.message ?: "ساختار فایل پشتیبان نامعتبر است."}"
                 _toastEvents.emit(err)
                 withContext(Dispatchers.Main) {
@@ -7171,7 +7449,18 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 return@launch
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "restoreBackup DB transaction failed: ${e::class.java.simpleName}")
-                val err = "⛔ خطا در بازیابی اطلاعات؛ داده‌های فعلی بدون تغییر باقی ماندند."
+                if (newlyAddedImageRefs.isNotEmpty()) {
+                    runCatching {
+                        com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
+                            context = context,
+                            db = db,
+                            candidateRefs = newlyAddedImageRefs
+                        )
+                    }
+                }
+                com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                stagedZipBackup?.cleanupStaging()
+                val err = "⛔ خطا در بازیابی اطلاعات؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
                 _toastEvents.emit(err)
                 withContext(Dispatchers.Main) {
                     onComplete(false, err)
@@ -7179,7 +7468,20 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 return@launch
             }
 
-            // عملیات جانبی (هشدارها، چک‌ها، SharedPreferences و وضعیت رابط کاربری) صرفاً پس از موفقیت قطعی تراکنش
+            // ثبت وضعیت COMMITTED در ژورنال پیش از پاک‌سازی تصاویر قدیمی و عملیات جانبی
+            if (stagedZipBackup != null) {
+                runCatching {
+                    com.example.data.util.ProductImageStorage.writeRestoreJournal(
+                        context = context,
+                        operationId = restoreOpId,
+                        state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTED,
+                        addedCanonicalRefs = newlyAddedImageRefs,
+                        replaceExisting = replaceExisting
+                    )
+                }
+            }
+
+            // عملیات جانبی (هشدارها، چک‌ها، SharedPreferences، پاک‌سازی تصاویر بی‌ارجاع و بازسازی Thumbnail) صرفاً پس از موفقیت قطعی تراکنش
             try {
                 onAfterRestoreCommitForTest?.invoke()
                 if (replaceExisting) {
@@ -7303,6 +7605,48 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     loadAppearanceSettings()
                 }
 
+                // ۹. پاک‌سازی تصاویر بدون ارجاع پس از Commit موفق (در حالت جایگزینی) + پاک‌سازی کش Coil + بازسازی Thumbnailها
+                var restoredImagesCount = 0
+                if (stagedZipBackup != null) {
+                    onProgress(
+                        com.example.data.backup.ZipBackupManager.BackupProgress(
+                            "پاک‌سازی فایل‌های موقت و بازسازی تصاویر بندانگشتی...",
+                            78
+                        )
+                    )
+                    if (replaceExisting) {
+                        runCatching {
+                            com.example.data.util.ProductImageStorage.sweepUnreferencedImages(context, db)
+                        }
+                    }
+                    runCatching {
+                        coil.Coil.imageLoader(context).memoryCache?.clear()
+                    }
+                    val imagePathsToThumb = stagedZipBackup.manifest.images.map { it.path }
+                    restoredImagesCount = imagePathsToThumb.size
+                    try {
+                        imagePathsToThumb.forEachIndexed { idx, imgPath ->
+                            coroutineContext.ensureActive()
+                            com.example.data.util.ProductImageStorage.ensureThumbnailExists(context, imgPath)
+                            if (imagePathsToThumb.isNotEmpty() && (idx % 25 == 0 || idx == imagePathsToThumb.lastIndex)) {
+                                val pct = 80 + ((idx + 1) * 18 / imagePathsToThumb.size)
+                                onProgress(
+                                    com.example.data.backup.ZipBackupManager.BackupProgress(
+                                        "بازسازی تصاویر بندانگشتی (${idx + 1}/${imagePathsToThumb.size})...",
+                                        pct,
+                                        idx + 1,
+                                        imagePathsToThumb.size
+                                    )
+                                )
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                        // دیتابیس و تصاویر اصلی کاملاً ثبت شده‌اند؛ تامبنیل‌های باقی‌مانده در زمان نمایش خودکار ساخته می‌شوند
+                    }
+                    stagedZipBackup.cleanupStaging()
+                    com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                }
+
                 val summaryParts = buildList {
                     if (commitResult.restoredCustomersCount > 0 || replaceExisting) {
                         add("${PersianFormatters.toPersianDigits(commitResult.restoredCustomersCount.toString())} مشتری")
@@ -7312,6 +7656,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }
                     if (commitResult.restoredInventoryCount > 0 || replaceExisting) {
                         add("${PersianFormatters.toPersianDigits(commitResult.restoredInventoryCount.toString())} قلم انبار")
+                    }
+                    if (restoredImagesCount > 0) {
+                        add("${PersianFormatters.toPersianDigits(restoredImagesCount.toString())} تصویر کالا")
                     }
                     if (commitResult.restoredCreditsCount > 0) {
                         add("${PersianFormatters.toPersianDigits(commitResult.restoredCreditsCount.toString())} اعتبار خرید")
@@ -7334,19 +7681,25 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 } else {
                     "فایل پشتیبان با موفقیت بررسی و با اطلاعات فعلی همگام‌سازی شد."
                 }
+                onProgress(com.example.data.backup.ZipBackupManager.BackupProgress("بازیابی با موفقیت تکمیل شد.", 100))
                 _toastEvents.emit(msg)
                 withContext(Dispatchers.Main) {
                     onComplete(true, msg)
                 }
             } catch (e: CancellationException) {
+                stagedZipBackup?.cleanupStaging()
                 throw e
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "restoreBackup post-commit side effects failed: ${e::class.java.simpleName}")
+                stagedZipBackup?.cleanupStaging()
                 val partialErr = "⚠️ اطلاعات دیتابیس با موفقیت بازیابی و ثبت شد، اما در اجرای عملیات جانبی پس از بازیابی (تنظیمات فروشگاه یا زمان‌بندی هشدارها) خطا رخ داد."
                 _toastEvents.emit(partialErr)
                 withContext(Dispatchers.Main) {
                     onComplete(false, partialErr)
                 }
+            }
+            } finally {
+                com.example.data.util.ProductImageStorage.unregisterActiveRestoreOperation(restoreOpId)
             }
         }
     }

@@ -6,15 +6,34 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
-import java.io.File
-import java.io.FileOutputStream
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
 /**
- * ابزار فشرده‌سازی خودکار و ذخیره تصاویر با فرمت WebP در حافظه داخلی برنامه (Internal Storage)
+ * ابزار فشرده‌سازی خودکار تصاویر کالاها (WebP اصلی حداکثر ۱۰۲۴ پیکسل با کیفیت ۸۲
+ * و Thumbnail حداکثر ۱۹۲ پیکسل با کیفیت ۷۵) با ذخیره‌سازی مبتنی بر محتوا (SHA-256)
+ * و مسیر نسبی مستقل از دستگاه.
  */
 object ImageCompressorUtil {
 
+    private const val TAG = "ImageCompressorUtil"
+
+    /**
+     * نسخه Suspend برای اجرا خارج از Main Thread (روی Dispatchers.IO).
+     */
+    suspend fun compressAndSaveImageAsync(context: Context, sourceUri: Uri): String? =
+        withContext(Dispatchers.IO) {
+            compressAndSaveImageToInternalStorage(context, sourceUri)
+        }
+
+    /**
+     * فشرده‌سازی، اصلاح چرخش EXIF، ذخیره تصویر اصلی (۱۰۲۴px، کیفیت ۸۲، WebP، نام‌گذاری SHA-256)
+     * و تولید خودکار Thumbnail (۱۹۲px، کیفیت ۷۵، WebP).
+     * خروجی: مسیر نسبی پایدار `product_images/img_<sha256>.webp`.
+     */
     fun compressAndSaveImageToInternalStorage(context: Context, sourceUri: Uri): String? {
         return try {
             val contentResolver = context.contentResolver
@@ -27,7 +46,9 @@ object ImageCompressorUtil {
             BitmapFactory.decodeStream(inputStream, null, options)
             inputStream?.close()
 
-            val maxDimension = 1024
+            if (options.outWidth <= 0 || options.outHeight <= 0) return null
+
+            val maxDimension = ProductImageStorage.MAX_ORIGINAL_DIMENSION
             var inSampleSize = 1
             if (options.outHeight > maxDimension || options.outWidth > maxDimension) {
                 val halfHeight = options.outHeight / 2
@@ -45,7 +66,7 @@ object ImageCompressorUtil {
             var originalBitmap = BitmapFactory.decodeStream(inputStream, null, decodeOptions) ?: return null
             inputStream?.close()
 
-            // اصلاح چرخشی تصویر بر اساس متادیتای EXIF
+            // ۲. اصلاح چرخشی تصویر بر اساس متادیتای EXIF
             try {
                 contentResolver.openInputStream(sourceUri)?.use { exifStream ->
                     val exif = ExifInterface(exifStream)
@@ -57,52 +78,61 @@ object ImageCompressorUtil {
                         ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
                     }
                     if (!matrix.isIdentity) {
-                        val rotated = Bitmap.createBitmap(originalBitmap, 0, 0, originalBitmap.width, originalBitmap.height, matrix, true)
-                        if (rotated != originalBitmap) {
+                        val rotated = Bitmap.createBitmap(
+                            originalBitmap,
+                            0,
+                            0,
+                            originalBitmap.width,
+                            originalBitmap.height,
+                            matrix,
+                            true
+                        )
+                        if (rotated !== originalBitmap) {
                             originalBitmap.recycle()
                             originalBitmap = rotated
                         }
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            }
 
-            // تغییر ابعاد دقیق تصویر
-            val width = originalBitmap.width
-            val height = originalBitmap.height
-            val scale = (maxDimension.toFloat() / maxOf(width, height)).coerceAtMost(1.0f)
-
-            val scaledBitmap = if (scale < 1.0f) {
-                val scaledW = (width * scale).toInt()
-                val scaledH = (height * scale).toInt()
+            // ۳. تغییر ابعاد دقیق با حفظ نسبت ابعاد (حداکثر ضلع ۱۰۲۴ پیکسل)
+            val (scaledW, scaledH) = ProductImageStorage.computeAspectPreservingSize(
+                originalBitmap.width,
+                originalBitmap.height,
+                maxDimension
+            )
+            val scaledBitmap = if (scaledW != originalBitmap.width || scaledH != originalBitmap.height) {
                 Bitmap.createScaledBitmap(originalBitmap, scaledW, scaledH, true)
             } else {
                 originalBitmap
             }
 
-            // ایجاد مسیر اختصاصی در حافظه داخلی (Internal Storage)
-            val imagesDir = File(context.filesDir, "product_images").apply { if (!exists()) mkdirs() }
-            val fileName = "img_${System.currentTimeMillis()}.webp"
-            val destFile = File(imagesDir, fileName)
-
-            val compressFormat = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                Bitmap.CompressFormat.WEBP_LOSSY
-            } else {
-                @Suppress("DEPRECATION")
-                Bitmap.CompressFormat.WEBP
+            val webpBytes = try {
+                ByteArrayOutputStream().use { baos ->
+                    val compressed = scaledBitmap.compress(
+                        ProductImageStorage.webpLossyFormat(),
+                        ProductImageStorage.ORIGINAL_WEBP_QUALITY,
+                        baos
+                    )
+                    if (!compressed) return null
+                    baos.toByteArray()
+                }
+            } finally {
+                if (scaledBitmap !== originalBitmap) {
+                    scaledBitmap.recycle()
+                }
+                originalBitmap.recycle()
             }
 
-            FileOutputStream(destFile).use { out ->
-                scaledBitmap.compress(compressFormat, 82, out)
-            }
-
-            if (scaledBitmap != originalBitmap) {
-                scaledBitmap.recycle()
-            }
-            originalBitmap.recycle()
-
-            Uri.fromFile(destFile).toString()
+            // ۴. ذخیره مبتنی بر SHA-256 + ایجاد خودکار Thumbnail (۱۹۲ پیکسل، کیفیت ۷۵)
+            ProductImageStorage.saveWebpBytesContentAddressed(
+                context = context,
+                webpBytes = webpBytes,
+                createThumbnail = true
+            )
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "Image compression failed: ${e::class.java.simpleName}")
             null
         }
     }
