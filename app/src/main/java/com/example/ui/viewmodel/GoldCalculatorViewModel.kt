@@ -7454,54 +7454,92 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun addCheque(cheque: ChequeEntity) {
-        if (cheque.amount <= 0L) {
-            viewModelScope.launch { _toastEvents.emit("⛔ مبلغ چک باید یک عدد معتبر و بیشتر از صفر باشد.") }
+        val validCheque = try {
+            com.example.data.util.ChequeValidation.validateCheque(cheque)
+        } catch (e: IllegalArgumentException) {
+            viewModelScope.launch { _toastEvents.emit("⛔ ${e.message}") }
             return
         }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                val inserted = financialMutex.withLock {
+            val inserted = try {
+                financialMutex.withLock {
                     db.withTransaction {
-                        val id = chequeDao.insertCheque(cheque)
-                        cheque.copy(id = id)
+                        val id = chequeDao.insertCheque(validCheque)
+                        validCheque.copy(id = id)
                     }
                 }
-                if (inserted.hasAlarm && inserted.status == ChequeEntity.STATUS_IN_PROGRESS) {
-                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), inserted)
-                }
-                _toastEvents.emit("چک با موفقیت ثبت شد")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("GoldCalculatorViewModel", "addCheque failed: ${e::class.java.simpleName}")
-                _toastEvents.emit("⛔ خطا در ثبت چک؛ تغییرات لغو شد.")
+                Log.e("GoldCalculatorViewModel", "addCheque DB commit failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت چک در دیتابیس؛ تغییرات لغو شد.")
+                return@launch
+            }
+
+            val alarmFailed = try {
+                if (inserted.hasAlarm && inserted.status == ChequeEntity.STATUS_IN_PROGRESS) {
+                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), inserted)
+                }
+                false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "addCheque alarm scheduling failed: ${e::class.java.simpleName}")
+                true
+            }
+
+            if (alarmFailed) {
+                _toastEvents.emit("چک با موفقیت ثبت شد، اما تنظیم یادآور سررسید با خطا مواجه شد.")
+            } else {
+                _toastEvents.emit("چک با موفقیت ثبت شد")
             }
         }
     }
 
     fun updateCheque(cheque: ChequeEntity) {
-        if (cheque.amount <= 0L) {
-            viewModelScope.launch { _toastEvents.emit("⛔ مبلغ چک باید یک عدد معتبر و بیشتر از صفر باشد.") }
+        if (cheque.id <= 0L) {
+            viewModelScope.launch { _toastEvents.emit("⛔ شناسه چک برای ویرایش معتبر نیست.") }
+            return
+        }
+        val validCheque = try {
+            com.example.data.util.ChequeValidation.validateCheque(cheque)
+        } catch (e: IllegalArgumentException) {
+            viewModelScope.launch { _toastEvents.emit("⛔ ${e.message}") }
             return
         }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 financialMutex.withLock {
                     db.withTransaction {
-                        chequeDao.updateCheque(cheque)
+                        chequeDao.updateCheque(validCheque)
                     }
                 }
-                if (cheque.hasAlarm && cheque.status == ChequeEntity.STATUS_IN_PROGRESS) {
-                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), cheque)
-                } else {
-                    ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
-                }
-                _toastEvents.emit("تغییرات چک ذخیره شد")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("GoldCalculatorViewModel", "updateCheque failed: ${e::class.java.simpleName}")
-                _toastEvents.emit("⛔ خطا در ویرایش چک؛ تغییرات لغو شد.")
+                Log.e("GoldCalculatorViewModel", "updateCheque DB commit failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ویرایش چک در دیتابیس؛ تغییرات لغو شد.")
+                return@launch
+            }
+
+            val alarmFailed = try {
+                if (validCheque.hasAlarm && validCheque.status == ChequeEntity.STATUS_IN_PROGRESS) {
+                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), validCheque)
+                } else {
+                    ChequeReminderManager.cancelChequeAlarms(getApplication(), validCheque.id)
+                }
+                false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateCheque alarm update failed: ${e::class.java.simpleName}")
+                true
+            }
+
+            if (alarmFailed) {
+                _toastEvents.emit("تغییرات چک ذخیره شد، اما به‌روزرسانی یادآور سررسید با خطا مواجه شد.")
+            } else {
+                _toastEvents.emit("تغییرات چک ذخیره شد")
             }
         }
     }
@@ -7514,36 +7552,71 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         chequeDao.deleteCheque(cheque)
                     }
                 }
-                ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
-                _toastEvents.emit("چک حذف شد")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("GoldCalculatorViewModel", "deleteCheque failed: ${e::class.java.simpleName}")
+                Log.e("GoldCalculatorViewModel", "deleteCheque DB commit failed: ${e::class.java.simpleName}")
                 _toastEvents.emit("⛔ خطا در حذف چک؛ تغییرات لغو شد.")
+                return@launch
+            }
+
+            val alarmFailed = try {
+                ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
+                false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "deleteCheque alarm cancel failed: ${e::class.java.simpleName}")
+                true
+            }
+
+            if (alarmFailed) {
+                _toastEvents.emit("چک حذف شد، اما لغو یادآور آن با خطا مواجه شد.")
+            } else {
+                _toastEvents.emit("چک حذف شد")
             }
         }
     }
 
     fun updateChequeStatus(cheque: ChequeEntity, newStatus: String) {
+        val cleanStatus = newStatus.trim()
+        if (cleanStatus !in com.example.data.util.ChequeValidation.VALID_STATUSES) {
+            viewModelScope.launch { _toastEvents.emit("⛔ وضعیت انتخاب‌شده برای چک معتبر نیست.") }
+            return
+        }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 financialMutex.withLock {
                     db.withTransaction {
-                        chequeDao.updateChequeStatus(cheque.id, newStatus)
+                        chequeDao.updateChequeStatus(cheque.id, cleanStatus)
                     }
                 }
-                if (newStatus != ChequeEntity.STATUS_IN_PROGRESS) {
-                    ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
-                } else if (cheque.hasAlarm) {
-                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), cheque.copy(status = newStatus))
-                }
-                _toastEvents.emit("وضعیت چک به «$newStatus» تغییر یافت")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("GoldCalculatorViewModel", "updateChequeStatus failed: ${e::class.java.simpleName}")
+                Log.e("GoldCalculatorViewModel", "updateChequeStatus DB commit failed: ${e::class.java.simpleName}")
                 _toastEvents.emit("⛔ خطا در تغییر وضعیت چک؛ تغییرات لغو شد.")
+                return@launch
+            }
+
+            val alarmFailed = try {
+                if (cleanStatus != ChequeEntity.STATUS_IN_PROGRESS) {
+                    ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
+                } else if (cheque.hasAlarm) {
+                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), cheque.copy(status = cleanStatus))
+                }
+                false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateChequeStatus alarm update failed: ${e::class.java.simpleName}")
+                true
+            }
+
+            if (alarmFailed) {
+                _toastEvents.emit("وضعیت چک به «$cleanStatus» تغییر یافت، اما به‌روزرسانی یادآور با خطا مواجه شد.")
+            } else {
+                _toastEvents.emit("وضعیت چک به «$cleanStatus» تغییر یافت")
             }
         }
     }
@@ -7556,6 +7629,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         chequeDao.updateChequeAlarm(cheque.id, enabled)
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "toggleChequeAlarm DB commit failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در تغییر یادآور چک؛ تغییرات لغو شد.")
+                return@launch
+            }
+
+            try {
                 val updated = cheque.copy(hasAlarm = enabled)
                 if (enabled && updated.status == ChequeEntity.STATUS_IN_PROGRESS) {
                     ChequeReminderManager.scheduleChequeAlarms(getApplication(), updated)
@@ -7565,8 +7647,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("GoldCalculatorViewModel", "toggleChequeAlarm failed: ${e::class.java.simpleName}")
-                _toastEvents.emit("⛔ خطا در تغییر یادآور چک؛ تغییرات لغو شد.")
+                Log.e("GoldCalculatorViewModel", "toggleChequeAlarm alarm scheduling failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("تنظیم یادآور ذخیره شد، اما زمان‌بندی هشدار سیستم با خطا مواجه شد.")
             }
         }
     }

@@ -19,6 +19,12 @@ import com.example.data.util.MoneyMath
 import com.example.ui.components.ReturnDispositionScenario
 import com.example.ui.viewmodel.GoldCalculatorViewModel
 import com.example.ui.viewmodel.InvoiceMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -92,6 +98,34 @@ class ZarNegarQaAccountingAndPaymentsTest {
         }
         mainShadow.idle()
         return condition()
+    }
+
+    private suspend fun awaitNextToast(
+        vm: GoldCalculatorViewModel,
+        timeoutMs: Long = 5_000L,
+        action: () -> Unit
+    ): String? {
+        val mainShadow = Shadows.shadowOf(Looper.getMainLooper())
+        val received = AtomicReference<String?>(null)
+        val collectorJob = CoroutineScope(Dispatchers.Unconfined).launch(start = CoroutineStart.UNDISPATCHED) {
+            vm.toastEvents.collect { msg ->
+                if (received.compareAndSet(null, msg)) {
+                    cancel()
+                }
+            }
+        }
+        try {
+            action()
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (received.get() == null && System.currentTimeMillis() < deadline) {
+                mainShadow.idle()
+                delay(15)
+            }
+            mainShadow.idle()
+            return received.get()
+        } finally {
+            collectorJob.cancel()
+        }
     }
 
     private fun buildInstallmentInvoice(
@@ -680,6 +714,170 @@ class ZarNegarQaAccountingAndPaymentsTest {
         assertTrue("applyAddedPayment accepted duplicate installmentNumber: $addOutcome", addOutcome is InvoiceMutationOutcome.Rejected)
         assertTrue("applySingleInstallmentPayment accepted duplicate installmentNumber: $singleOutcome", singleOutcome is InvoiceMutationOutcome.Rejected)
         assertTrue("applyFullSettlement accepted duplicate installmentNumber: $settleOutcome", settleOutcome is InvoiceMutationOutcome.Rejected)
+    }
+
+    @Test
+    fun scenario3_preCheck_balanceAndSettledMismatch_rejectedBeforeMutation_and_nonInstallmentDebtPreserved() {
+        // Case A: Stored remainingAmount mismatch (finalPrice=10M, paid=2M, stored remaining=6M != expected 8M)
+        val storedRemainingMismatch = buildInstallmentInvoice(
+            number = "QA-BAL-MISMATCH",
+            finalPrice = 10_000_000L,
+            paidAmount = 2_000_000L,
+            remainingAmount = 6_000_000L,
+            installments = listOf(
+                InvoiceInstallment(id = "bm1", installmentNumber = 1, amount = 3_000_000L, dueDateShamsi = "1405/09/01", dueTimestamp = 100L),
+                InvoiceInstallment(id = "bm2", installmentNumber = 2, amount = 3_000_000L, dueDateShamsi = "1405/10/01", dueTimestamp = 200L)
+            )
+        )
+        assertTrue(
+            "applyAddedPayment must reject stored remainingAmount mismatch",
+            InvoicePaymentLogic.applyAddedPayment(storedRemainingMismatch, 1_000_000L, "CASH", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+        assertTrue(
+            "applySingleInstallmentPayment must reject stored remainingAmount mismatch",
+            InvoicePaymentLogic.applySingleInstallmentPayment(storedRemainingMismatch, "bm1", "CASH", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+        assertTrue(
+            "applyFullSettlement must reject stored remainingAmount mismatch",
+            InvoicePaymentLogic.applyFullSettlement(storedRemainingMismatch, "CASH", "", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+
+        // Case B: isSettled == true while remainingAmount > 0
+        val settledFlagTrueWithDebt = buildInstallmentInvoice(
+            number = "QA-SETTLED-TRUE-DEBT",
+            finalPrice = 10_000_000L,
+            paidAmount = 2_000_000L,
+            remainingAmount = 8_000_000L,
+            installments = listOf(
+                InvoiceInstallment(id = "st1", installmentNumber = 1, amount = 4_000_000L, dueDateShamsi = "1405/09/01", dueTimestamp = 100L),
+                InvoiceInstallment(id = "st2", installmentNumber = 2, amount = 4_000_000L, dueDateShamsi = "1405/10/01", dueTimestamp = 200L)
+            )
+        ).copy(isSettled = true)
+        assertTrue(
+            "applyAddedPayment must reject isSettled=true when debt remains",
+            InvoicePaymentLogic.applyAddedPayment(settledFlagTrueWithDebt, 1_000_000L, "CASH", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+        assertTrue(
+            "applySingleInstallmentPayment must reject isSettled=true when debt remains",
+            InvoicePaymentLogic.applySingleInstallmentPayment(settledFlagTrueWithDebt, "st1", "CASH", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+        assertTrue(
+            "applyFullSettlement must reject isSettled=true when debt remains",
+            InvoicePaymentLogic.applyFullSettlement(settledFlagTrueWithDebt, "CASH", "", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+
+        // Case C: isSettled == false while remainingAmount == 0
+        val settledFlagFalseZeroDebt = buildInstallmentInvoice(
+            number = "QA-SETTLED-FALSE-ZERO",
+            finalPrice = 10_000_000L,
+            paidAmount = 10_000_000L,
+            remainingAmount = 0L,
+            installments = listOf(
+                InvoiceInstallment(id = "sf1", installmentNumber = 1, amount = 5_000_000L, dueDateShamsi = "1405/09/01", dueTimestamp = 100L, isPaid = true),
+                InvoiceInstallment(id = "sf2", installmentNumber = 2, amount = 5_000_000L, dueDateShamsi = "1405/10/01", dueTimestamp = 200L, isPaid = true)
+            )
+        ).copy(isSettled = false)
+        assertTrue(
+            "applyAddedPayment must reject isSettled=false when remainingAmount=0",
+            InvoicePaymentLogic.applyAddedPayment(settledFlagFalseZeroDebt, 1_000_000L, "CASH", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+        assertTrue(
+            "applySingleInstallmentPayment must reject isSettled=false when remainingAmount=0",
+            InvoicePaymentLogic.applySingleInstallmentPayment(settledFlagFalseZeroDebt, "sf1", "CASH", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+        assertTrue(
+            "applyFullSettlement must reject isSettled=false when remainingAmount=0",
+            InvoicePaymentLogic.applyFullSettlement(settledFlagFalseZeroDebt, "CASH", "", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+
+        // Case D: Non-installment debt invoice (COMBINED / STORE_CREDIT with blank installmentsJson) must still work
+        val combinedDebt = buildInstallmentInvoice(
+            number = "QA-COMBINED-OK",
+            finalPrice = 10_000_000L,
+            paidAmount = 4_000_000L,
+            remainingAmount = 6_000_000L,
+            installments = emptyList()
+        ).copy(paymentMethod = "COMBINED", installmentsJson = "")
+        val combinedAdd = InvoicePaymentLogic.applyAddedPayment(combinedDebt, 2_000_000L, "POS", "ملی", "1405/08/15", 500L)
+        assertTrue("Valid COMBINED debt invoice must succeed on addPayment: $combinedAdd", combinedAdd is InvoiceMutationOutcome.Success)
+        val combinedAfterAdd = (combinedAdd as InvoiceMutationOutcome.Success).updatedInvoice
+        assertEquals(6_000_000L, combinedAfterAdd.paidAmount)
+        assertEquals(4_000_000L, combinedAfterAdd.remainingAmount)
+        assertFalse(combinedAfterAdd.isSettled)
+
+        val combinedSettle = InvoicePaymentLogic.applyFullSettlement(combinedAfterAdd, "CASH", "", "", "1405/08/16", 600L)
+        assertTrue("Valid COMBINED debt invoice must succeed on fullSettlement: $combinedSettle", combinedSettle is InvoiceMutationOutcome.Success)
+        val combinedFinal = (combinedSettle as InvoiceMutationOutcome.Success).updatedInvoice
+        assertEquals(10_000_000L, combinedFinal.paidAmount)
+        assertEquals(0L, combinedFinal.remainingAmount)
+        assertTrue(combinedFinal.isSettled)
+
+        // Case E: Non-installment debt invoice with broken stored remainingAmount must be rejected
+        val brokenCombined = combinedDebt.copy(remainingAmount = 5_000_000L)
+        assertTrue(
+            InvoicePaymentLogic.applyAddedPayment(brokenCombined, 1_000_000L, "CASH", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+        assertTrue(
+            InvoicePaymentLogic.applyFullSettlement(brokenCombined, "CASH", "", "", "1405/08/15", 500L) is InvoiceMutationOutcome.Rejected
+        )
+    }
+
+    @Test
+    fun scenario3_rejectedViewModelPaymentOperations_leaveRoomDatabaseUntouched() = runBlocking {
+        val invInstallmentMismatchId = db.salesInvoiceDao().insertInvoice(
+            buildInstallmentInvoice(
+                number = "QA-VM-REJ-INST",
+                finalPrice = 10_000_000L,
+                paidAmount = 2_000_000L,
+                remainingAmount = 8_000_000L,
+                installments = listOf(
+                    InvoiceInstallment(id = "r1", installmentNumber = 1, amount = 3_000_000L, dueDateShamsi = "1405/09/01", dueTimestamp = 100L),
+                    InvoiceInstallment(id = "r2", installmentNumber = 2, amount = 3_000_000L, dueDateShamsi = "1405/10/01", dueTimestamp = 200L)
+                )
+            )
+        )
+        val invBalanceMismatchId = db.salesInvoiceDao().insertInvoice(
+            buildInstallmentInvoice(
+                number = "QA-VM-REJ-BAL",
+                finalPrice = 10_000_000L,
+                paidAmount = 2_000_000L,
+                remainingAmount = 7_000_000L, // inconsistent with finalPrice - paidAmount = 8M
+                installments = listOf(
+                    InvoiceInstallment(id = "b1", installmentNumber = 1, amount = 3_500_000L, dueDateShamsi = "1405/09/01", dueTimestamp = 100L),
+                    InvoiceInstallment(id = "b2", installmentNumber = 2, amount = 3_500_000L, dueDateShamsi = "1405/10/01", dueTimestamp = 200L)
+                )
+            )
+        )
+
+        val beforeInst = db.salesInvoiceDao().getInvoiceById(invInstallmentMismatchId)!!
+        val beforeBal = db.salesInvoiceDao().getInvoiceById(invBalanceMismatchId)!!
+        val vm = GoldCalculatorViewModel(app)
+
+        // 1. All 3 operations on installment-sum-mismatched invoice must reject and leave DB untouched
+        val t1 = awaitNextToast(vm) { vm.addPaymentToSalesInvoice(beforeInst, 2_000_000L, "CASH", "") }
+        assertNotNull("addPaymentToSalesInvoice must emit rejection toast", t1)
+        assertEquals(beforeInst, db.salesInvoiceDao().getInvoiceById(invInstallmentMismatchId))
+
+        val t2 = awaitNextToast(vm) { vm.payInvoiceInstallment(beforeInst, "r1", "POS", "ملت") }
+        assertNotNull("payInvoiceInstallment must emit rejection toast", t2)
+        assertEquals(beforeInst, db.salesInvoiceDao().getInvoiceById(invInstallmentMismatchId))
+
+        val t3 = awaitNextToast(vm) { vm.markSalesInvoiceAsSettled(beforeInst, "CASH", "", "تسویه") }
+        assertNotNull("markSalesInvoiceAsSettled must emit rejection toast", t3)
+        assertEquals(beforeInst, db.salesInvoiceDao().getInvoiceById(invInstallmentMismatchId))
+
+        // 2. All 3 operations on balance-mismatched invoice must reject and leave DB untouched
+        val t4 = awaitNextToast(vm) { vm.addPaymentToSalesInvoice(beforeBal, 1_000_000L, "CASH", "") }
+        assertNotNull("addPaymentToSalesInvoice must emit rejection toast for balance mismatch", t4)
+        assertEquals(beforeBal, db.salesInvoiceDao().getInvoiceById(invBalanceMismatchId))
+
+        val t5 = awaitNextToast(vm) { vm.payInvoiceInstallment(beforeBal, "b1", "CASH", "") }
+        assertNotNull("payInvoiceInstallment must emit rejection toast for balance mismatch", t5)
+        assertEquals(beforeBal, db.salesInvoiceDao().getInvoiceById(invBalanceMismatchId))
+
+        val t6 = awaitNextToast(vm) { vm.markSalesInvoiceAsSettled(beforeBal, "CASH", "", "") }
+        assertNotNull("markSalesInvoiceAsSettled must emit rejection toast for balance mismatch", t6)
+        assertEquals(beforeBal, db.salesInvoiceDao().getInvoiceById(invBalanceMismatchId))
     }
 
     // =========================================================================

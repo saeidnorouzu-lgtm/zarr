@@ -13,6 +13,7 @@ import com.example.data.db.SalesInvoiceEntity
 import com.example.data.model.GoldType
 import com.example.data.model.InvoiceGoldItem
 import com.example.data.model.InvoiceInstallment
+import com.example.data.util.ChequeValidation
 import com.example.ui.viewmodel.GoldCalculatorViewModel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -564,7 +565,7 @@ class FinancialTransactionTest {
                 amount = -10_000L,
                 issueDateShamsi = "1405/08/01",
                 dueDateShamsi = "1405/09/01",
-                dueTimestamp = 1000L,
+                dueTimestamp = ChequeValidation.computeDueTimestamp("1405/09/01"),
                 hasAlarm = false
             )
         )
@@ -579,7 +580,7 @@ class FinancialTransactionTest {
             amount = 25_000_000L,
             issueDateShamsi = "1405/08/01",
             dueDateShamsi = "1405/09/15",
-            dueTimestamp = 2000L,
+            dueTimestamp = ChequeValidation.computeDueTimestamp("1405/09/15"),
             hasAlarm = false
         )
         viewModel.addCheque(validCheque)

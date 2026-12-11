@@ -166,6 +166,38 @@ object InvoicePaymentLogic {
     }
 
     /**
+     * اعتبارسنجی یکپارچه تراز مالی (مبلغ نهایی، پرداختی، مانده ذخیره‌شده، وضعیت تسویه)
+     * و ساختار/تراز اقساط فاکتور پیش از اعمال تغییر و پس از محاسبه خروجی نهایی.
+     */
+    fun validateInvoiceFinancialAndInstallmentState(
+        invoice: SalesInvoiceEntity,
+        invoiceLabel: String = invoice.invoiceNumber
+    ): Pair<InvoiceBalanceSnapshot, List<InvoiceInstallment>> {
+        val labelSuffix = if (invoiceLabel.isNotBlank()) " $invoiceLabel" else ""
+        val snap = computeInvoiceBalanceSnapshot(invoice)
+        val storedRemaining = validateNonNegative(invoice.remainingAmount, "مانده بدهی فاکتور$labelSuffix")
+        if (storedRemaining != snap.remainingAmount) {
+            throw IllegalArgumentException(
+                "مانده بدهی ذخیره‌شده فاکتور$labelSuffix (${PersianFormatters.formatCurrency(storedRemaining)} ت) با مانده واقعی (${PersianFormatters.formatCurrency(snap.remainingAmount)} ت) همخوانی ندارد."
+            )
+        }
+        if (invoice.isSettled != snap.isSettled) {
+            throw IllegalArgumentException(
+                "وضعیت تسویه فاکتور$labelSuffix با مانده واقعی بدهی (${PersianFormatters.formatCurrency(snap.remainingAmount)} ت) همخوانی ندارد."
+            )
+        }
+        val validatedInstallments = validateInvoiceInstallmentsConsistency(
+            paymentMethod = invoice.paymentMethod,
+            remainingAmount = snap.remainingAmount,
+            isSettled = snap.isSettled,
+            isVoided = invoice.isVoided,
+            installmentsJson = invoice.installmentsJson,
+            invoiceLabel = invoiceLabel
+        )
+        return snap to validatedInstallments
+    }
+
+    /**
      * منبع واحد و قطعی محاسبه مبلغ تسویه‌شده، مانده بدهی و وضعیت تسویه هنگام صدور یا بازسنجی فاکتور.
      * - مانده بدهی همیشه به‌صورت قطعی از (مبلغ نهایی - مبلغ تسویه‌شده) محاسبه می‌شود و به passedRemainingAmount مستقل وابسته نیست.
      * - مقادیر منفی یا پرداخت مازاد غیرمجاز با خطای صریح متوقف می‌شوند.
@@ -345,8 +377,8 @@ object InvoicePaymentLogic {
         if (invoice.isVoided) {
             return InvoiceMutationOutcome.Rejected("⛔ امکان تسویه فاکتور باطل‌شده وجود ندارد.")
         }
-        val snap = try {
-            computeInvoiceBalanceSnapshot(invoice)
+        val (snap, parsedInstallments) = try {
+            validateInvoiceFinancialAndInstallmentState(invoice)
         } catch (e: IllegalArgumentException) {
             return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
         }
@@ -354,18 +386,6 @@ object InvoicePaymentLogic {
             return InvoiceMutationOutcome.Rejected("این فاکتور قبلاً به طور کامل تسویه شده است.")
         }
 
-        val parsedInstallments = try {
-            InvoiceInstallment.listFromJsonStrict(invoice.installmentsJson)
-        } catch (e: IllegalArgumentException) {
-            return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
-        }
-        if (isInstallmentPaymentMethod(invoice.paymentMethod)) {
-            if (parsedInstallments.isEmpty() || parsedInstallments.none { !it.isPaid }) {
-                return InvoiceMutationOutcome.Rejected(
-                    "⛔ برنامه اقساط این فاکتور اقساطی خالی یا فاقد قسط پرداخت‌نشده است؛ پیش از تسویه باید اقساط تراز و اصلاح شوند."
-                )
-            }
-        }
         val updatedInstallments = try {
             reconcileUnpaidInstallmentsToRemaining(
                 installments = parsedInstallments,
@@ -397,15 +417,22 @@ object InvoicePaymentLogic {
         val existingNotes = invoice.notes.trim()
         val newNotes = if (existingNotes.isBlank()) settlementNote else "$existingNotes | $settlementNote"
 
+        val updatedInvoice = invoice.copy(
+            isSettled = true,
+            paidAmount = snap.finalPrice,
+            remainingAmount = 0L,
+            installmentsJson = updatedJson,
+            notes = newNotes,
+            bankAccountInfo = if (bankAccountInfo.isNotBlank()) bankAccountInfo else invoice.bankAccountInfo
+        )
+        try {
+            validateInvoiceFinancialAndInstallmentState(updatedInvoice)
+        } catch (e: IllegalArgumentException) {
+            return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
+        }
+
         return InvoiceMutationOutcome.Success(
-            updatedInvoice = invoice.copy(
-                isSettled = true,
-                paidAmount = snap.finalPrice,
-                remainingAmount = 0L,
-                installmentsJson = updatedJson,
-                notes = newNotes,
-                bankAccountInfo = if (bankAccountInfo.isNotBlank()) bankAccountInfo else invoice.bankAccountInfo
-            ),
+            updatedInvoice = updatedInvoice,
             appliedAmount = snap.remainingAmount,
             settledNow = true
         )
@@ -425,8 +452,8 @@ object InvoicePaymentLogic {
         if (invoice.isVoided) {
             return InvoiceMutationOutcome.Rejected("⛔ امکان ثبت پرداخت قسط روی فاکتور باطل‌شده وجود ندارد.")
         }
-        val snap = try {
-            computeInvoiceBalanceSnapshot(invoice)
+        val (snap, validatedInstallments) = try {
+            validateInvoiceFinancialAndInstallmentState(invoice)
         } catch (e: IllegalArgumentException) {
             return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
         }
@@ -434,11 +461,7 @@ object InvoicePaymentLogic {
             return InvoiceMutationOutcome.Rejected("⛔ این فاکتور قبلاً به طور کامل تسویه شده است.")
         }
 
-        val list = try {
-            InvoiceInstallment.listFromJsonStrict(invoice.installmentsJson).toMutableList()
-        } catch (e: IllegalArgumentException) {
-            return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
-        }
+        val list = validatedInstallments.toMutableList()
         val targetIndex = list.indexOfFirst { it.id == installmentId }
         if (targetIndex == -1) {
             return InvoiceMutationOutcome.Rejected("⛔ قسط انتخاب‌شده یافت نشد.")
@@ -508,16 +531,23 @@ object InvoicePaymentLogic {
         val nextDueShamsi = if (settlement.isSettled) "" else (nextUnpaid?.dueDateShamsi ?: invoice.dueDateShamsi)
         val nextDueTimestamp = if (settlement.isSettled) 0L else (nextUnpaid?.dueTimestamp ?: invoice.dueTimestamp)
 
+        val updatedInvoice = invoice.copy(
+            paidAmount = settlement.paidAmount,
+            remainingAmount = settlement.remainingAmount,
+            isSettled = settlement.isSettled,
+            installmentsJson = updatedJson,
+            notes = newNotes,
+            dueDateShamsi = nextDueShamsi,
+            dueTimestamp = nextDueTimestamp
+        )
+        try {
+            validateInvoiceFinancialAndInstallmentState(updatedInvoice)
+        } catch (e: IllegalArgumentException) {
+            return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
+        }
+
         return InvoiceMutationOutcome.Success(
-            updatedInvoice = invoice.copy(
-                paidAmount = settlement.paidAmount,
-                remainingAmount = settlement.remainingAmount,
-                isSettled = settlement.isSettled,
-                installmentsJson = updatedJson,
-                notes = newNotes,
-                dueDateShamsi = nextDueShamsi,
-                dueTimestamp = nextDueTimestamp
-            ),
+            updatedInvoice = updatedInvoice,
             appliedAmount = effectivePaid,
             settledNow = settlement.isSettled,
             paidInstallmentNumber = target.installmentNumber
@@ -543,8 +573,8 @@ object InvoicePaymentLogic {
         } catch (e: IllegalArgumentException) {
             return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
         }
-        val snap = try {
-            computeInvoiceBalanceSnapshot(invoice)
+        val (snap, validatedInstallments) = try {
+            validateInvoiceFinancialAndInstallmentState(invoice)
         } catch (e: IllegalArgumentException) {
             return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
         }
@@ -571,17 +601,7 @@ object InvoicePaymentLogic {
 
         var nextDueShamsi = if (settlement.isSettled) "" else invoice.dueDateShamsi
         var nextDueTimestamp = if (settlement.isSettled) 0L else invoice.dueTimestamp
-        val requiresInstallments = isInstallmentPaymentMethod(invoice.paymentMethod)
-        val parsedInstList = try {
-            InvoiceInstallment.listFromJsonStrict(invoice.installmentsJson).toMutableList()
-        } catch (e: IllegalArgumentException) {
-            return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
-        }
-        if (requiresInstallments && (parsedInstList.isEmpty() || parsedInstList.none { !it.isPaid })) {
-            return InvoiceMutationOutcome.Rejected(
-                "⛔ برنامه اقساط این فاکتور اقساطی خالی یا فاقد قسط پرداخت‌نشده معتبر است؛ ابتدا اقساط را اصلاح کنید."
-            )
-        }
+        val parsedInstList = validatedInstallments.toMutableList()
         val updatedInstallmentsJson = if (parsedInstList.isNotEmpty()) {
             val reconciled = try {
                 if (settlement.isSettled) {
@@ -650,17 +670,24 @@ object InvoicePaymentLogic {
         val paymentNote = "واریز ${PersianFormatters.formatCurrency(safeAdded)} ت ($methodLabel) در $todayShamsi"
         val newNotes = if (existingNotes.isBlank()) paymentNote else "$existingNotes | $paymentNote"
 
+        val updatedInvoice = invoice.copy(
+            paidAmount = settlement.paidAmount,
+            remainingAmount = settlement.remainingAmount,
+            isSettled = settlement.isSettled,
+            installmentsJson = updatedInstallmentsJson,
+            dueDateShamsi = nextDueShamsi,
+            dueTimestamp = nextDueTimestamp,
+            notes = newNotes,
+            bankAccountInfo = if (bankAccountInfo.isNotBlank()) bankAccountInfo else invoice.bankAccountInfo
+        )
+        try {
+            validateInvoiceFinancialAndInstallmentState(updatedInvoice)
+        } catch (e: IllegalArgumentException) {
+            return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
+        }
+
         return InvoiceMutationOutcome.Success(
-            updatedInvoice = invoice.copy(
-                paidAmount = settlement.paidAmount,
-                remainingAmount = settlement.remainingAmount,
-                isSettled = settlement.isSettled,
-                installmentsJson = updatedInstallmentsJson,
-                dueDateShamsi = nextDueShamsi,
-                dueTimestamp = nextDueTimestamp,
-                notes = newNotes,
-                bankAccountInfo = if (bankAccountInfo.isNotBlank()) bankAccountInfo else invoice.bankAccountInfo
-            ),
+            updatedInvoice = updatedInvoice,
             appliedAmount = safeAdded,
             settledNow = settlement.isSettled
         )

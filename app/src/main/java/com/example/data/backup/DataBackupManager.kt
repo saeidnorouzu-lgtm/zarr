@@ -1069,7 +1069,7 @@ object DataBackupManager {
         }
 
         payload.cheques.forEachIndexed { idx, ch ->
-            requireNonNeg(ch.amount, "مبلغ چک شماره ${idx + 1}")
+            com.example.data.util.ChequeValidation.validateCheque(ch, "شماره ${idx + 1}")
         }
 
         payload.priceAlerts.forEachIndexed { idx, al ->

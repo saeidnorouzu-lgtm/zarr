@@ -20,13 +20,20 @@ import com.example.data.model.GoldType
 import com.example.data.model.InvoiceGoldItem
 import com.example.data.model.InvoiceInstallment
 import com.example.data.model.RefundReceipt
+import com.example.data.util.ChequeValidation
 import com.example.data.util.GoldBarcodeUtil
 import com.example.data.util.NetworkUtils
 import com.example.ui.components.ReturnDispositionScenario
 import com.example.ui.components.SplitIngotSpec
 import com.example.ui.viewmodel.GoldCalculatorViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
@@ -101,6 +108,34 @@ class ZarNegarQaInventoryMeltChequeBackupOfflineTest {
         }
         mainShadow.idle()
         return condition()
+    }
+
+    private suspend fun awaitNextToast(
+        vm: GoldCalculatorViewModel,
+        timeoutMs: Long = 5_000L,
+        action: () -> Unit
+    ): String? {
+        val mainShadow = Shadows.shadowOf(Looper.getMainLooper())
+        val received = AtomicReference<String?>(null)
+        val collectorJob = CoroutineScope(Dispatchers.Unconfined).launch(start = CoroutineStart.UNDISPATCHED) {
+            vm.toastEvents.collect { msg ->
+                if (received.compareAndSet(null, msg)) {
+                    cancel()
+                }
+            }
+        }
+        try {
+            action()
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (received.get() == null && System.currentTimeMillis() < deadline) {
+                mainShadow.idle()
+                delay(15)
+            }
+            mainShadow.idle()
+            return received.get()
+        } finally {
+            collectorJob.cancel()
+        }
     }
 
     // =========================================================================
@@ -539,7 +574,7 @@ class ZarNegarQaInventoryMeltChequeBackupOfflineTest {
                 amount = 45_000_000L,
                 issueDateShamsi = "1405/08/01",
                 dueDateShamsi = "1405/09/15",
-                dueTimestamp = 1_800_000_000_000L,
+                dueTimestamp = ChequeValidation.computeDueTimestamp("1405/09/15"),
                 hasAlarm = false
             )
         )
@@ -552,7 +587,7 @@ class ZarNegarQaInventoryMeltChequeBackupOfflineTest {
                 amount = 80_000_000L,
                 issueDateShamsi = "1405/08/02",
                 dueDateShamsi = "1405/10/01",
-                dueTimestamp = 1_810_000_000_000L,
+                dueTimestamp = ChequeValidation.computeDueTimestamp("1405/10/01"),
                 hasAlarm = false
             )
         )
@@ -579,31 +614,166 @@ class ZarNegarQaInventoryMeltChequeBackupOfflineTest {
 
     /**
      * QA Validation Check (Scenario 8):
-     * addCheque must reject a cheque with blank required identifying fields (chequeNumber / bankName / accountHolder).
+     * addCheque must reject a cheque with blank required fields (accountHolder / dueDateShamsi / invalid dueTimestamp).
      */
     @Test
     fun scenario8_chequeManagement_mustRejectBlankRequiredChequeFields() = runBlocking {
         val vm = GoldCalculatorViewModel(app)
-        vm.addCheque(
-            ChequeEntity(
-                type = ChequeEntity.TYPE_PAYABLE,
-                chequeNumber = "",
-                bankName = "",
-                accountHolder = "",
-                amount = 15_000_000L,
-                issueDateShamsi = "1405/08/01",
-                dueDateShamsi = "",
-                dueTimestamp = 0L,
-                hasAlarm = false
+        val rejectionToast = awaitNextToast(vm) {
+            vm.addCheque(
+                ChequeEntity(
+                    type = ChequeEntity.TYPE_PAYABLE,
+                    chequeNumber = "",
+                    bankName = "",
+                    accountHolder = "",
+                    amount = 15_000_000L,
+                    issueDateShamsi = "1405/08/01",
+                    dueDateShamsi = "",
+                    dueTimestamp = 0L,
+                    hasAlarm = false
+                )
             )
-        )
-        Thread.sleep(400)
+        }
+        assertNotNull("addCheque must emit a validation rejection toast", rejectionToast)
         val saved = db.chequeDao().getAllChequesList()
         assertEquals(
             "addCheque must reject cheques with blank chequeNumber/bankName/accountHolder/dueDateShamsi, but persisted: $saved",
             0,
             saved.size
         )
+    }
+
+    @Test
+    fun scenario8_addCheque_preservesOptionalNumberAndBank_and_rejectsInvalidDatesTimestampsTypesStatusesAlarms() = runBlocking {
+        val vm = GoldCalculatorViewModel(app)
+        val validDueDate = "1405/09/20"
+        val validDueTs = ChequeValidation.computeDueTimestamp(validDueDate)
+        val otherDueTs = ChequeValidation.computeDueTimestamp("1405/10/05")
+
+        // 1. Optional chequeNumber & bankName blank MUST succeed (aligned with ChequeManagementBottomSheet UI)
+        vm.addCheque(
+            ChequeEntity(
+                type = ChequeEntity.TYPE_RECEIVABLE,
+                chequeNumber = "",
+                bankName = "",
+                accountHolder = "محمد رضایی",
+                amount = 18_000_000L,
+                issueDateShamsi = "1405/08/10",
+                dueDateShamsi = validDueDate,
+                dueTimestamp = validDueTs,
+                hasAlarm = false
+            )
+        )
+        assertTrue(waitUntil { db.chequeDao().getAllChequesList().size == 1 })
+
+        // 2. Short regular cheque serial (not a 16-digit Sayad ID) MUST succeed
+        vm.addCheque(
+            ChequeEntity(
+                type = ChequeEntity.TYPE_PAYABLE,
+                chequeNumber = "84521",
+                bankName = "تجارت",
+                accountHolder = "کارگاه طلاسازی",
+                amount = 22_000_000L,
+                issueDateShamsi = "",
+                dueDateShamsi = validDueDate,
+                dueTimestamp = validDueTs,
+                hasAlarm = false
+            )
+        )
+        assertTrue(waitUntil { db.chequeDao().getAllChequesList().size == 2 })
+
+        // 3. Invalid cheques MUST all be rejected without inserting into DB
+        val baseValid = ChequeEntity(
+            type = ChequeEntity.TYPE_RECEIVABLE,
+            chequeNumber = "9001",
+            bankName = "ملی",
+            accountHolder = "مشتری معتبر",
+            amount = 10_000_000L,
+            issueDateShamsi = "1405/08/10",
+            dueDateShamsi = validDueDate,
+            dueTimestamp = validDueTs,
+            status = ChequeEntity.STATUS_IN_PROGRESS,
+            hasAlarm = false,
+            alarmDaysBefore = 1
+        )
+        val invalidCases = listOf(
+            "blank accountHolder" to baseValid.copy(accountHolder = "   "),
+            "invalid Shamsi dueDate" to baseValid.copy(dueDateShamsi = "1405/13/45"),
+            "mismatched dueTimestamp" to baseValid.copy(dueTimestamp = otherDueTs),
+            "invalid type" to baseValid.copy(type = "UNKNOWN_TYPE"),
+            "invalid status" to baseValid.copy(status = "INVALID_STATUS"),
+            "negative alarmDaysBefore" to baseValid.copy(alarmDaysBefore = -1),
+            "excessive alarmDaysBefore" to baseValid.copy(alarmDaysBefore = 31)
+        )
+        invalidCases.forEach { (label, badCheque) ->
+            val toast = awaitNextToast(vm) { vm.addCheque(badCheque) }
+            assertNotNull("addCheque must emit error toast for $label", toast)
+            assertEquals("DB count must remain unchanged for $label", 2, db.chequeDao().getAllChequesList().size)
+        }
+    }
+
+    @Test
+    fun scenario8_updateCheque_rejectsInvalidFieldsAndPreservesOriginalInDb() = runBlocking {
+        val vm = GoldCalculatorViewModel(app)
+        val initialDue = "1405/09/15"
+        val initialTs = ChequeValidation.computeDueTimestamp(initialDue)
+        val updatedDue = "1405/10/12"
+        val updatedTs = ChequeValidation.computeDueTimestamp(updatedDue)
+
+        vm.addCheque(
+            ChequeEntity(
+                type = ChequeEntity.TYPE_RECEIVABLE,
+                chequeNumber = "77441",
+                bankName = "ملت",
+                accountHolder = "صاحب حساب اصلی",
+                amount = 30_000_000L,
+                issueDateShamsi = "1405/08/01",
+                dueDateShamsi = initialDue,
+                dueTimestamp = initialTs,
+                status = ChequeEntity.STATUS_IN_PROGRESS,
+                hasAlarm = false,
+                alarmDaysBefore = 2
+            )
+        )
+        assertTrue(waitUntil { db.chequeDao().getAllChequesList().size == 1 })
+        val original = db.chequeDao().getAllChequesList().single()
+
+        val invalidUpdates = listOf(
+            "zero amount" to original.copy(amount = 0L),
+            "negative amount" to original.copy(amount = -1_000_000L),
+            "blank accountHolder" to original.copy(accountHolder = " "),
+            "invalid Shamsi dueDate" to original.copy(dueDateShamsi = "1405/14/01"),
+            "mismatched dueTimestamp" to original.copy(dueDateShamsi = updatedDue, dueTimestamp = initialTs),
+            "invalid type" to original.copy(type = "BOGUS"),
+            "invalid status" to original.copy(status = "BOGUS"),
+            "negative alarmDaysBefore" to original.copy(alarmDaysBefore = -2),
+            "excessive alarmDaysBefore" to original.copy(alarmDaysBefore = 45)
+        )
+        invalidUpdates.forEach { (label, badUpdate) ->
+            val toast = awaitNextToast(vm) { vm.updateCheque(badUpdate) }
+            assertNotNull("updateCheque must emit error toast for $label", toast)
+            assertEquals("Original cheque in DB must remain unchanged after rejected $label", original, db.chequeDao().getChequeById(original.id))
+        }
+
+        // Valid update (including optional blank chequeNumber/bankName + matching updated dueTimestamp) MUST succeed
+        val validUpdated = original.copy(
+            chequeNumber = "",
+            bankName = "",
+            accountHolder = "صاحب حساب جدید",
+            amount = 35_000_000L,
+            dueDateShamsi = updatedDue,
+            dueTimestamp = updatedTs,
+            alarmDaysBefore = 5
+        )
+        vm.updateCheque(validUpdated)
+        assertTrue(waitUntil { db.chequeDao().getChequeById(original.id)?.amount == 35_000_000L })
+        val persisted = db.chequeDao().getChequeById(original.id)!!
+        assertEquals("صاحب حساب جدید", persisted.accountHolder)
+        assertEquals("", persisted.chequeNumber)
+        assertEquals("", persisted.bankName)
+        assertEquals(updatedDue, persisted.dueDateShamsi)
+        assertEquals(updatedTs, persisted.dueTimestamp)
+        assertEquals(5, persisted.alarmDaysBefore)
     }
 
     // =========================================================================
@@ -681,7 +851,7 @@ class ZarNegarQaInventoryMeltChequeBackupOfflineTest {
                 amount = 10_000_000L,
                 issueDateShamsi = "1405/08/10",
                 dueDateShamsi = "1405/10/10",
-                dueTimestamp = 2_000L
+                dueTimestamp = ChequeValidation.computeDueTimestamp("1405/10/10")
             )
         )
         db.priceAlertDao().insertAlert(
@@ -762,6 +932,94 @@ class ZarNegarQaInventoryMeltChequeBackupOfflineTest {
         assertTrue(awaitLatchWithMainLooper(mergeLatch))
         assertTrue(mergeOk.get())
         assertEquals(2, db.customerDao().getAllCustomersList().size)
+    }
+
+    @Test
+    fun scenario9_backupValidationAndRestore_rejectsInvalidChequesAndPreservesLiveDb() = runBlocking {
+        // Seed live DB records that MUST remain completely untouched when bad backup restore is rejected
+        val liveCustomerId = db.customerDao().insertCustomer(
+            CustomerEntity(name = "مشتری زنده", phone = "09120009988")
+        )
+        val liveDueTs = ChequeValidation.computeDueTimestamp("1405/11/01")
+        val liveChequeId = db.chequeDao().insertCheque(
+            ChequeEntity(
+                type = ChequeEntity.TYPE_RECEIVABLE,
+                chequeNumber = "LIVE-1",
+                bankName = "سامان",
+                accountHolder = "مشتری زنده",
+                amount = 12_000_000L,
+                issueDateShamsi = "1405/08/10",
+                dueDateShamsi = "1405/11/01",
+                dueTimestamp = liveDueTs
+            )
+        )
+        val liveChequeBefore = db.chequeDao().getChequeById(liveChequeId)!!
+
+        val validBackupDue = "1405/10/15"
+        val validBackupTs = ChequeValidation.computeDueTimestamp(validBackupDue)
+        val mismatchedBackupTs = ChequeValidation.computeDueTimestamp("1405/10/20")
+        val validBackupCheque = ChequeEntity(
+            id = 50L,
+            type = ChequeEntity.TYPE_PAYABLE,
+            chequeNumber = "BK-50",
+            bankName = "ملت",
+            accountHolder = "طرف حساب بکاپ",
+            amount = 20_000_000L,
+            issueDateShamsi = "1405/08/05",
+            dueDateShamsi = validBackupDue,
+            dueTimestamp = validBackupTs,
+            status = ChequeEntity.STATUS_IN_PROGRESS,
+            hasAlarm = false,
+            alarmDaysBefore = 1
+        )
+        val validPayload = DataBackupManager.BackupPayload(
+            version = 4,
+            createdAtShamsi = "1405/08/10",
+            timestamp = 1_700_000_000_000L,
+            customers = emptyList(),
+            invoices = emptyList(),
+            cheques = listOf(validBackupCheque)
+        )
+        // Sanity check: valid payload passes
+        DataBackupManager.validateBackupPayload(validPayload)
+
+        val invalidBackupCheques = listOf(
+            "zero amount" to validBackupCheque.copy(amount = 0L),
+            "negative amount" to validBackupCheque.copy(amount = -10_000L),
+            "blank accountHolder" to validBackupCheque.copy(accountHolder = ""),
+            "invalid Shamsi dueDate" to validBackupCheque.copy(dueDateShamsi = "1405/00/10"),
+            "mismatched dueTimestamp" to validBackupCheque.copy(dueTimestamp = mismatchedBackupTs),
+            "invalid type" to validBackupCheque.copy(type = "UNKNOWN"),
+            "invalid status" to validBackupCheque.copy(status = "INVALID"),
+            "negative alarmDaysBefore" to validBackupCheque.copy(alarmDaysBefore = -1),
+            "excessive alarmDaysBefore" to validBackupCheque.copy(alarmDaysBefore = 35)
+        )
+
+        val vm = GoldCalculatorViewModel(app)
+        invalidBackupCheques.forEach { (label, badCheque) ->
+            val badPayload = validPayload.copy(cheques = listOf(badCheque))
+
+            var threw = false
+            try {
+                DataBackupManager.validateBackupPayload(badPayload)
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("validateBackupPayload must reject invalid cheque ($label)", threw)
+
+            val latch = CountDownLatch(1)
+            val restoreOk = AtomicBoolean(true)
+            vm.restoreBackup(badPayload, replaceExisting = true) { ok, _ ->
+                restoreOk.set(ok)
+                latch.countDown()
+            }
+            assertTrue("restoreBackup timed out for $label", awaitLatchWithMainLooper(latch))
+            assertFalse("restoreBackup must reject invalid cheque ($label)", restoreOk.get())
+
+            // Live DB must remain 100% intact
+            assertEquals("Live customer must remain intact after $label", liveCustomerId, db.customerDao().getAllCustomersList().single().id)
+            assertEquals("Live cheque must remain intact after $label", liveChequeBefore, db.chequeDao().getAllChequesList().single())
+        }
     }
 
     // =========================================================================
