@@ -1,0 +1,662 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg_modern"
+    android:orientation="vertical"
+    android:paddingLeft="5dp"
+    android:paddingTop="2dp"
+    android:paddingRight="5dp"
+    android:paddingBottom="2dp">
+
+    <!-- 1. Header Bar: Refresh (Left), Title & Logo (Right) -->
+    <RelativeLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="1dp"
+        android:paddingLeft="1dp"
+        android:paddingRight="1dp">
+
+        <!-- Refresh Button: Individual Interactive Target (Left) -->
+        <ImageButton
+            android:id="@+id/btn_refresh"
+            android:layout_width="26dp"
+            android:layout_height="26dp"
+            android:layout_alignParentStart="true"
+            android:layout_centerVertical="true"
+            android:background="@drawable/widget_refresh_bg"
+            android:contentDescription="بروزرسانی زنده"
+            android:scaleType="centerInside"
+            android:padding="3dp"
+            android:src="@drawable/ic_widget_refresh" />
+
+        <!-- Title, Last Update & Logo (Right) -->
+        <LinearLayout
+            android:id="@+id/header_branding"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_alignParentEnd="true"
+            android:layout_toEndOf="@id/btn_refresh"
+            android:layout_marginStart="6dp"
+            android:layout_centerVertical="true"
+            android:gravity="end|center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/tv_app_title"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:singleLine="true"
+                    android:ellipsize="end"
+                    android:text="زرنگر • تابلوی زنده بازار"
+                    android:textColor="#F3D87E"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:includeFontPadding="false" />
+
+                <TextView
+                    android:id="@+id/tv_last_update"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:singleLine="true"
+                    android:text="بروزرسانی: --:--"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:includeFontPadding="false" />
+            </LinearLayout>
+
+            <ImageView
+                android:id="@+id/iv_app_logo"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_marginStart="5dp"
+                android:contentDescription="@null"
+                android:src="@mipmap/ic_launcher" />
+        </LinearLayout>
+    </RelativeLayout>
+
+    <!-- 2. Rates Grid (2x2 Grid) -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:baselineAligned="false"
+        android:orientation="vertical">
+
+        <!-- Upper Row (Row 1) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:layout_marginBottom="2dp"
+            android:baselineAligned="false"
+            android:orientation="horizontal">
+
+            <!-- Item 2: سکه امامی / آیتم چپ بالا -->
+            <LinearLayout
+                android:id="@+id/cell_coin"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:layout_marginEnd="2dp"
+                android:background="@drawable/widget_card_glass"
+                android:gravity="center_vertical"
+                android:orientation="vertical"
+                android:paddingLeft="5dp"
+                android:paddingTop="2dp"
+                android:paddingRight="5dp"
+                android:paddingBottom="2dp">
+
+                <!-- Line 1: Title (Right) + Change Badge (Left) -->
+                <RelativeLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content">
+
+                    <!-- Right Side: Title + Icon -->
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentEnd="true"
+                        android:layout_centerVertical="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/tv_title_coin"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:singleLine="true"
+                            android:text="سکه امامی"
+                            android:textColor="#F8FAFC"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold"
+                            android:includeFontPadding="false" />
+
+                        <ImageView
+                            android:id="@+id/iv_icon_coin"
+                            android:layout_width="13dp"
+                            android:layout_height="13dp"
+                            android:layout_marginStart="3dp"
+                            android:contentDescription="@null"
+                            android:src="@drawable/ic_widget_coin" />
+                    </LinearLayout>
+
+                    <!-- Left Side: Change Percent Badge -->
+                    <TextView
+                        android:id="@+id/tv_change_coin"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentStart="true"
+                        android:layout_centerVertical="true"
+                        android:background="@drawable/widget_badge_neutral"
+                        android:gravity="center"
+                        android:paddingLeft="5dp"
+                        android:paddingTop="1dp"
+                        android:paddingRight="5dp"
+                        android:paddingBottom="1dp"
+                        android:singleLine="true"
+                        android:text="۰.۰٪"
+                        android:textColor="#94A3B8"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold"
+                        android:includeFontPadding="false" />
+                </RelativeLayout>
+
+                <!-- Line 2: Price (Right/Main) & Unit under name -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:gravity="end|center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/tv_unit_coin"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="3dp"
+                        android:text="تومان"
+                        android:textColor="#94A3B8"
+                        android:textSize="10.5sp"
+                        android:includeFontPadding="false" />
+
+                    <TextView
+                        android:id="@+id/tv_price_coin"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:singleLine="true"
+                        android:text="--"
+                        android:textColor="#F3D87E"
+                        android:textSize="19.5sp"
+                        android:textStyle="bold"
+                        android:includeFontPadding="false" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Item 1: طلای ۱۸ عیار / آیتم راست بالا -->
+            <LinearLayout
+                android:id="@+id/cell_gold18"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:layout_marginStart="2dp"
+                android:background="@drawable/widget_card_glass"
+                android:gravity="center_vertical"
+                android:orientation="vertical"
+                android:paddingLeft="5dp"
+                android:paddingTop="2dp"
+                android:paddingRight="5dp"
+                android:paddingBottom="2dp">
+
+                <!-- Line 1: Title (Right) + Change Badge (Left) -->
+                <RelativeLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content">
+
+                    <!-- Right Side: Title + Icon -->
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentEnd="true"
+                        android:layout_centerVertical="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/tv_title_gold18"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:singleLine="true"
+                            android:text="طلای ۱۸ عیار"
+                            android:textColor="#F8FAFC"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold"
+                            android:includeFontPadding="false" />
+
+                        <ImageView
+                            android:id="@+id/iv_icon_gold18"
+                            android:layout_width="13dp"
+                            android:layout_height="13dp"
+                            android:layout_marginStart="3dp"
+                            android:contentDescription="@null"
+                            android:src="@drawable/ic_widget_gold_ingot" />
+                    </LinearLayout>
+
+                    <!-- Left Side: Change Percent Badge -->
+                    <TextView
+                        android:id="@+id/tv_change_gold18"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentStart="true"
+                        android:layout_centerVertical="true"
+                        android:background="@drawable/widget_badge_neutral"
+                        android:gravity="center"
+                        android:paddingLeft="5dp"
+                        android:paddingTop="1dp"
+                        android:paddingRight="5dp"
+                        android:paddingBottom="1dp"
+                        android:singleLine="true"
+                        android:text="۰.۰٪"
+                        android:textColor="#94A3B8"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold"
+                        android:includeFontPadding="false" />
+                </RelativeLayout>
+
+                <!-- Line 2: Price (Right/Main) & Unit under name -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:gravity="end|center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/tv_unit_gold18"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="3dp"
+                        android:text="تومان"
+                        android:textColor="#94A3B8"
+                        android:textSize="10.5sp"
+                        android:includeFontPadding="false" />
+
+                    <TextView
+                        android:id="@+id/tv_price_gold18"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:singleLine="true"
+                        android:text="--"
+                        android:textColor="#F3D87E"
+                        android:textSize="19.5sp"
+                        android:textStyle="bold"
+                        android:includeFontPadding="false" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Lower Row (Row 2) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:baselineAligned="false"
+            android:orientation="horizontal">
+
+            <!-- Item 4: انس طلا / آیتم چپ پایین -->
+            <LinearLayout
+                android:id="@+id/cell_ons"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:layout_marginEnd="2dp"
+                android:background="@drawable/widget_card_glass"
+                android:gravity="center_vertical"
+                android:orientation="vertical"
+                android:paddingLeft="5dp"
+                android:paddingTop="2dp"
+                android:paddingRight="5dp"
+                android:paddingBottom="2dp">
+
+                <!-- Line 1: Title (Right) + Change Badge (Left) -->
+                <RelativeLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content">
+
+                    <!-- Right Side: Title + Icon -->
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentEnd="true"
+                        android:layout_centerVertical="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/tv_title_ons"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:singleLine="true"
+                            android:text="ربع سکه"
+                            android:textColor="#F8FAFC"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold"
+                            android:includeFontPadding="false" />
+
+                        <ImageView
+                            android:id="@+id/iv_icon_ons"
+                            android:layout_width="13dp"
+                            android:layout_height="13dp"
+                            android:layout_marginStart="3dp"
+                            android:contentDescription="@null"
+                            android:src="@drawable/ic_widget_coin" />
+                    </LinearLayout>
+
+                    <!-- Left Side: Change Percent Badge -->
+                    <TextView
+                        android:id="@+id/tv_change_ons"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentStart="true"
+                        android:layout_centerVertical="true"
+                        android:background="@drawable/widget_badge_neutral"
+                        android:gravity="center"
+                        android:paddingLeft="5dp"
+                        android:paddingTop="1dp"
+                        android:paddingRight="5dp"
+                        android:paddingBottom="1dp"
+                        android:singleLine="true"
+                        android:text="۰.۰٪"
+                        android:textColor="#94A3B8"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold"
+                        android:includeFontPadding="false" />
+                </RelativeLayout>
+
+                <!-- Line 2: Price (Right/Main) & Unit under name -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:gravity="end|center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/tv_unit_ons"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="3dp"
+                        android:text="تومان"
+                        android:textColor="#94A3B8"
+                        android:textSize="10.5sp"
+                        android:includeFontPadding="false" />
+
+                    <TextView
+                        android:id="@+id/tv_price_ons"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:singleLine="true"
+                        android:text="--"
+                        android:textColor="#FCD34D"
+                        android:textSize="19.5sp"
+                        android:textStyle="bold"
+                        android:includeFontPadding="false" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Item 3: تتر / آیتم راست پایین -->
+            <LinearLayout
+                android:id="@+id/cell_tether"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:layout_marginStart="2dp"
+                android:background="@drawable/widget_card_glass"
+                android:gravity="center_vertical"
+                android:orientation="vertical"
+                android:paddingLeft="5dp"
+                android:paddingTop="2dp"
+                android:paddingRight="5dp"
+                android:paddingBottom="2dp">
+
+                <!-- Line 1: Title (Right) + Change Badge (Left) -->
+                <RelativeLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content">
+
+                    <!-- Right Side: Title + Icon -->
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentEnd="true"
+                        android:layout_centerVertical="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/tv_title_tether"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:singleLine="true"
+                            android:text="مثقال طلا"
+                            android:textColor="#F8FAFC"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold"
+                            android:includeFontPadding="false" />
+
+                        <ImageView
+                            android:id="@+id/iv_icon_tether"
+                            android:layout_width="13dp"
+                            android:layout_height="13dp"
+                            android:layout_marginStart="3dp"
+                            android:contentDescription="@null"
+                            android:src="@drawable/ic_widget_gold_ingot" />
+                    </LinearLayout>
+
+                    <!-- Left Side: Change Percent Badge -->
+                    <TextView
+                        android:id="@+id/tv_change_tether"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentStart="true"
+                        android:layout_centerVertical="true"
+                        android:background="@drawable/widget_badge_neutral"
+                        android:gravity="center"
+                        android:paddingLeft="5dp"
+                        android:paddingTop="1dp"
+                        android:paddingRight="5dp"
+                        android:paddingBottom="1dp"
+                        android:singleLine="true"
+                        android:text="۰.۰٪"
+                        android:textColor="#94A3B8"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold"
+                        android:includeFontPadding="false" />
+                </RelativeLayout>
+
+                <!-- Line 2: Price (Right/Main) & Unit under name -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:gravity="end|center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/tv_unit_tether"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="3dp"
+                        android:text="تومان"
+                        android:textColor="#94A3B8"
+                        android:textSize="10.5sp"
+                        android:includeFontPadding="false" />
+
+                    <TextView
+                        android:id="@+id/tv_price_tether"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:singleLine="true"
+                        android:text="--"
+                        android:textColor="#F59E0B"
+                        android:textSize="19.5sp"
+                        android:textStyle="bold"
+                        android:includeFontPadding="false" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- 3. Bottom Category Selector Tabs -->
+    <LinearLayout
+        android:id="@+id/tab_bar_container"
+        android:layout_width="match_parent"
+        android:layout_height="22dp"
+        android:layout_marginTop="2.5dp"
+        android:baselineAligned="false"
+        android:orientation="horizontal">
+
+        <!-- Category 1: طلا و سکه -->
+        <LinearLayout
+            android:id="@+id/btn_cat_gold"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:layout_marginEnd="1.5dp"
+            android:background="@drawable/widget_tab_active_gold"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp">
+
+            <TextView
+                android:id="@+id/tv_cat_gold"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:singleLine="true"
+                android:text="طلا و سکه"
+                android:textColor="#0F172A"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:includeFontPadding="false" />
+
+            <ImageView
+                android:id="@+id/iv_cat_gold"
+                android:layout_width="11dp"
+                android:layout_height="11dp"
+                android:layout_marginStart="2dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_widget_coin" />
+        </LinearLayout>
+
+        <!-- Category 2: ارزها -->
+        <LinearLayout
+            android:id="@+id/btn_cat_currency"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:layout_marginStart="1dp"
+            android:layout_marginEnd="1dp"
+            android:background="@drawable/widget_tab_inactive"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp">
+
+            <TextView
+                android:id="@+id/tv_cat_currency"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:singleLine="true"
+                android:text="ارزها"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:includeFontPadding="false" />
+
+            <ImageView
+                android:id="@+id/iv_cat_currency"
+                android:layout_width="11dp"
+                android:layout_height="11dp"
+                android:layout_marginStart="2dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_widget_dollar" />
+        </LinearLayout>
+
+        <!-- Category 3: کریپتو -->
+        <LinearLayout
+            android:id="@+id/btn_cat_crypto"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:layout_marginStart="1dp"
+            android:layout_marginEnd="1dp"
+            android:background="@drawable/widget_tab_inactive"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp">
+
+            <TextView
+                android:id="@+id/tv_cat_crypto"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:singleLine="true"
+                android:text="کریپتو"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:includeFontPadding="false" />
+
+            <ImageView
+                android:id="@+id/iv_cat_crypto"
+                android:layout_width="11dp"
+                android:layout_height="11dp"
+                android:layout_marginStart="2dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_widget_chart" />
+        </LinearLayout>
+
+        <!-- Category 4: کالا و انس -->
+        <LinearLayout
+            android:id="@+id/btn_cat_commodity"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:layout_marginStart="1.5dp"
+            android:background="@drawable/widget_tab_inactive"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp">
+
+            <TextView
+                android:id="@+id/tv_cat_commodity"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:singleLine="true"
+                android:text="کالا و انس"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:includeFontPadding="false" />
+
+            <ImageView
+                android:id="@+id/iv_cat_commodity"
+                android:layout_width="11dp"
+                android:layout_height="11dp"
+                android:layout_marginStart="2dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_widget_gold_ingot" />
+        </LinearLayout>
+    </LinearLayout>
+
+</LinearLayout>

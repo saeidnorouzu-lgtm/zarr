@@ -1,0 +1,6 @@
+{
+  "name": "زرنگر",
+  "description": "برنامه محاسبه سریع، دقیق و هوشمند قیمت طلا، سکه، اجرت و سود با داشبورد زنده بازار و اخبار اقتصادی",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

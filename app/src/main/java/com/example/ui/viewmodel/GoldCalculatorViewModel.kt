@@ -1,0 +1,8157 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
+import com.example.data.alert.PriceAlertManager
+import com.example.data.api.AdvertiseApiClient
+import com.example.data.api.EconomicCalendarApiClient
+import com.example.data.api.GoldChartApiClient
+import com.example.data.api.ZarAfzarAssetsApiClient
+import com.example.data.api.ZarAfzarBackupResult
+import com.example.data.api.ZarAfzarRemoteAsset
+import com.example.data.api.ZarAfzarRestoreResult
+import com.example.data.api.ZarAfzarUser
+import com.example.data.db.AppDatabase
+import com.example.data.db.BankCalculatorEntity
+import com.example.data.db.CalculationEntity
+import com.example.data.db.GoldSpecsDao
+import com.example.data.db.GoldSpecsEntity
+import com.example.data.db.MarketPriceEntity
+import com.example.data.db.PriceAlertEntity
+import com.example.data.db.YieldCalculatorEntity
+import com.example.data.db.ChequeEntity
+import com.example.data.alert.ChequeReminderManager
+import com.example.data.model.AdvertiseItem
+import com.example.data.model.CoinType
+import com.example.data.model.GoldCalculationInput
+import com.example.data.model.GoldCalculationResult
+import com.example.data.model.GoldType
+import com.example.data.model.MarketIconType
+import com.example.data.model.MarketItem
+import com.example.data.model.PriceStatus
+import com.example.data.model.MarketSymbols
+import com.example.data.model.NavigationTab
+import com.example.data.preferences.AppearancePreferences
+import com.example.data.preferences.AppRatingPreferences
+import com.example.data.preferences.SellerProfilePreferences
+import com.example.data.security.BiometricSecurityManager
+import com.example.data.util.InvoiceMutationOutcome
+import com.example.data.util.InvoicePaymentLogic
+import com.example.data.util.MoneyMath
+import com.example.data.util.NetworkUtils
+import com.example.data.util.SubscriptionManager
+import com.example.ui.components.PersianFormatters
+import java.math.BigDecimal
+import com.example.widget.WidgetDataSyncHelper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class InvoiceMode(val title: String, val roleLabel: String, val phoneLabel: String) {
+    SELL("فروش طلا", "نام خریدار", "شماره همراه خریدار"),
+    BUY("خرید طلا", "نام فروشنده", "شماره همراه فروشنده")
+}
+
+data class CalculatorUiState(
+    val invoiceMode: InvoiceMode = InvoiceMode.SELL,
+    val goldPriceInput: String = "23100000",
+    val weightInput: String = "13",
+    val ingotUnitWeightInput: String = "1.0",
+    val parsianUnitWeightInput: String = "1.0",
+    val goldType: GoldType = GoldType.GOLD_18K,
+    val selectedCoinType: CoinType = CoinType.EMAMI,
+    val isCoinTypeDropdownOpen: Boolean = false,
+    val carat: Int = 750,
+    val caratInput: String = "750",
+    val assayNumberInput: String = "",
+    val wagePercentInput: String = "8",
+    val profitPercentInput: String = "7",
+    val taxPercentInput: String = "0",
+    val wageFixedInput: String = "0",
+    val result: GoldCalculationResult? = null,
+    val isGoldTypeDropdownOpen: Boolean = false,
+    val isCaratDropdownOpen: Boolean = false,
+    val selectedTab: NavigationTab = NavigationTab.HOME,
+    val marketItems: List<MarketItem> = emptyList(),
+    val marketSearchQuery: String = "",
+    val selectedMarketCategoryFilter: String = "همه",
+    val selectedMarketItemForChart: MarketItem? = null,
+    val isDetailsSheetOpen: Boolean = false,
+    val isHistoryOpen: Boolean = false,
+    val isChartOpen: Boolean = false,
+    val isMarketStatusOpen: Boolean = false,
+    val isBankCalculatorOpen: Boolean = false,
+    val isScannerOpen: Boolean = false,
+    val isCurrencyConvertOpen: Boolean = false,
+    val isWalletOpen: Boolean = false,
+    val isProfileOpen: Boolean = false,
+    val isSettingsOpen: Boolean = false,
+    val isDarkTheme: Boolean = false,
+    val isGlassCardsEnabled: Boolean = false,
+    val isShowMarketItemIllustrations: Boolean = false,
+    val isWalletBiometricEnabled: Boolean = false,
+    val wallpaperPresetId: String = "default",
+    val customWallpaperUri: String? = null,
+    val sellerStoreName: String = "",
+    val sellerPhone: String = "",
+    val sellerAddress: String = "",
+    val sellerLogoPath: String? = null,
+    val isSellerProfileEnabled: Boolean = true,
+    val isYieldCalculatorOpen: Boolean = false,
+    val isPredictionSheetOpen: Boolean = false,
+    val selectedPredictionSymbol: String = "bitcoin",
+    val isAlertsSheetOpen: Boolean = false,
+    val preSelectedAlertSymbolKey: String? = null,
+    val isChatSheetOpen: Boolean = false,
+    val isNewsSheetOpen: Boolean = false,
+    val isEconomicCalendarOpen: Boolean = false,
+    val isLearningIdeasOpen: Boolean = false,
+    val isHelpGuideOpen: Boolean = false,
+    val isContactUsOpen: Boolean = false,
+    val isUpdateAvailable: Boolean = false,
+    val remoteVersionText: String? = null,
+    val updateUrl: String = "https://cafebazaar.ir/app/appinventor.ai_info.gold",
+    val showRatingDialog: Boolean = false,
+    val isMarketUpdating: Boolean = false,
+    val isNetworkConnected: Boolean = true,
+    val isMarketLive: Boolean = false,
+    val lastMarketUpdateTime: String = "",
+    val lastMarketUpdateDateLabel: String = "",
+    val hasCachedMarketPrices: Boolean = false,
+    val showDuplicateAssetConfirmDialog: Boolean = false,
+    val pendingAssetToSave: CalculationEntity? = null,
+    val activeAdvertise: AdvertiseItem? = null,
+    val isAdvertiseVisible: Boolean = false,
+    val toastMessage: String? = null,
+    val isSellerMode: Boolean = false,
+    val mesghalPriceInput: String = "",
+    val quantityInput: String = "1",
+    val stoneDeductionInput: String = "",
+    val accessoriesPriceInput: String = "",
+    val discountAmountInput: String = "",
+    val isIssueInvoiceSheetOpen: Boolean = false,
+    val isSellerInvoicesSheetOpen: Boolean = false,
+    val isCustomersSheetOpen: Boolean = false,
+    val invoiceItemTitleInput: String = "طلای ۱۸ عیار",
+    val invoiceCustomerNameInput: String = "",
+    val invoiceCustomerPhoneInput: String = "",
+    val sellerBankAccounts: List<com.example.data.preferences.SellerBankAccount> = emptyList(),
+    val invoiceGoldItems: List<com.example.data.model.InvoiceGoldItem> = emptyList(),
+    val isInventorySheetOpen: Boolean = false,
+    val isBarcodeScannerOpen: Boolean = false,
+    val inventorySearchQuery: String = "",
+    val inventoryStatusFilter: String = "موجود",
+    val inventoryLocationFilter: String = "همه",
+    val inventoryCategories: List<String> = listOf("النگو", "انگشتر", "دستبند", "زنجیر", "مدال", "گوشواره", "پابند", "آبشده", "سکه", "شمش"),
+    val currentItemImageUri: String? = null,
+    val scannedBarcode: String? = null,
+    val outOfStockAlertMessage: String? = null,
+    val isChequeManagementOpen: Boolean = false,
+    val suppressAutoCreditForPartialReturn: Boolean = false,
+    val pendingProtectedWalletOpen: Boolean = false
+) {
+    val isAnyBottomSheetOpen: Boolean
+        get() = isDetailsSheetOpen ||
+                isHistoryOpen ||
+                isChartOpen ||
+                isMarketStatusOpen ||
+                isBankCalculatorOpen ||
+                isScannerOpen ||
+                isCurrencyConvertOpen ||
+                isWalletOpen ||
+                isProfileOpen ||
+                isSettingsOpen ||
+                isYieldCalculatorOpen ||
+                isPredictionSheetOpen ||
+                isAlertsSheetOpen ||
+                isChatSheetOpen ||
+                isNewsSheetOpen ||
+                isEconomicCalendarOpen ||
+                isLearningIdeasOpen ||
+                isHelpGuideOpen ||
+                isContactUsOpen ||
+                isIssueInvoiceSheetOpen ||
+                isSellerInvoicesSheetOpen ||
+                isCustomersSheetOpen ||
+                isInventorySheetOpen ||
+                isBarcodeScannerOpen ||
+                isChequeManagementOpen
+}
+
+class GoldCalculatorViewModel(application: Application) : AndroidViewModel(application) {
+
+    val versionName: String = try {
+        application.packageManager.getPackageInfo(application.packageName, 0).versionName ?: "2.4"
+    } catch (_: Exception) {
+        "2.4"
+    }
+    val currentVersionDouble: Double = versionName.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 2.4
+
+    private val db = AppDatabase.getInstance(application)
+    private val calculationDao = db.calculationDao()
+    private val bankCalculatorDao = db.bankCalculatorDao()
+    private val priceAlertDao = db.priceAlertDao()
+    private val marketPriceDao = db.marketPriceDao()
+    private val yieldCalculatorDao = db.yieldCalculatorDao()
+    private val goldSpecsDao = db.goldSpecsDao()
+    private val customerDao = db.customerDao()
+    private val salesInvoiceDao = db.salesInvoiceDao()
+    private val inventoryDao = db.inventoryDao()
+    private val chequeDao = db.chequeDao()
+    private val meltBatchDao = db.meltBatchDao()
+    private val customerCreditDao = db.customerCreditDao()
+
+    val historyFlow = calculationDao.getAllHistory()
+    val bankSettingsFlow = bankCalculatorDao.getSettingsFlow()
+    val priceAlertsFlow = priceAlertDao.getAllAlerts()
+    val yieldSettingsFlow = yieldCalculatorDao.getSettingsFlow()
+    val goldSpecsFlow = goldSpecsDao.getSettingsFlow()
+    val customersFlow = customerDao.getAllCustomers()
+    val salesInvoicesFlow = salesInvoiceDao.getAllInvoices()
+    val inventoryFlow = inventoryDao.getAllInventoryFlow()
+    val chequesFlow = chequeDao.getAllChequesFlow()
+    val meltBatchesFlow = meltBatchDao.getAllMeltBatchesFlow()
+    val customerCreditsFlow = customerCreditDao.getAllCreditsFlow()
+    val activeCustomerCreditsFlow = customerCreditDao.getActiveCreditsFlow()
+    val availableInventoryCountFlow = inventoryDao.getAvailableCountFlow()
+    val availableInventoryWeightFlow = inventoryDao.getAvailableTotalWeightFlow()
+
+    private val _uiState = MutableStateFlow(CalculatorUiState())
+    val uiState: StateFlow<CalculatorUiState> = _uiState.asStateFlow()
+
+    private val _toastEvents = MutableSharedFlow<String>()
+    val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
+
+    private class InvoiceValidationAbortException(val userMessage: String) : IllegalStateException(userMessage)
+
+    private data class RestoreCommitResult(
+        val restoredCustomersCount: Int,
+        val restoredInvoicesCount: Int,
+        val restoredInventoryCount: Int,
+        val restoredCreditsCount: Int,
+        val restoredMeltBatchesCount: Int,
+        val restoredChequesCount: Int,
+        val restoredAlertsCount: Int,
+        val invoiceIdsToCancelAlarms: List<Long>,
+        val chequeIdsToCancelAlarms: List<Long>,
+        val chequesToSchedule: List<ChequeEntity>,
+        val hasActiveAlerts: Boolean,
+        val activeUnsettledInvoices: List<com.example.data.db.SalesInvoiceEntity>
+    )
+
+    private val financialMutex = Mutex()
+    private val isIssuingInvoiceInFlight = AtomicBoolean(false)
+
+    @Volatile
+    private var cachedInventoryList: List<com.example.data.db.GoldItemEntity> = emptyList()
+
+    init {
+        _uiState.update { it.copy(updateUrl = com.example.data.util.StoreDetectionManager.getUpdateUrl(application)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                inventoryDao.unlockAllInSaleItems()
+                inventoryDao.normalizeLegacyZeroQuantityWeightedItems()
+                inventoryDao.normalizeLegacyReturnedLocations()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("GoldCalculatorViewModel", "Initial inventory normalization failed: ${e::class.java.simpleName}")
+            }
+            try {
+                inventoryFlow.collect { items ->
+                    cachedInventoryList = items
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("GoldCalculatorViewModel", "Inventory flow collection stopped: ${e::class.java.simpleName}")
+            }
+        }
+        loadAppearanceSettings()
+        initDefaultMarketItems()
+        loadGoldSpecsFromDb()
+        loadCachedPricesFromDb()
+        calculateNow()
+        startMarket30SecondPolling()
+        checkForAppUpdate()
+        fetchAdvertise()
+        checkRatingPrompt()
+        preloadEconomicCalendar(force = true)
+    }
+
+    private fun initDefaultMarketItems() {
+        val items = MarketSymbols.ALL_SYMBOLS.map { sym ->
+            val points = listOf(
+                (sym.defaultPrice * 0.995).toFloat(),
+                (sym.defaultPrice * 0.998).toFloat(),
+                (sym.defaultPrice * 1.002).toFloat(),
+                (sym.defaultPrice * 0.999).toFloat(),
+                sym.defaultPrice.toFloat()
+            )
+            MarketItem(
+                id = sym.key,
+                title = sym.title,
+                price = sym.defaultPrice,
+                priceFormatted = PersianFormatters.formatCurrency(sym.defaultPrice),
+                changePercent = 0.65,
+                sparklinePoints = points,
+                iconType = sym.iconType,
+                currency = sym.unit,
+                symbolKey = sym.key,
+                status = PriceStatus.SAMPLE,
+                sourceTimestamp = 0L,
+                fetchTimestamp = 0L
+            )
+        }
+        _uiState.update { it.copy(marketItems = items) }
+    }
+
+    /**
+     * ابتدا در هنگام باز شدن برنامه، تمام قیمت‌های ذخیره شده در دیتابیس لوکال (Room) خوانده شده
+     * و بلافاصله در رابط کاربری اعمال می‌شود تا برنامه بدون تأخیر و در حالت آفلاین داده‌های قبلی را نمایش دهد.
+     * سپس در صورت برقراری اتصال اینترنت، قیمت‌های زنده از سرور فراخوانی می‌شوند.
+     */
+    private fun loadCachedPricesFromDb() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cachedList = marketPriceDao.getAllPrices()
+                if (cachedList.isNotEmpty()) {
+                    val cachedMap = cachedList.associateBy { it.symbolKey }
+                    val currentItems = _uiState.value.marketItems
+                    val updatedItems = currentItems.map { item ->
+                        val key = item.symbolKey.ifEmpty { item.id }
+                        val cached = cachedMap[key]
+                        if (cached != null && cached.price > 0) {
+                            val pts = if (cached.sparklinePoints.isNotBlank()) {
+                                cached.sparklinePoints.split(",").mapNotNull { it.trim().toFloatOrNull() }
+                            } else emptyList()
+                            val srcTs = cached.sourceTimestamp // صفر یعنی نامشخص
+                            val fetTs = cached.fetchTimestamp   // صفر یعنی نامشخص
+                            val cachedStatus = if (srcTs > 0 || fetTs > 0) PriceStatus.STALE else PriceStatus.SAMPLE
+                            item.copy(
+                                price = cached.price,
+                                priceFormatted = cached.priceFormatted.ifBlank { PersianFormatters.formatCurrency(cached.price) },
+                                changePercent = cached.changePercent,
+                                sparklinePoints = if (pts.isNotEmpty()) pts else item.sparklinePoints,
+                                currency = cached.currency.ifBlank { item.currency },
+                                status = cachedStatus,
+                                sourceTimestamp = srcTs,
+                                fetchTimestamp = fetTs
+                            )
+                        } else {
+                            item
+                        }
+                    }
+
+                    val latestCachedTs = cachedList
+                        .filter { it.price > 0 }
+                        .maxOfOrNull { maxOf(it.fetchTimestamp, it.sourceTimestamp, it.lastUpdatedTimestamp) }
+                        ?: 0L
+                    val (cachedDateLabel, cachedTimeLabel) = if (latestCachedTs > 1577836800000L) {
+                        val cal = Calendar.getInstance().apply { timeInMillis = latestCachedTs }
+                        val dateLbl = PersianFormatters.getTodayShamsiDayAndMonth(cal)
+                        val timeLbl = PersianFormatters.toPersianDigits(
+                            SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(latestCachedTs))
+                        )
+                        dateLbl to timeLbl
+                    } else {
+                        "" to ""
+                    }
+
+                    // بروزرسانی اقلام بازار از کش دیتابیس بدون تغییر تکست‌باکس قیمت طلا
+                    // طبق درخواست، تکست‌باکس قیمت فقط با کلیک کاربر روی لیبل خودش بروز می‌شود
+                    _uiState.update { state ->
+                        state.copy(
+                            marketItems = updatedItems,
+                            lastMarketUpdateTime = cachedTimeLabel.ifBlank { state.lastMarketUpdateTime },
+                            lastMarketUpdateDateLabel = cachedDateLabel.ifBlank { state.lastMarketUpdateDateLabel },
+                            hasCachedMarketPrices = updatedItems.any { it.price > 0 && it.status == PriceStatus.STALE }
+                        )
+                    }
+                    // محاسبه مجدد فرمول‌ها با مقادیر فعلی
+                    calculateNow()
+                }
+
+                val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+                _uiState.update { it.copy(isNetworkConnected = isOnline) }
+
+                // استعلام قیمت‌ها یا بررسی تازگی حتی در نبود اینترنت
+                fetchLivePricesFromServer()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // در صورت بروز خطا، داده‌های فعلی حفظ می‌شوند
+                Log.w("GoldCalculatorViewModel", "Failed loading cached market prices: ${e::class.java.simpleName}")
+            }
+        }
+    }
+
+    companion object {
+        const val FRESHNESS_LIMIT_MS = 2 * 3600 * 1000L // بازه تازگی دو ساعت ثابت برنامه
+
+        /**
+         * بررسی دقیق تازگی نرخ منبع بر اساس استاندارد زمانی:
+         * ۱. زمان منبع باید موجود و بزرگتر از سال ۲۰۲۰ باشد (> 1577836800000L). اگر صفر باشد یعنی زمان نامشخص است و تازه تلقی نمی‌شود.
+         * ۲. زمان نرخ نباید در آینده غیرمنطقی باشد (حداکثر تلرانس ۵ دقیقه برای اختلاف احتمالی ساعت دستگاه).
+         * ۳. فاصله زمانی نرخ منبع تا زمان حال نباید بیش از بازه مجاز (۲ ساعت = ۷،۲۰۰،۰۰۰ میلی‌ثانیه) باشد.
+         */
+        fun isPriceFresh(sourceTimestamp: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
+            if (sourceTimestamp <= 1577836800000L) {
+                return false
+            }
+            val diff = nowMs - sourceTimestamp
+            if (diff < -300_000L) {
+                return false // زمان در آینده غیرمنطقی
+            }
+            return diff <= FRESHNESS_LIMIT_MS
+        }
+    }
+
+    /**
+     * بررسی و به‌روزرسانی تازگی اقلام موجود بر اساس زمان جاری (برای تنزل اقلام منقضی یا هنگام قطع اینترنت)
+     */
+    fun evaluatePricesFreshness() {
+        val nowMs = System.currentTimeMillis()
+        val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+        _uiState.update { state ->
+            val refreshed = state.marketItems.map { item ->
+                val fresh = isPriceFresh(item.sourceTimestamp, nowMs)
+                val newStatus = if (!isOnline) {
+                    if (item.status == PriceStatus.VALID) PriceStatus.STALE else item.status
+                } else {
+                    if (item.status == PriceStatus.VALID && !fresh) PriceStatus.STALE else item.status
+                }
+                item.copy(status = newStatus)
+            }
+            state.copy(marketItems = refreshed, isNetworkConnected = isOnline)
+        }
+    }
+
+    /**
+     * استعلام قیمت‌های زنده از سرور و ذخیره در دیتابیس
+     */
+    suspend fun fetchLivePricesFromServer(): Boolean = withContext(Dispatchers.IO) {
+        val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+        if (!isOnline) {
+            evaluatePricesFreshness()
+            _uiState.update { it.copy(isMarketUpdating = false, isNetworkConnected = false, isMarketLive = false) }
+            return@withContext false
+        }
+
+        try {
+            _uiState.update { it.copy(isMarketUpdating = true, isNetworkConnected = true) }
+            val currentItems = _uiState.value.marketItems
+            val updatedItems = mutableListOf<MarketItem>()
+            val changedEntitiesToSave = mutableListOf<MarketPriceEntity>()
+            var successCount = 0
+            val nowMs = System.currentTimeMillis()
+
+            for (item in currentItems) {
+                val symKey = item.symbolKey.ifEmpty { item.id }
+                val resp = GoldChartApiClient.fetchChartData(
+                    symbol = symKey,
+                    period = "24h",
+                    fallbackBasePrice = item.price
+                )
+
+                if (resp.isSuccess && resp.latestPrice > 0) {
+                    successCount++
+                    // زمان نقل‌قول منبع (اگر از سرور نیامده باشد، صفر ثبت می‌شود و زمان حال فرض نمی‌شود)
+                    val sourceTs = resp.latestQuoteTimestamp ?: 0L
+                    val isFresh = isPriceFresh(sourceTs, nowMs)
+                    val resolvedStatus = if (isFresh) PriceStatus.VALID else PriceStatus.STALE
+
+                    val calcChangeAmount = if (resp.openPrice > 0) {
+                        resp.latestPrice - resp.openPrice
+                    } else if (resp.changePercent != 0.0) {
+                        resp.latestPrice - (resp.latestPrice / (1.0 + (resp.changePercent / 100.0)))
+                    } else 0.0
+
+                    val updatedItem = item.copy(
+                        price = resp.latestPrice,
+                        priceFormatted = PersianFormatters.formatCurrency(resp.latestPrice),
+                        changePercent = resp.changePercent,
+                        changeAmount = calcChangeAmount,
+                        sparklinePoints = if (resp.points.isNotEmpty()) resp.points else item.sparklinePoints,
+                        status = resolvedStatus,
+                        sourceTimestamp = sourceTs,
+                        fetchTimestamp = nowMs
+                    )
+                    updatedItems.add(updatedItem)
+
+                    // ذخیره در دیتابیس لوکال مستقل از تغییر عدد قیمت
+                    changedEntitiesToSave.add(
+                        MarketPriceEntity(
+                            symbolKey = symKey,
+                            title = updatedItem.title,
+                            price = updatedItem.price,
+                            priceFormatted = updatedItem.priceFormatted,
+                            changePercent = updatedItem.changePercent,
+                            sparklinePoints = updatedItem.sparklinePoints.joinToString(","),
+                            currency = updatedItem.currency,
+                            lastUpdatedTimestamp = sourceTs,
+                            sourceTimestamp = sourceTs,
+                            fetchTimestamp = nowMs
+                        )
+                    )
+                } else {
+                    // در صورت خطای سرور برای یک نماد خاص، اگر قبلاً زنده بود به کش STALE تنزل می‌یابد
+                    val fallbackStatus = if (item.status == PriceStatus.VALID) PriceStatus.STALE else item.status
+                    updatedItems.add(item.copy(status = fallbackStatus))
+                }
+            }
+
+            if (successCount > 0) {
+                // ذخیره در دیتابیس لوکال برای مواردی که با موفقیت دریافت شدند
+                if (changedEntitiesToSave.isNotEmpty()) {
+                    marketPriceDao.insertOrUpdatePrices(changedEntitiesToSave)
+                }
+
+                val nowFormatted = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                val todayDateLbl = PersianFormatters.getTodayShamsiDayAndMonth()
+                _uiState.update {
+                    it.copy(
+                        marketItems = updatedItems,
+                        isMarketUpdating = false,
+                        isNetworkConnected = true,
+                        isMarketLive = true,
+                        lastMarketUpdateTime = PersianFormatters.toPersianDigits(nowFormatted),
+                        lastMarketUpdateDateLabel = todayDateLbl,
+                        hasCachedMarketPrices = true
+                    )
+                }
+
+                // بررسی هشدارهای قیمت با قیمت‌های تازه واکشی‌شده
+                val priceMap = updatedItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
+                PriceAlertManager.checkAlertsNow(getApplication(), priceMap)
+
+                // بروزرسانی خودکار تمام ویجت‌های صفحه اصلی با قیمت‌های جدید و دقیق
+                try {
+                    WidgetDataSyncHelper.refreshAllWidgetProviders(getApplication())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("GoldCalculatorViewModel", "Widget refresh failed after market fetch: ${e::class.java.simpleName}")
+                }
+
+                true
+            } else {
+                // اگر استعلام همه نمادها با خطا مواجه شد، وضعیت نمادهای قبلی طبق updatedItems به STALE تنزل می‌یابد
+                // و وضعیت کلی بازار از حالت LIVE خارج می‌شود
+                _uiState.update {
+                    it.copy(
+                        marketItems = if (updatedItems.isNotEmpty()) updatedItems else it.marketItems,
+                        isMarketUpdating = false,
+                        isMarketLive = false
+                    )
+                }
+                false
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // در صورت پرتاب استثنای غیرمنتظره، ارزیابی تازگی اجرا شده و وضعیت زنده غیرفعال می‌گردد
+            Log.w("GoldCalculatorViewModel", "Failed fetching live market prices: ${e::class.java.simpleName}")
+            evaluatePricesFreshness()
+            _uiState.update { it.copy(isMarketUpdating = false, isMarketLive = false) }
+            false
+        }
+    }
+
+    /**
+     * بروزرسانی دستی قیمت‌های بازار با کلیک کاربر روی لیبل وضعیت
+     */
+    fun refreshMarketPricesManual() {
+        viewModelScope.launch {
+            val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+            if (!isOnline) {
+                _uiState.update { it.copy(isNetworkConnected = false, isMarketUpdating = false, isMarketLive = false) }
+                _toastEvents.emit("اتصال به اینترنت برقرار نیست. لطفاً شبکه خود را بررسی کنید")
+                return@launch
+            }
+            _uiState.update { it.copy(isMarketUpdating = true, isNetworkConnected = true) }
+            val isSuccess = fetchLivePricesFromServer()
+            if (isSuccess) {
+                _toastEvents.emit("قیمت‌های بازار با موفقیت بروزرسانی شدند")
+            } else {
+                _toastEvents.emit("دریافت قیمت‌های بازار ناموفق بود. لطفاً اتصال اینترنت یا سرور را بررسی کنید")
+            }
+        }
+    }
+
+    /**
+     * پولینگ دوره‌ای قیمت‌ها هر ۳۰ ثانیه؛ ابتدا بررسی اتصال اینترنت انجام شده و در صورت آنلاین بودن قیمت‌ها از سرور گرفته و بر اساس onchange در دیتابیس ذخیره می‌شوند.
+     */
+    private fun startMarket30SecondPolling() {
+        viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(30_000L)
+                try {
+                    val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+                    _uiState.update { it.copy(isNetworkConnected = isOnline) }
+                    fetchLivePricesFromServer()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("GoldCalculatorViewModel", "Market polling cycle error: ${e::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
+    /**
+     * بارگذاری بی‌صدا در پس‌زمینه برای آماده‌سازی تقویم اقتصادی هنگام باز شدن برنامه در صفحه اصلی
+     * این آدرس (calender_get.php) داده‌های تقویم را در سمت سرور به‌روزرسانی می‌کند و نیاز به اجرای جاوااسکریپت در مرورگر دارد.
+     * با استفاده از WebView نامرئی در پس‌زمینه اجرا می‌شود تا کدهای جاوااسکریپت اجرا شوند.
+     */
+    fun preloadEconomicCalendar(force: Boolean = false) {
+        val app = getApplication<Application>()
+        com.example.data.util.EconomicCalendarPreloader.preloadWithWebView(app, force = force)
+    }
+
+    fun onMarketSearchQueryChanged(query: String) {
+        _uiState.update { it.copy(marketSearchQuery = query) }
+    }
+
+    fun onMarketItemClick(item: MarketItem) {
+        _uiState.update {
+            it.copy(
+                selectedMarketItemForChart = item,
+                isChartOpen = true
+            )
+        }
+    }
+
+    private var saveGoldSpecsJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * بازیابی انتخاب‌ها و مقادیر تکست‌ها از دیتابیس لوکال (Room) در شروع اجرای برنامه
+     */
+    private fun loadGoldSpecsFromDb() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val saved = goldSpecsDao.getSettings()
+                if (saved != null) {
+                    val restoredGoldType = try {
+                        GoldType.valueOf(saved.goldType)
+                    } catch (e: Exception) {
+                        GoldType.GOLD_18K
+                    }
+                    val restoredCoinType = try {
+                        CoinType.valueOf(saved.selectedCoinType)
+                    } catch (e: Exception) {
+                        CoinType.EMAMI
+                    }
+                    withContext(Dispatchers.Main) {
+                        val cleanSavedPrice = saved.goldPriceInput.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { "23100000" }
+                        val cleanSavedWeight = PersianFormatters.sanitizeDecimalInput(saved.weightInput).ifEmpty { "13" }
+                        val cleanSavedWage = PersianFormatters.sanitizeDecimalInput(saved.wagePercentInput).ifEmpty { "8" }
+                        val cleanSavedProfit = PersianFormatters.sanitizeDecimalInput(saved.profitPercentInput).ifEmpty { "7" }
+                        val cleanSavedTax = PersianFormatters.sanitizeDecimalInput(saved.taxPercentInput).ifEmpty { "0" }
+                        val cleanSavedWageFixed = PersianFormatters.sanitizeDecimalInput(saved.wageFixedInput).ifEmpty { "0" }
+                        val cleanSavedCaratInput = PersianFormatters.sanitizeDecimalInput(saved.caratInput).ifEmpty { "750" }
+
+                        _uiState.update {
+                            it.copy(
+                                goldType = restoredGoldType,
+                                selectedCoinType = restoredCoinType,
+                                goldPriceInput = cleanSavedPrice,
+                                weightInput = cleanSavedWeight,
+                                ingotUnitWeightInput = if (restoredGoldType == GoldType.GOLD_INGOT) cleanSavedWeight else it.ingotUnitWeightInput,
+                                carat = saved.carat,
+                                caratInput = cleanSavedCaratInput,
+                                wagePercentInput = cleanSavedWage,
+                                profitPercentInput = cleanSavedProfit,
+                                taxPercentInput = cleanSavedTax,
+                                wageFixedInput = cleanSavedWageFixed
+                            )
+                        }
+                        calculateNow()
+                    }
+                } else {
+                    saveGoldSpecsToDb(immediate = true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // حفظ مقادیر پیش‌فرض در صورت وقوع خطا
+                Log.w("GoldCalculatorViewModel", "Failed loading saved gold specs: ${e::class.java.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * ذخیره پایدار آخرین انتخاب‌ها و مقدار تکست‌های بخش مشخصات و قیمت طلا در پایگاه‌داده Room
+     */
+    fun saveGoldSpecsToDb(immediate: Boolean = false) {
+        saveGoldSpecsJob?.cancel()
+        saveGoldSpecsJob = viewModelScope.launch(Dispatchers.IO) {
+            if (!immediate) {
+                delay(250)
+            }
+            val state = _uiState.value
+            val entity = GoldSpecsEntity(
+                id = 1,
+                goldType = state.goldType.name,
+                selectedCoinType = state.selectedCoinType.name,
+                goldPriceInput = state.goldPriceInput,
+                weightInput = state.weightInput,
+                carat = state.carat,
+                caratInput = state.caratInput,
+                wagePercentInput = state.wagePercentInput,
+                profitPercentInput = state.profitPercentInput,
+                taxPercentInput = state.taxPercentInput,
+                wageFixedInput = state.wageFixedInput,
+                lastUpdated = System.currentTimeMillis()
+            )
+            goldSpecsDao.saveSettings(entity)
+        }
+    }
+
+    private fun findCoinMarketItem(coinType: CoinType, marketItems: List<MarketItem>): MarketItem? {
+        return CoinType.findMarketItem(coinType, marketItems)
+    }
+
+    private fun formatCleanDecimal(value: Double): String {
+        if (value <= 0.0) return "0"
+        return try {
+            java.math.BigDecimal.valueOf(value)
+                .setScale(4, java.math.RoundingMode.HALF_UP)
+                .stripTrailingZeros()
+                .toPlainString()
+        } catch (_: Exception) {
+            value.toString()
+        }
+    }
+
+    private fun resolveIngotUnitWeight(item: com.example.data.db.GoldItemEntity): Double {
+        val qty = item.quantity.coerceAtLeast(1)
+        val candidateUnit = item.weight / qty.toDouble()
+        val matchedDivided = com.example.ui.components.IngotWeightOption.ALL_OPTIONS.any {
+            kotlin.math.abs(it.weightGrams - candidateUnit) < 0.001
+        }
+        val matchedRaw = qty > 1 && com.example.ui.components.IngotWeightOption.ALL_OPTIONS.any {
+            kotlin.math.abs(it.weightGrams - item.weight) < 0.001
+        }
+        return when {
+            matchedDivided -> candidateUnit
+            matchedRaw -> item.weight
+            else -> candidateUnit.coerceAtLeast(0.0)
+        }
+    }
+
+    private fun resolveParsianUnitWeight(item: com.example.data.db.GoldItemEntity): Double {
+        val qty = item.quantity.coerceAtLeast(1)
+        val candidateUnit = item.weight / qty.toDouble()
+        val matchedDivided = com.example.ui.components.ParsianWeightOption.ALL_OPTIONS.any {
+            kotlin.math.abs(it.weightGrams - candidateUnit) < 0.001
+        }
+        val matchedRaw = qty > 1 && com.example.ui.components.ParsianWeightOption.ALL_OPTIONS.any {
+            kotlin.math.abs(it.weightGrams - item.weight) < 0.001
+        }
+        return when {
+            matchedDivided -> candidateUnit
+            matchedRaw -> item.weight
+            else -> candidateUnit.coerceAtLeast(0.0)
+        }
+    }
+
+    private fun buildIngotTitleWithWeight(baseTitle: String, unitWeightGrams: Double): String {
+        val matchedOpt = com.example.ui.components.IngotWeightOption.ALL_OPTIONS.find {
+            kotlin.math.abs(it.weightGrams - unitWeightGrams) < 0.001
+        }
+        val weightLabel = matchedOpt?.label ?: "${PersianFormatters.formatWeight(unitWeightGrams)} گرم"
+        val cleanBase = baseTitle.trim()
+        return when {
+            cleanBase.isBlank() -> "شمش $weightLabel"
+            cleanBase.contains("سوت") || cleanBase.contains("گرم") || cleanBase.contains("کیلو") || cleanBase.contains("اونس") -> cleanBase
+            else -> "$cleanBase - $weightLabel"
+        }
+    }
+
+    private fun resolveInventoryItemFromList(
+        items: List<com.example.data.db.GoldItemEntity>,
+        rawBarcode: String
+    ): com.example.data.db.GoldItemEntity? {
+        val clean = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(rawBarcode)
+        if (clean.isBlank()) return null
+        val matches = items.filter {
+            com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it.barcode) == clean ||
+                com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(it, clean)
+        }
+        if (matches.isNotEmpty()) {
+            return matches.firstOrNull {
+                it.isActive &&
+                    com.example.data.util.GoldBarcodeUtil.resolveMatchedActiveSerial(it, clean) != null && (
+                    it.status == com.example.data.db.GoldItemEntity.STATUS_IN_SALE ||
+                        it.status == com.example.data.db.GoldItemEntity.STATUS_AVAILABLE
+                    )
+            } ?: matches.firstOrNull {
+                it.isActive && (
+                    it.status == com.example.data.db.GoldItemEntity.STATUS_IN_SALE ||
+                        it.status == com.example.data.db.GoldItemEntity.STATUS_AVAILABLE
+                    )
+            } ?: matches.firstOrNull { it.isActive } ?: matches.first()
+        }
+        val numId = clean.toLongOrNull()
+        return if (numId != null) items.firstOrNull { it.id == numId } else null
+    }
+
+    private suspend fun resolveInventoryItemByBarcodeOrSerial(
+        rawBarcode: String
+    ): com.example.data.db.GoldItemEntity? {
+        val trimmed = rawBarcode.trim()
+        if (trimmed.isBlank()) return null
+        val norm = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(trimmed)
+        inventoryDao.findAvailableItemByBarcode(trimmed, norm)?.let { return it }
+        inventoryDao.getItemByBarcode(trimmed)?.let { return it }
+        if (norm.isNotBlank() && norm != trimmed) {
+            inventoryDao.getItemByBarcode(norm)?.let { return it }
+        }
+        return resolveInventoryItemFromList(inventoryDao.getAllInventoryList(), trimmed)
+    }
+
+    fun emitToast(message: String) {
+        viewModelScope.launch {
+            _toastEvents.emit(message)
+        }
+    }
+
+    fun onGoldTypeSelected(goldType: GoldType) {
+        val currentState = _uiState.value
+        val wasStandardCoin = currentState.goldType == GoldType.COIN && currentState.selectedCoinType != CoinType.PARSIAN
+        val restored18kPrice = if (wasStandardCoin) {
+            val gold18Match = currentState.marketItems.find { it.id == "gold18" || it.id == "gold_18k" || it.symbolKey == "gold18" }
+            val raw18k = gold18Match?.priceFormatted ?: "23,100,000"
+            raw18k.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { "23100000" }
+        } else {
+            currentState.goldPriceInput
+        }
+
+        when (goldType) {
+            GoldType.GOLD_18K -> {
+                _uiState.update {
+                    it.copy(
+                        goldType = goldType,
+                        carat = 750,
+                        caratInput = "750",
+                        assayNumberInput = "",
+                        goldPriceInput = restored18kPrice,
+                        wagePercentInput = "8",
+                        profitPercentInput = "7",
+                        taxPercentInput = "0",
+                        invoiceItemTitleInput = goldType.title,
+                        isGoldTypeDropdownOpen = false
+                    )
+                }
+            }
+            GoldType.GOLD_24K -> {
+                _uiState.update {
+                    it.copy(
+                        goldType = goldType,
+                        carat = 999,
+                        caratInput = "999",
+                        assayNumberInput = "",
+                        goldPriceInput = restored18kPrice,
+                        wagePercentInput = "5",
+                        profitPercentInput = "5",
+                        taxPercentInput = "0",
+                        invoiceItemTitleInput = goldType.title,
+                        isGoldTypeDropdownOpen = false
+                    )
+                }
+            }
+            GoldType.GOLD_NO_WAGE -> {
+                _uiState.update {
+                    it.copy(
+                        goldType = goldType,
+                        carat = 750,
+                        caratInput = "750",
+                        assayNumberInput = "",
+                        goldPriceInput = restored18kPrice,
+                        wagePercentInput = "0",
+                        profitPercentInput = "5",
+                        taxPercentInput = "0",
+                        invoiceItemTitleInput = goldType.title,
+                        isGoldTypeDropdownOpen = false
+                    )
+                }
+            }
+            GoldType.GOLD_MELTED -> {
+                _uiState.update {
+                    it.copy(
+                        goldType = goldType,
+                        carat = 750,
+                        caratInput = "750",
+                        goldPriceInput = restored18kPrice,
+                        quantityInput = "1",
+                        wagePercentInput = "0",
+                        profitPercentInput = "1",
+                        taxPercentInput = "0",
+                        invoiceItemTitleInput = goldType.title,
+                        isGoldTypeDropdownOpen = false
+                    )
+                }
+            }
+            GoldType.GOLD_INGOT -> {
+                val unitW = PersianFormatters.parseAmount(currentState.ingotUnitWeightInput).let { if (it > 0.0) it else 1.0 }
+                val count = currentState.quantityInput.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                val totalW = unitW * count
+                _uiState.update {
+                    it.copy(
+                        goldType = goldType,
+                        carat = 999,
+                        caratInput = "999",
+                        assayNumberInput = "",
+                        goldPriceInput = restored18kPrice,
+                        ingotUnitWeightInput = formatCleanDecimal(unitW),
+                        weightInput = formatCleanDecimal(totalW),
+                        quantityInput = count.toString(),
+                        wagePercentInput = "0",
+                        profitPercentInput = "5",
+                        taxPercentInput = "0",
+                        invoiceItemTitleInput = buildIngotTitleWithWeight("شمش طلا", unitW),
+                        isGoldTypeDropdownOpen = false
+                    )
+                }
+            }
+            GoldType.COIN -> {
+                val currentCoin = _uiState.value.selectedCoinType
+                val match = findCoinMarketItem(currentCoin, _uiState.value.marketItems)
+                val defaultPrice = if (currentCoin == CoinType.PARSIAN) {
+                    match?.priceFormatted ?: "23,100,000"
+                } else {
+                    match?.priceFormatted ?: PersianFormatters.formatCurrency(currentCoin.defaultPrice)
+                }
+                val cleanDefaultPrice = defaultPrice.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { "23100000" }
+                val isParsian = currentCoin == CoinType.PARSIAN
+                val unitW = PersianFormatters.parseAmount(currentState.parsianUnitWeightInput).let { if (it > 0.0) it else 1.0 }
+                val count = currentState.quantityInput.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                _uiState.update {
+                    it.copy(
+                        goldType = goldType,
+                        carat = currentCoin.carat,
+                        caratInput = currentCoin.carat.toString(),
+                        assayNumberInput = "",
+                        goldPriceInput = cleanDefaultPrice,
+                        parsianUnitWeightInput = if (isParsian) formatCleanDecimal(unitW) else it.parsianUnitWeightInput,
+                        weightInput = if (isParsian) formatCleanDecimal(unitW * count) else "1",
+                        quantityInput = if (isParsian) count.toString() else it.quantityInput,
+                        wagePercentInput = "0",
+                        profitPercentInput = "0",
+                        taxPercentInput = "0",
+                        invoiceItemTitleInput = currentCoin.title,
+                        isGoldTypeDropdownOpen = false
+                    )
+                }
+            }
+        }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = true)
+    }
+
+    fun onCoinTypeSelected(coinType: CoinType) {
+        val currentState = _uiState.value
+        val match = findCoinMarketItem(coinType, currentState.marketItems)
+        val priceStr = if (coinType == CoinType.PARSIAN) {
+            match?.priceFormatted ?: "23,100,000"
+        } else {
+            match?.priceFormatted ?: PersianFormatters.formatCurrency(coinType.defaultPrice)
+        }
+        val cleanPriceStr = priceStr.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { "23100000" }
+        val isParsian = coinType == CoinType.PARSIAN
+        val unitW = PersianFormatters.parseAmount(currentState.parsianUnitWeightInput).let { if (it > 0.0) it else 1.0 }
+        val count = currentState.quantityInput.toIntOrNull()?.coerceAtLeast(1) ?: 1
+
+        _uiState.update {
+            it.copy(
+                selectedCoinType = coinType,
+                carat = coinType.carat,
+                caratInput = coinType.carat.toString(),
+                goldPriceInput = cleanPriceStr,
+                parsianUnitWeightInput = if (isParsian) formatCleanDecimal(unitW) else it.parsianUnitWeightInput,
+                weightInput = if (isParsian) formatCleanDecimal(unitW * count) else "1",
+                quantityInput = if (isParsian) count.toString() else it.quantityInput,
+                wagePercentInput = "0",
+                profitPercentInput = "0",
+                taxPercentInput = "0",
+                invoiceItemTitleInput = coinType.title,
+                isCoinTypeDropdownOpen = false
+            )
+        }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = true)
+    }
+
+    fun setCoinTypeDropdownOpen(open: Boolean) {
+        _uiState.update { it.copy(isCoinTypeDropdownOpen = open) }
+    }
+
+    fun setGoldTypeDropdownOpen(open: Boolean) {
+        _uiState.update { it.copy(isGoldTypeDropdownOpen = open) }
+    }
+
+    fun onGoldPriceChanged(value: String) {
+        val clean = PersianFormatters.normalizeToEnglishDigits(value)
+            .replace(",", "")
+            .replace("،", "")
+            .replace("٫", "")
+            .filter { it.isDigit() }
+        val price18k = clean.toLongOrNull() ?: 0L
+        val mesghalStr = if (price18k > 0L) {
+            val mesghalExact = MoneyMath.gramToMesghalPrice(price18k)
+            (((mesghalExact + 500L) / 1000L) * 1000L).toString()
+        } else ""
+
+        _uiState.update {
+            it.copy(
+                goldPriceInput = clean,
+                mesghalPriceInput = if (it.isSellerMode) mesghalStr else it.mesghalPriceInput
+            )
+        }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    /**
+     * Updates goldPriceInput with the current live market rate when the user taps on the price label.
+     * نکته مهم: موتور محاسبه‌گر برای تمام انواع طلا (۱۸ عیار، ۲۴ عیار، بدون اجرت، آبشده، شمش و سکه پارسیان)
+     * همیشه نرخ پایه هر گرم طلای ۱۸ عیار (۷۵۰) را دریافت می‌کند و خودش ضریب (عیار ÷ ۷۵۰) را اعمال می‌نماید.
+     */
+    fun applyCurrentLivePriceToInput() {
+        val state = _uiState.value
+        val isStandardBankCoin = state.goldType == GoldType.COIN && state.selectedCoinType != CoinType.PARSIAN
+        val currentPriceStr = if (isStandardBankCoin) {
+            val match = findCoinMarketItem(state.selectedCoinType, state.marketItems)
+            match?.priceFormatted ?: PersianFormatters.formatCurrency(state.selectedCoinType.defaultPrice)
+        } else {
+            val item = state.marketItems.find { it.id == "gold18" || it.id == "gold_18k" || it.symbolKey == "gold18" }
+            item?.priceFormatted ?: "23,100,000"
+        }
+        val cleanPrice = PersianFormatters.normalizeToEnglishDigits(currentPriceStr)
+            .replace(",", "")
+            .replace("،", "")
+            .filter { it.isDigit() }
+            .ifEmpty { "23100000" }
+        val price18k = cleanPrice.toLongOrNull() ?: 0L
+        val mesghalStr = if (!isStandardBankCoin && price18k > 0L) {
+            val mesghalExact = MoneyMath.gramToMesghalPrice(price18k)
+            (((mesghalExact + 500L) / 1000L) * 1000L).toString()
+        } else {
+            state.mesghalPriceInput
+        }
+        _uiState.update {
+            it.copy(
+                goldPriceInput = cleanPrice,
+                mesghalPriceInput = if (it.isSellerMode && !isStandardBankCoin) mesghalStr else it.mesghalPriceInput
+            )
+        }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = true)
+        viewModelScope.launch {
+            _toastEvents.emit("قیمت بروز درج شد: ${PersianFormatters.toPersianDigits(PersianFormatters.formatCurrency(cleanPrice.toLongOrNull() ?: 23_100_000L))} تومان")
+        }
+    }
+
+    /**
+     * Updates mesghalPriceInput with the current live market mesghal rate
+     */
+    fun applyCurrentLiveMesghalPriceToInput() {
+        val state = _uiState.value
+        val mesghalItem = state.marketItems.find { it.id == "mesghal" || it.id == "abshodeh" || it.symbolKey == "mesghal" || it.symbolKey == "abshodeh" }
+        val mesghalPriceStr = if (mesghalItem != null && mesghalItem.price > 0) {
+            mesghalItem.priceFormatted
+        } else {
+            val gold18Item = state.marketItems.find { it.id == "gold18" || it.id == "gold_18k" || it.symbolKey == "gold18" }
+            val price18k = gold18Item?.price?.let { MoneyMath.tomanFromDoubleOrZero(it) }?.takeIf { it > 0L } ?: 23_100_000L
+            val mesghalExact = MoneyMath.gramToMesghalPrice(price18k)
+            val mesghalRounded = ((mesghalExact + 500L) / 1000L) * 1000L
+            PersianFormatters.formatCurrency(mesghalRounded)
+        }
+        val cleanMesghal = mesghalPriceStr.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { "100065000" }
+        onMesghalPriceChanged(cleanMesghal)
+        viewModelScope.launch {
+            _toastEvents.emit("مظنه روز درج شد: ${PersianFormatters.toPersianDigits(PersianFormatters.formatCurrency(cleanMesghal.toLongOrNull() ?: 100_065_000L))} تومان")
+        }
+    }
+
+    fun onWeightChanged(value: String) {
+        val clean = PersianFormatters.sanitizeDecimalInput(value)
+        _uiState.update { it.copy(weightInput = clean) }
+        if (_uiState.value.isSellerMode) {
+            calculateNow()
+        }
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    fun onCaratChanged(value: String) {
+        val clean = PersianFormatters.normalizeToEnglishDigits(value).filter { it.isDigit() }
+        val parsedCarat = clean.toIntOrNull() ?: 750
+        _uiState.update {
+            it.copy(
+                caratInput = clean,
+                carat = parsedCarat
+            )
+        }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    fun onAssayNumberChanged(value: String) {
+        _uiState.update { it.copy(assayNumberInput = value) }
+    }
+
+    fun onCaratSelected(carat: Int) {
+        _uiState.update { it.copy(carat = carat, caratInput = carat.toString(), isCaratDropdownOpen = false) }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = true)
+    }
+
+    fun setCaratDropdownOpen(open: Boolean) {
+        _uiState.update { it.copy(isCaratDropdownOpen = open) }
+    }
+
+    fun onProfitPercentChanged(value: String) {
+        val clean = PersianFormatters.sanitizeDecimalInput(value)
+        _uiState.update { it.copy(profitPercentInput = clean) }
+        if (_uiState.value.isSellerMode) {
+            calculateNow()
+        }
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    fun onWagePercentChanged(value: String) {
+        val clean = PersianFormatters.sanitizeDecimalInput(value)
+        _uiState.update { it.copy(wagePercentInput = clean) }
+        if (_uiState.value.isSellerMode) {
+            calculateNow()
+        }
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    fun onWageFixedChanged(value: String) {
+        val clean = PersianFormatters.sanitizeDecimalInput(value)
+        _uiState.update { it.copy(wageFixedInput = clean) }
+        if (_uiState.value.isSellerMode) {
+            calculateNow()
+        }
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    fun onTaxPercentChanged(value: String) {
+        val clean = PersianFormatters.sanitizeDecimalInput(value)
+        _uiState.update { it.copy(taxPercentInput = clean) }
+        if (_uiState.value.isSellerMode) {
+            calculateNow()
+        }
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    fun onTabSelected(tab: NavigationTab) {
+        _uiState.update { it.copy(selectedTab = tab) }
+    }
+
+    fun setDetailsSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isDetailsSheetOpen = open) }
+    }
+
+    fun setHistorySheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isHistoryOpen = open) }
+    }
+
+    fun setChartSheetOpen(open: Boolean, preSelectedSymbolKey: String? = null) {
+        _uiState.update {
+            val item = if (preSelectedSymbolKey != null) {
+                it.marketItems.find { m -> m.symbolKey == preSelectedSymbolKey || m.id == preSelectedSymbolKey }
+            } else {
+                it.selectedMarketItemForChart ?: it.marketItems.find { m -> m.id == "gold18" || m.id == "gold_18k" }
+            }
+            it.copy(
+                isChartOpen = open,
+                selectedMarketItemForChart = if (!open) null else item
+            )
+        }
+    }
+
+    fun setMarketStatusSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isMarketStatusOpen = open) }
+    }
+
+    fun setMarketCategoryFilter(category: String) {
+        _uiState.update { it.copy(selectedMarketCategoryFilter = category) }
+    }
+
+    fun setBankCalculatorSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isBankCalculatorOpen = open) }
+    }
+
+    fun setScannerSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isScannerOpen = open) }
+    }
+
+    fun setCurrencyConvertSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isCurrencyConvertOpen = open) }
+    }
+
+    fun setWalletSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isWalletOpen = open) }
+    }
+
+    fun requestProtectedWalletOpen() {
+        _uiState.update { it.copy(pendingProtectedWalletOpen = true) }
+    }
+
+    fun clearPendingProtectedWalletOpen() {
+        _uiState.update { it.copy(pendingProtectedWalletOpen = false) }
+    }
+
+    fun setProfileSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isProfileOpen = open) }
+    }
+
+    fun setSettingsSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isSettingsOpen = open) }
+    }
+
+    private fun loadAppearanceSettings() {
+        val app = getApplication<Application>()
+        val dark = AppearancePreferences.isDarkTheme(app)
+        val glass = AppearancePreferences.isGlassCards(app)
+        val showIllustrations = AppearancePreferences.isShowMarketItemIllustrations(app)
+        val preset = AppearancePreferences.getWallpaperPreset(app)
+        val uri = AppearancePreferences.getCustomWallpaperUri(app)
+        val biometric = BiometricSecurityManager.isWalletLockEnabled(app)
+        val seller = SellerProfilePreferences.getProfile(app)
+        val isSeller = SellerProfilePreferences.isSellerMode(app)
+        val initial18k = PersianFormatters.parseToman(_uiState.value.goldPriceInput)
+        val initialMesghal = if (initial18k > 0L) (((MoneyMath.gramToMesghalPrice(initial18k) + 500L) / 1000L) * 1000L).toString() else ""
+        val invPrefs = app.getSharedPreferences("inventory_prefs", android.content.Context.MODE_PRIVATE)
+        val catsJson = invPrefs.getString("categories_json", null)
+        val savedCategories = if (!catsJson.isNullOrBlank()) {
+            try {
+                val arr = org.json.JSONArray(catsJson)
+                val list = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val c = arr.optString(i, "").trim()
+                    if (c.isNotBlank() && !list.contains(c)) list.add(c)
+                }
+                list.takeIf { it.isNotEmpty() }
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        _uiState.update {
+            it.copy(
+                isDarkTheme = dark,
+                isGlassCardsEnabled = glass,
+                isShowMarketItemIllustrations = showIllustrations,
+                wallpaperPresetId = preset,
+                customWallpaperUri = uri,
+                isWalletBiometricEnabled = biometric,
+                sellerStoreName = seller.storeName,
+                sellerPhone = seller.phone,
+                sellerAddress = seller.address,
+                sellerLogoPath = seller.logoPath,
+                isSellerProfileEnabled = seller.isEnabled,
+                isSellerMode = isSeller,
+                mesghalPriceInput = if (isSeller) initialMesghal else "",
+                sellerBankAccounts = SellerProfilePreferences.getBankAccounts(app),
+                inventoryCategories = savedCategories ?: it.inventoryCategories
+            )
+        }
+    }
+
+    fun toggleSellerMode(enabled: Boolean) {
+        val app = getApplication<Application>()
+        SellerProfilePreferences.setSellerMode(app, enabled)
+        val initial18k = PersianFormatters.parseToman(_uiState.value.goldPriceInput)
+        val mesghal = if (initial18k > 0L) (((MoneyMath.gramToMesghalPrice(initial18k) + 500L) / 1000L) * 1000L).toString() else ""
+        _uiState.update {
+            it.copy(
+                isSellerMode = enabled,
+                mesghalPriceInput = if (enabled && it.mesghalPriceInput.isEmpty()) mesghal else it.mesghalPriceInput,
+                invoiceMode = if (!enabled) com.example.ui.viewmodel.InvoiceMode.SELL else it.invoiceMode
+            )
+        }
+        calculateNow()
+        viewModelScope.launch {
+            _toastEvents.emit(if (enabled) "حالت فروشگاه فعال شد" else "حالت فروشگاه غیرفعال شد")
+        }
+    }
+
+    fun onMesghalPriceChanged(value: String) {
+        val clean = PersianFormatters.normalizeToEnglishDigits(value)
+            .replace(",", "")
+            .replace("،", "")
+            .replace("٫", "")
+            .filter { it.isDigit() }
+        val mesghal = clean.toLongOrNull() ?: 0L
+        val price18kRounded = if (mesghal > 0L) {
+            val exact = MoneyMath.mesghalToGramPrice(mesghal)
+            ((exact + 250L) / 500L) * 500L
+        } else 0L
+
+        _uiState.update {
+            it.copy(
+                mesghalPriceInput = clean,
+                goldPriceInput = if (price18kRounded > 0L) price18kRounded.toString() else it.goldPriceInput
+            )
+        }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    fun onStoneDeductionChanged(value: String) {
+        val clean = PersianFormatters.sanitizeDecimalInput(value)
+        _uiState.update { it.copy(stoneDeductionInput = clean) }
+        calculateNow()
+    }
+
+    fun onAccessoriesPriceChanged(value: String) {
+        val clean = PersianFormatters.normalizeToEnglishDigits(value)
+            .replace(",", "")
+            .replace("،", "")
+            .replace("٫", "")
+            .filter { it.isDigit() }
+        _uiState.update { it.copy(accessoriesPriceInput = clean) }
+        calculateNow()
+    }
+
+    fun onDiscountAmountChanged(value: String) {
+        val clean = PersianFormatters.normalizeToEnglishDigits(value)
+            .replace(",", "")
+            .replace("،", "")
+            .replace("٫", "")
+            .filter { it.isDigit() }
+        _uiState.update { it.copy(discountAmountInput = clean) }
+        calculateNow()
+    }
+
+    fun onIngotUnitWeightSelected(weightStr: String) {
+        val clean = PersianFormatters.sanitizeDecimalInput(weightStr)
+        val unitWeight = clean.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+        val currentState = _uiState.value
+        val count = currentState.quantityInput.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val totalWeightStr = formatCleanDecimal(unitWeight * count)
+        val updatedTitle = if (currentState.scannedBarcode.isNullOrBlank()) {
+            buildIngotTitleWithWeight("شمش طلا", unitWeight)
+        } else {
+            currentState.invoiceItemTitleInput
+        }
+        _uiState.update {
+            it.copy(
+                ingotUnitWeightInput = clean,
+                weightInput = totalWeightStr,
+                invoiceItemTitleInput = updatedTitle
+            )
+        }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = true)
+    }
+
+    fun onParsianUnitWeightSelected(weightStr: String) {
+        val clean = PersianFormatters.sanitizeDecimalInput(weightStr)
+        val unitWeight = clean.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+        val currentState = _uiState.value
+        val count = currentState.quantityInput.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val totalWeightStr = formatCleanDecimal(unitWeight * count)
+        _uiState.update {
+            it.copy(
+                parsianUnitWeightInput = clean,
+                weightInput = totalWeightStr
+            )
+        }
+        calculateNow()
+        saveGoldSpecsToDb(immediate = true)
+    }
+
+    private fun isPackagedScannedQuantityLocked(state: CalculatorUiState): Boolean {
+        return state.invoiceMode != InvoiceMode.BUY &&
+            !state.scannedBarcode.isNullOrBlank() &&
+            (state.goldType == GoldType.COIN || state.goldType == GoldType.GOLD_INGOT)
+    }
+
+    fun onQuantityInputChanged(value: String) {
+        val currentState = _uiState.value
+        if (isPackagedScannedQuantityLocked(currentState)) {
+            if (currentState.quantityInput != "1") {
+                _uiState.update { it.copy(quantityInput = "1") }
+                calculateNow()
+            }
+            viewModelScope.launch {
+                _toastEvents.emit("برای اقلام بسته‌بندی و سریالی، هر بارکد معادل ۱ عدد است؛ برای افزودن عدد بعدی، سریال آن را اسکن کنید.")
+            }
+            return
+        }
+        val clean = PersianFormatters.normalizeToEnglishDigits(value)
+            .replace(",", "")
+            .replace("،", "")
+            .replace("٫", "")
+            .filter { it.isDigit() }
+        val isParsian = currentState.goldType == GoldType.COIN && currentState.selectedCoinType == CoinType.PARSIAN
+        val newTotalWeight = if (currentState.goldType == GoldType.GOLD_INGOT || isParsian) {
+            val unitRaw = if (currentState.goldType == GoldType.GOLD_INGOT) currentState.ingotUnitWeightInput else currentState.parsianUnitWeightInput
+            val unitW = PersianFormatters.parseAmount(unitRaw).coerceAtLeast(0.0)
+            val qty = clean.toIntOrNull()?.coerceAtLeast(1) ?: 1
+            if (clean.isNotEmpty() && unitW > 0.0) formatCleanDecimal(unitW * qty) else currentState.weightInput
+        } else {
+            currentState.weightInput
+        }
+        _uiState.update { it.copy(quantityInput = clean, weightInput = newTotalWeight) }
+        calculateNow()
+    }
+
+    fun incrementQuantity() {
+        val currentState = _uiState.value
+        if (isPackagedScannedQuantityLocked(currentState)) {
+            viewModelScope.launch {
+                _toastEvents.emit("برای اقلام بسته‌بندی و سریالی، هر بارکد معادل ۱ عدد است؛ برای افزودن عدد بعدی، سریال آن را اسکن کنید.")
+            }
+            return
+        }
+        val current = currentState.quantityInput.toIntOrNull() ?: 1
+        val newCount = current + 1
+        val isParsian = currentState.goldType == GoldType.COIN && currentState.selectedCoinType == CoinType.PARSIAN
+        val newTotalWeight = if (currentState.goldType == GoldType.GOLD_INGOT || isParsian) {
+            val unitRaw = if (currentState.goldType == GoldType.GOLD_INGOT) currentState.ingotUnitWeightInput else currentState.parsianUnitWeightInput
+            val unitW = PersianFormatters.parseAmount(unitRaw).coerceAtLeast(0.0)
+            if (unitW > 0.0) formatCleanDecimal(unitW * newCount) else currentState.weightInput
+        } else {
+            currentState.weightInput
+        }
+        _uiState.update { it.copy(quantityInput = newCount.toString(), weightInput = newTotalWeight) }
+        calculateNow()
+    }
+
+    fun decrementQuantity() {
+        val currentState = _uiState.value
+        if (isPackagedScannedQuantityLocked(currentState)) {
+            return
+        }
+        val current = currentState.quantityInput.toIntOrNull() ?: 1
+        val newCount = (current - 1).coerceAtLeast(1)
+        val isParsian = currentState.goldType == GoldType.COIN && currentState.selectedCoinType == CoinType.PARSIAN
+        val newTotalWeight = if (currentState.goldType == GoldType.GOLD_INGOT || isParsian) {
+            val unitRaw = if (currentState.goldType == GoldType.GOLD_INGOT) currentState.ingotUnitWeightInput else currentState.parsianUnitWeightInput
+            val unitW = PersianFormatters.parseAmount(unitRaw).coerceAtLeast(0.0)
+            if (unitW > 0.0) formatCleanDecimal(unitW * newCount) else currentState.weightInput
+        } else {
+            currentState.weightInput
+        }
+        _uiState.update { it.copy(quantityInput = newCount.toString(), weightInput = newTotalWeight) }
+        calculateNow()
+    }
+
+    fun onInvoiceItemTitleChanged(title: String) {
+        _uiState.update { it.copy(invoiceItemTitleInput = title) }
+    }
+
+    fun setIssueInvoiceSheetOpen(open: Boolean) {
+        if (open && SubscriptionManager.isSubscriptionExpired()) {
+            viewModelScope.launch {
+                _toastEvents.emit(SubscriptionManager.EXPIRED_MESSAGE)
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                isIssueInvoiceSheetOpen = open,
+                suppressAutoCreditForPartialReturn = if (open) it.suppressAutoCreditForPartialReturn else false
+            )
+        }
+    }
+
+    fun setSellerInvoicesSheetOpen(open: Boolean) {
+        if (open && SubscriptionManager.isSubscriptionExpired()) {
+            viewModelScope.launch {
+                _toastEvents.emit(SubscriptionManager.EXPIRED_MESSAGE)
+            }
+            return
+        }
+        _uiState.update { it.copy(isSellerInvoicesSheetOpen = open) }
+    }
+
+    fun setCustomersSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isCustomersSheetOpen = open) }
+    }
+
+    fun setInventorySheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isInventorySheetOpen = open) }
+    }
+
+    fun setBarcodeScannerOpen(open: Boolean) {
+        _uiState.update { it.copy(isBarcodeScannerOpen = open) }
+    }
+
+    fun setInventorySearchQuery(query: String) {
+        _uiState.update { it.copy(inventorySearchQuery = query) }
+    }
+
+    fun setInventoryStatusFilter(filter: String) {
+        _uiState.update { it.copy(inventoryStatusFilter = filter) }
+    }
+
+    fun setInventoryLocationFilter(filter: String) {
+        _uiState.update { it.copy(inventoryLocationFilter = filter) }
+    }
+
+    fun updateInventoryItemLocation(id: Long, newLocation: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleanLoc = newLocation.trim()
+            if (cleanLoc.isBlank() ||
+                cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_RETURNED ||
+                cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_MELTING
+            ) {
+                _toastEvents.emit("⛔ موقعیت انتخاب‌شده معتبر نیست.")
+                return@launch
+            }
+            val item = inventoryDao.getItemById(id) ?: return@launch
+            if (!item.isActive || item.status != com.example.data.db.GoldItemEntity.STATUS_AVAILABLE) {
+                _toastEvents.emit("⛔ تغییر موقعیت فقط برای قطعات فعال با وضعیت «موجود» مجاز است.")
+                return@launch
+            }
+            inventoryDao.updateItem(item.copy(location = cleanLoc))
+            _toastEvents.emit("موقعیت «${item.title}» به «$cleanLoc» انتقال یافت.")
+        }
+    }
+
+    fun updateMultipleItemsLocation(ids: List<Long>, newLocation: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleanLoc = newLocation.trim()
+            if (cleanLoc.isBlank() ||
+                cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_RETURNED ||
+                cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_MELTING
+            ) {
+                _toastEvents.emit("⛔ موقعیت انتخاب‌شده معتبر نیست.")
+                return@launch
+            }
+            var count = 0
+            var skippedBlockedCount = 0
+            ids.distinct().forEach { id ->
+                val item = inventoryDao.getItemById(id)
+                if (item != null) {
+                    if (!item.isActive || item.status != com.example.data.db.GoldItemEntity.STATUS_AVAILABLE) {
+                        skippedBlockedCount++
+                    } else if (item.location != cleanLoc) {
+                        inventoryDao.updateItem(item.copy(location = cleanLoc))
+                        count++
+                    }
+                }
+            }
+            if (count > 0) {
+                _toastEvents.emit("$count قطعه با موفقیت به «$cleanLoc» منتقل شدند.")
+            } else if (skippedBlockedCount > 0) {
+                _toastEvents.emit("⛔ انتقال گروهی فقط برای قطعات فعال با وضعیت «موجود» مجاز است.")
+            }
+        }
+    }
+
+    fun addInventoryItem(
+        category: String = "مصنوع طلا",
+        title: String,
+        goldType: String,
+        weight: Double,
+        carat: Int,
+        stoneWeight: Double = 0.0,
+        wagePercent: Double = 0.0,
+        wageAmount: Long = 0L,
+        purchasePricePerGram: Long = 0L,
+        customBarcode: String? = null,
+        notes: String = "",
+        imageUri: String = "",
+        profitPercent: Double = 7.0,
+        quantity: Int = 1,
+        accessories: String = "",
+        location: String = com.example.data.db.GoldItemEntity.LOCATION_SHOWCASE,
+        parentId: Long = 0L,
+        meltingFee: Long = 0L,
+        burnedExpense: Long = 0L,
+        assayNumber: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = quantity.coerceAtLeast(1)
+            val allItems = inventoryDao.getAllInventoryList()
+            val existingBarcodes = allItems
+                .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
+                .toSet()
+
+            val cleanedCustom = customBarcode?.let { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it) }
+            val isPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
+                categoryOrGoldType = category.ifBlank { goldType },
+                title = title,
+                barcode = cleanedCustom.orEmpty()
+            )
+            if (!cleanedCustom.isNullOrBlank()) {
+                val customConflict = com.example.data.util.GoldBarcodeUtil.findBarcodeOrSerialConflict(
+                    candidateBaseBarcode = cleanedCustom,
+                    quantity = count,
+                    isPackaged = isPackaged,
+                    otherBarcodes = existingBarcodes
+                )
+                if (customConflict != null) {
+                    _toastEvents.emit("❌ بارکد یا سریال «$customConflict» قبلاً در انبار ثبت شده است و امکان ثبت تکراری وجود ندارد.")
+                    return@launch
+                }
+            }
+            val barcode = if (!cleanedCustom.isNullOrBlank()) {
+                cleanedCustom
+            } else if (parentId > 0L) {
+                val familyBatches = allItems.filter {
+                    (if (it.parentId > 0L) it.parentId else it.id) == parentId
+                }
+                val nextPart = com.example.data.util.GoldBarcodeUtil.computeNextPartNumber(
+                    familyBarcodes = familyBatches.map { it.barcode },
+                    nonReturnBatchCount = familyBatches.count { !it.barcode.contains("-RET", ignoreCase = true) },
+                    parentId = parentId
+                )
+                var candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                    category = category,
+                    title = title,
+                    parentId = parentId,
+                    partNumber = nextPart,
+                    existingBarcodes = existingBarcodes
+                )
+                if (isPackaged && count > 1) {
+                    var offset = 0
+                    while (offset < 200 && com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(candidate, count).any { existingBarcodes.contains(it) }) {
+                        offset++
+                        candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                            category = category,
+                            title = title,
+                            parentId = parentId,
+                            partNumber = nextPart + offset,
+                            existingBarcodes = existingBarcodes
+                        )
+                    }
+                }
+                candidate
+            } else {
+                val nextModelId = (allItems.maxOfOrNull { it.id } ?: 0L) + 1L
+                var candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                    category = category,
+                    title = title,
+                    parentId = nextModelId,
+                    partNumber = 1,
+                    existingBarcodes = existingBarcodes
+                )
+                if (isPackaged && count > 1) {
+                    var offset = 0
+                    while (offset < 200 && com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(candidate, count).any { existingBarcodes.contains(it) }) {
+                        offset++
+                        candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                            category = category,
+                            title = title,
+                            parentId = nextModelId,
+                            partNumber = 1 + offset,
+                            existingBarcodes = existingBarcodes
+                        )
+                    }
+                }
+                candidate
+            }
+
+            val finalIsPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
+                categoryOrGoldType = goldType.ifBlank { category },
+                title = title,
+                barcode = barcode
+            ) || isPackaged
+            val generatedSerialsList = if (finalIsPackaged) {
+                com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(barcode, count)
+            } else {
+                emptyList()
+            }
+            val initialSerialBarcodes = if (finalIsPackaged) {
+                com.example.data.util.GoldBarcodeUtil.serializeSerialList(generatedSerialsList)
+            } else {
+                ""
+            }
+
+            val inheritedActive = if (parentId > 0L) {
+                val famBatches = allItems.filter { (if (it.parentId > 0L) it.parentId else it.id) == parentId }
+                if (famBatches.isNotEmpty()) famBatches.any { it.isActive } else true
+            } else {
+                true
+            }
+
+            val item = com.example.data.db.GoldItemEntity(
+                parentId = parentId,
+                barcode = barcode,
+                title = title.trim().ifBlank { category.ifBlank { "مصنوع طلا" } },
+                goldType = goldType,
+                weight = weight,
+                carat = carat,
+                stoneWeight = stoneWeight,
+                netWeight = (weight - stoneWeight).coerceAtLeast(0.0),
+                wagePercent = wagePercent,
+                wageAmount = wageAmount,
+                purchasePricePerGram = purchasePricePerGram,
+                status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                createdAt = System.currentTimeMillis(),
+                notes = notes.trim(),
+                imageUri = imageUri,
+                profitPercent = profitPercent,
+                quantity = count,
+                accessories = accessories.trim(),
+                location = location.trim().ifBlank { com.example.data.db.GoldItemEntity.LOCATION_SHOWCASE },
+                meltingFee = meltingFee.coerceAtLeast(0L),
+                burnedExpense = burnedExpense.coerceAtLeast(0L),
+                assayNumber = assayNumber.trim(),
+                isActive = inheritedActive,
+                serialBarcodes = initialSerialBarcodes,
+                soldSerialBarcodes = ""
+            )
+            inventoryDao.insertItem(item)
+
+            if (finalIsPackaged && count > 1 && generatedSerialsList.size > 1) {
+                _toastEvents.emit("$count عدد «$title» با بارکدهای سریالی ${generatedSerialsList.first()} تا ${generatedSerialsList.last()} در انبار ($location) ثبت گردید.")
+            } else if (count > 1) {
+                _toastEvents.emit("$count قطعه «$title» به انبار ($location) اضافه گردید.")
+            } else {
+                _toastEvents.emit("«$title» با بارکد $barcode در انبار ($location) ثبت گردید.")
+            }
+        }
+    }
+
+    fun addInventoryCategory(categoryName: String) {
+        val clean = categoryName.trim()
+        if (clean.isBlank()) return
+        val current = _uiState.value.inventoryCategories.toMutableList()
+        if (!current.contains(clean)) {
+            current.add(clean)
+            _uiState.update { it.copy(inventoryCategories = current) }
+            saveInventoryCategories(current)
+        }
+    }
+
+    fun deleteInventoryCategory(categoryName: String) {
+        val current = _uiState.value.inventoryCategories.toMutableList()
+        if (current.remove(categoryName)) {
+            _uiState.update { it.copy(inventoryCategories = current) }
+            saveInventoryCategories(current)
+        }
+    }
+
+    fun renameInventoryCategory(oldName: String, newName: String) {
+        val cleanNew = newName.trim()
+        if (cleanNew.isBlank()) return
+        val current = _uiState.value.inventoryCategories.toMutableList()
+        val index = current.indexOf(oldName)
+        if (index >= 0) {
+            current[index] = cleanNew
+            _uiState.update { it.copy(inventoryCategories = current) }
+            saveInventoryCategories(current)
+        }
+    }
+
+    fun reorderInventoryCategories(newOrder: List<String>) {
+        _uiState.update { it.copy(inventoryCategories = newOrder) }
+        saveInventoryCategories(newOrder)
+    }
+
+    private fun saveInventoryCategories(categories: List<String>) {
+        try {
+            val prefs = getApplication<android.app.Application>().getSharedPreferences("inventory_prefs", android.content.Context.MODE_PRIVATE)
+            prefs.edit().putString("categories_json", org.json.JSONArray(categories).toString()).apply()
+        } catch (e: Exception) {
+            Log.w("GoldCalculatorViewModel", "Failed saving inventory categories: ${e::class.java.simpleName}")
+        }
+    }
+
+    fun deleteInventoryItem(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val blockedReason = financialMutex.withLock {
+                    db.withTransaction {
+                        val target = inventoryDao.getItemById(id)
+                        if (target != null) {
+                            val activeCartItems = _uiState.value.invoiceGoldItems
+                            val allInvoices = salesInvoiceDao.getAllInvoicesList()
+                            val decision = com.example.data.util.InventoryStockChecker.checkDeletePermission(
+                                item = target,
+                                activeInvoiceCartItems = activeCartItems,
+                                allSalesInvoices = allInvoices
+                            )
+                            if (decision is com.example.data.util.InventoryStockChecker.DeleteDecision.Blocked) {
+                                return@withTransaction decision.reason
+                            }
+
+                            val oldFamilyId = if (target.parentId > 0L) target.parentId else target.id
+                            val survivingFamily = inventoryDao.getAllInventoryList()
+                                .filter { it.id != target.id && (if (it.parentId > 0L) it.parentId else it.id) == oldFamilyId }
+                                .sortedBy { it.id }
+
+                            inventoryDao.deleteById(id)
+
+                            val linkedBatch = meltBatchDao.getByFamilyId(oldFamilyId)
+                            if (survivingFamily.isEmpty()) {
+                                meltBatchDao.deleteByFamilyId(oldFamilyId)
+                            } else if (target.parentId == 0L) {
+                                val newRoot = survivingFamily.first()
+                                inventoryDao.updateItem(newRoot.copy(parentId = 0L))
+                                survivingFamily.drop(1).forEach { child ->
+                                    inventoryDao.updateItem(child.copy(parentId = newRoot.id))
+                                }
+                                if (linkedBatch != null) {
+                                    meltBatchDao.updateMeltBatch(linkedBatch.copy(abshodehFamilyId = newRoot.id))
+                                }
+                            }
+                        } else {
+                            inventoryDao.deleteById(id)
+                        }
+                        null
+                    }
+                }
+                if (blockedReason != null) {
+                    _toastEvents.emit("⛔ $blockedReason")
+                } else {
+                    _toastEvents.emit("قطعه طلا از انبار حذف شد.")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "deleteInventoryItem failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در حذف قطعه از انبار؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    /**
+     * لغو عملیات ذوب پارت «در حال ذوب»:
+     * بوته در حال ذوب و سند آن را حذف می‌کند و تمام قطعات مرجوعی مبدا را از وضعیت «ذوب شده»
+     * به وضعیت «مرجوعی» در موقعیت مرجوعی بازمی‌گرداند.
+     */
+    fun cancelMeltingBatch(crucibleItemId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val msg = financialMutex.withLock {
+                    db.withTransaction {
+                        val crucible = inventoryDao.getItemById(crucibleItemId)
+                        if (crucible == null || crucible.status != com.example.data.db.GoldItemEntity.STATUS_IN_MELTING) {
+                            return@withTransaction "این پارت در وضعیت «در حال ذوب» نمی‌باشد."
+                        }
+                        val familyId = if (crucible.parentId > 0L) crucible.parentId else crucible.id
+                        val linkedBatch = meltBatchDao.getByFamilyId(familyId)
+                        val sourceIds = linkedBatch?.sourceItemIdsCsv
+                            ?.split(",")
+                            ?.mapNotNull { it.trim().toLongOrNull() }
+                            ?.distinct()
+                            .orEmpty()
+                        val shamsiDate = PersianFormatters.getCurrentShamsiDate()
+
+                        var restoredCount = 0
+                        sourceIds.forEach { srcId ->
+                            val src = inventoryDao.getItemById(srcId)
+                            if (src != null && src.status == com.example.data.db.GoldItemEntity.STATUS_MELTED) {
+                                val restoredNote = buildString {
+                                    if (src.notes.isNotBlank()) append("${src.notes} | ")
+                                    append("لغو ذوب و بازگشت از بوته ${crucible.barcode} به وضعیت مرجوعی در گاوصندوق - تاریخ: $shamsiDate")
+                                }
+                                inventoryDao.updateItem(
+                                    src.copy(
+                                        status = com.example.data.db.GoldItemEntity.STATUS_RETURNED,
+                                        location = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
+                                        notes = restoredNote
+                                    )
+                                )
+                                restoredCount++
+                            }
+                        }
+
+                        if (sourceIds.isEmpty()) {
+                            val restoredNote = buildString {
+                                if (crucible.notes.isNotBlank()) append("${crucible.notes} | ")
+                                append("لغو وضعیت در حال ذوب و بازگشت به وضعیت مرجوعی در گاوصندوق - تاریخ: $shamsiDate")
+                            }
+                            inventoryDao.updateItem(
+                                crucible.copy(
+                                    status = com.example.data.db.GoldItemEntity.STATUS_RETURNED,
+                                    location = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
+                                    notes = restoredNote
+                                )
+                            )
+                            meltBatchDao.deleteByFamilyId(familyId)
+                            return@withTransaction "عملیات ذوب لغو شد و پارت به وضعیت مرجوعی بازگشت."
+                        }
+
+                        inventoryDao.deleteById(crucible.id)
+                        meltBatchDao.deleteByFamilyId(familyId)
+                        val countText = PersianFormatters.toPersianDigits(restoredCount.toString())
+                        "🔥 عملیات ذوب لغو شد و $countText قطعه به وضعیت مرجوعی بازگشت."
+                    }
+                }
+                _toastEvents.emit(msg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "cancelMeltingBatch failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در لغو عملیات ذوب؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    fun updateInventoryItem(item: com.example.data.db.GoldItemEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val errorOrNull = financialMutex.withLock {
+                    db.withTransaction {
+                        val normalizedBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(item.barcode)
+                            .ifBlank { item.barcode.trim() }
+                        val isPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
+                            categoryOrGoldType = item.goldType,
+                            title = item.title,
+                            barcode = normalizedBarcode
+                        )
+                        val syncedItem = if (
+                            isPackaged &&
+                            item.status != com.example.data.db.GoldItemEntity.STATUS_SOLD &&
+                            item.status != com.example.data.db.GoldItemEntity.STATUS_MELTED
+                        ) {
+                            val soldList = com.example.data.util.GoldBarcodeUtil.parseSerialList(item.soldSerialBarcodes)
+                            val existingList = com.example.data.util.GoldBarcodeUtil.parseSerialList(item.serialBarcodes)
+                            val syncedSerials = com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(
+                                baseBarcode = normalizedBarcode,
+                                quantity = item.quantity,
+                                soldSerials = soldList,
+                                existingStoredSerials = existingList
+                            )
+                            item.copy(
+                                barcode = normalizedBarcode,
+                                serialBarcodes = com.example.data.util.GoldBarcodeUtil.serializeSerialList(syncedSerials)
+                            )
+                        } else {
+                            item.copy(barcode = normalizedBarcode)
+                        }
+                        val otherItems = inventoryDao.getAllInventoryList().filter { it.id != syncedItem.id }
+                        val conflictCode = com.example.data.util.GoldBarcodeUtil.findBarcodeOrSerialConflict(
+                            candidateBaseBarcode = syncedItem.barcode,
+                            quantity = syncedItem.quantity,
+                            isPackaged = isPackaged,
+                            existingOtherItems = otherItems,
+                            candidateSerialsOverride = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(syncedItem).toList()
+                        )
+                        if (conflictCode != null) {
+                            return@withTransaction "❌ خطا: بارکد یا سریال «$conflictCode» قبلاً برای کالای دیگری در انبار ثبت شده است."
+                        }
+                        val existingBeforeEdit = inventoryDao.getItemById(syncedItem.id)
+                        val editDecision = if (existingBeforeEdit != null) {
+                            com.example.data.util.InventoryStockChecker.checkEditPermission(
+                                existingItem = existingBeforeEdit,
+                                updatedItem = syncedItem,
+                                activeInvoiceCartItems = _uiState.value.invoiceGoldItems
+                            )
+                        } else {
+                            com.example.data.util.InventoryStockChecker.checkBatchPartEditPermission(syncedItem)
+                        }
+                        if (editDecision is com.example.data.util.InventoryStockChecker.EditDecision.Blocked) {
+                            return@withTransaction "⛔ ${editDecision.reason}"
+                        }
+                        inventoryDao.updateItem(syncedItem)
+                        val familyId = if (syncedItem.parentId > 0L) syncedItem.parentId else syncedItem.id
+                        val linkedBatch = meltBatchDao.getByFamilyId(familyId)
+                        if (linkedBatch != null) {
+                            val familyBatches = inventoryDao.getAllInventoryList()
+                                .filter { (if (it.parentId > 0L) it.parentId else it.id) == familyId }
+                            val totalFamilyMeltingFee = familyBatches.sumOf { it.meltingFee.coerceAtLeast(0L) }
+                            val totalFamilyBurnedExpense = familyBatches.sumOf { it.burnedExpense.coerceAtLeast(0L) }
+                            val newBurnedNonStone = if (totalFamilyBurnedExpense > 0L || syncedItem.burnedExpense == 0L) {
+                                totalFamilyBurnedExpense
+                            } else {
+                                linkedBatch.lostPurchaseWageTotal + linkedBatch.lostAccessoriesTotal
+                            }
+                            val newLostPurchaseWage = minOf(linkedBatch.lostPurchaseWageTotal, newBurnedNonStone)
+                            val newLostAccessories = (newBurnedNonStone - newLostPurchaseWage).coerceAtLeast(0L)
+                            val totalBurned = newLostPurchaseWage + newLostAccessories + linkedBatch.lostStoneValueTotal
+                            val newValueDrop = totalBurned + totalFamilyMeltingFee
+                            val newCostBasis = (linkedBatch.totalRawPurchaseValue + newValueDrop).coerceAtLeast(0L)
+                            val newNetPnL = if (linkedBatch.status == com.example.data.db.MeltBatchEntity.STATUS_COMPLETED) {
+                                linkedBatch.weightChangeValueToman - newValueDrop
+                            } else linkedBatch.netMeltProfitOrLoss
+                            meltBatchDao.updateMeltBatch(
+                                linkedBatch.copy(
+                                    lostPurchaseWageTotal = newLostPurchaseWage,
+                                    lostAccessoriesTotal = newLostAccessories,
+                                    meltingFeeTotal = totalFamilyMeltingFee,
+                                    totalValueDropToman = newValueDrop,
+                                    totalCostBasis = newCostBasis,
+                                    netMeltProfitOrLoss = newNetPnL
+                                )
+                            )
+                        }
+                        null
+                    }
+                }
+                _toastEvents.emit(errorOrNull ?: "مشخصات کالا در انبار به‌روزرسانی شد.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateInventoryItem failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در به‌روزرسانی کالا؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    fun updateModelFamilyDetails(
+        rootItem: com.example.data.db.GoldItemEntity,
+        newTitle: String,
+        newImageUri: String,
+        newCategory: String,
+        newNotes: String,
+        isActive: Boolean = rootItem.isActive,
+        newCarat: Int? = null,
+        newUnitWeight: Double? = null,
+        hasInvoiceHistoryHint: Boolean = false
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                data class FamilyUpdateOutcome(
+                    val blockedMessage: String? = null,
+                    val updatedBatches: List<com.example.data.db.GoldItemEntity> = emptyList(),
+                    val applyTechnicalSpecs: Boolean = false
+                )
+
+                val outcome = financialMutex.withLock {
+                    db.withTransaction {
+                        val familyId = if (rootItem.parentId > 0L) rootItem.parentId else rootItem.id
+                        val allItems = inventoryDao.getAllInventoryList()
+                        val familyBatches = allItems.filter { (if (it.parentId > 0L) it.parentId else it.id) == familyId }
+                            .ifEmpty { listOf(rootItem) }
+                        val activeCartItems = _uiState.value.invoiceGoldItems
+                        if (!isActive) {
+                            val hasBatchInActiveSale = familyBatches.any { batch ->
+                                batch.status == com.example.data.db.GoldItemEntity.STATUS_IN_SALE ||
+                                    (batch.isActive && activeCartItems.any { it.containsAnyBatchMatch(batch) })
+                            }
+                            if (hasBatchInActiveSale) {
+                                return@withTransaction FamilyUpdateOutcome(
+                                    blockedMessage = "⛔ یک یا چند پارت این مدل هم‌اکنون در سبد فاکتور فروش باز قرار دارد؛ غیرفعال کردن مدل تا قبل از نهایی یا لغو کردن فاکتور مجاز نیست."
+                                )
+                            }
+                        }
+
+                        val isTechnicalSpecChangeRequested = familyBatches.any { batch ->
+                            val caratDiff = newCarat != null && newCarat > 0 && newCarat != batch.carat
+                            val targetBatchWeight = when {
+                                newUnitWeight == null -> null
+                                newUnitWeight <= 0.0 -> 0.0
+                                else -> newUnitWeight * batch.quantity.coerceAtLeast(1)
+                            }
+                            val weightDiff = targetBatchWeight != null && kotlin.math.abs(targetBatchWeight - batch.weight) >= 0.001
+                            caratDiff || weightDiff
+                        }
+
+                        val applyTechnicalSpecs = if (isTechnicalSpecChangeRequested) {
+                            val hasSoldOrReturnedBatch = familyBatches.any {
+                                it.soldInvoiceNumber.isNotBlank() ||
+                                    it.status == com.example.data.db.GoldItemEntity.STATUS_SOLD ||
+                                    it.status == com.example.data.db.GoldItemEntity.STATUS_RETURNED
+                            }
+                            val hasInvoiceHistoryInDb = if (hasInvoiceHistoryHint || hasSoldOrReturnedBatch) {
+                                true
+                            } else {
+                                val barcodes = familyBatches.mapNotNull { it.barcode.trim().takeIf { b -> b.isNotBlank() } }.toSet()
+                                val titles = familyBatches.mapNotNull { it.title.trim().takeIf { t -> t.isNotBlank() } }.toSet()
+                                salesInvoiceDao.getAllInvoicesList().any { inv ->
+                                    val matchSoldNum = familyBatches.any { b ->
+                                        inv.invoiceNumber.isNotBlank() && b.soldInvoiceNumber.isNotBlank() &&
+                                            inv.invoiceNumber.trim() == b.soldInvoiceNumber.trim()
+                                    }
+                                    if (matchSoldNum) return@any true
+                                    val matchedInItemsJson = if (inv.itemsJson.isNotBlank()) {
+                                        try {
+                                            com.example.data.model.InvoiceGoldItem.listFromJsonStrict(inv.itemsJson).any { pItem ->
+                                                val pBc = pItem.barcode.trim()
+                                                val pId = pItem.id.trim()
+                                                val pIdBase = if (pId.contains("_")) pId.substringBefore("_").trim() else pId
+                                                val pTitle = pItem.title.trim()
+                                                barcodes.any { bc ->
+                                                    (pBc.isNotBlank() && pBc.equals(bc, ignoreCase = true)) ||
+                                                        pId.equals(bc, ignoreCase = true) ||
+                                                        pIdBase.equals(bc, ignoreCase = true) ||
+                                                        pTitle.contains(bc)
+                                                } || titles.any { t -> pTitle.equals(t, ignoreCase = true) }
+                                            }
+                                        } catch (_: Exception) {
+                                            true
+                                        }
+                                    } else false
+                                    if (matchedInItemsJson) return@any true
+                                    val invTitle = inv.itemTitle.trim()
+                                    titles.any { t -> invTitle.equals(t, ignoreCase = true) } ||
+                                        barcodes.any { bc -> invTitle.contains(bc) }
+                                }
+                            }
+                            if (hasInvoiceHistoryInDb) {
+                                return@withTransaction FamilyUpdateOutcome(
+                                    blockedMessage = "⛔ این کالا دارای سابقه فاکتور است؛ تغییر عیار یا وزن مدل مجاز نیست."
+                                )
+                            }
+                            val hasInCartOrLockedBatch = familyBatches.any { batch ->
+                                batch.status != com.example.data.db.GoldItemEntity.STATUS_AVAILABLE ||
+                                    activeCartItems.any { it.containsAnyBatchMatch(batch) }
+                            }
+                            if (hasInCartOrLockedBatch) {
+                                return@withTransaction FamilyUpdateOutcome(
+                                    blockedMessage = "⛔ یک یا چند پارت این مدل در سبد فروش یا وضعیت قفل‌شده قرار دارد؛ امکان تغییر عیار یا وزن مدل وجود ندارد."
+                                )
+                            }
+                            true
+                        } else {
+                            false
+                        }
+
+                        val updatedBatches = mutableListOf<com.example.data.db.GoldItemEntity>()
+                        for (batch in familyBatches) {
+                            val auditSegments = batch.notes
+                                .split(Regex("[|\\n]"))
+                                .map { it.trim() }
+                                .filter { seg ->
+                                    seg.isNotBlank() && (
+                                        seg.startsWith("انگ ری‌گیری:") ||
+                                            seg.startsWith("اجرت خرید:") ||
+                                            seg.startsWith("پارت مرجوعی") ||
+                                            seg.startsWith("شارژ مجدد") ||
+                                            seg.startsWith("تعمیر تکمیل") ||
+                                            seg.startsWith("ارسال به تعمیرات") ||
+                                            seg.startsWith("مسترد به سازنده") ||
+                                            seg.startsWith("ذوب شد") ||
+                                            seg.startsWith("حاصل ذوب") ||
+                                            seg.startsWith("ذوب تجمیعی") ||
+                                            seg.startsWith("ارسال به بوته") ||
+                                            seg.startsWith("بوته ذوب") ||
+                                            seg.startsWith("ترازنامه ذوب") ||
+                                            seg.startsWith("شمش #") ||
+                                            seg.contains("در تاریخ ") ||
+                                            seg.contains("- تاریخ:")
+                                        )
+                                }
+                                .distinct()
+                            val mergedNotes = (
+                                newNotes.split(Regex("[|\\n]")).map { it.trim() }.filter { it.isNotBlank() } +
+                                    auditSegments
+                                ).distinct().joinToString(" | ")
+                            val resolvedGoldType = if (
+                                batch.goldType == "GOLD_MELTED" &&
+                                (newCategory.trim() == "آبشده" || newCategory.trim() == "طلا آبشده")
+                            ) {
+                                "GOLD_MELTED"
+                            } else {
+                                newCategory.trim().ifBlank { batch.goldType }
+                            }
+                            val resolvedCarat = if (applyTechnicalSpecs && newCarat != null && newCarat > 0) {
+                                newCarat
+                            } else {
+                                batch.carat
+                            }
+                            val resolvedWeight = if (applyTechnicalSpecs && newUnitWeight != null) {
+                                if (newUnitWeight <= 0.0) 0.0 else newUnitWeight * batch.quantity.coerceAtLeast(1)
+                            } else {
+                                batch.weight
+                            }
+                            val resolvedStoneWeight = if (applyTechnicalSpecs && newUnitWeight != null) {
+                                0.0
+                            } else {
+                                batch.stoneWeight
+                            }
+                            val resolvedNetWeight = if (applyTechnicalSpecs && newUnitWeight != null) {
+                                if (newUnitWeight <= 0.0) 0.0 else resolvedWeight
+                            } else {
+                                batch.netWeight
+                            }
+                            val updated = batch.copy(
+                                title = newTitle.trim().ifBlank { batch.title },
+                                imageUri = newImageUri,
+                                goldType = resolvedGoldType,
+                                carat = resolvedCarat,
+                                weight = resolvedWeight,
+                                stoneWeight = resolvedStoneWeight,
+                                netWeight = resolvedNetWeight,
+                                notes = mergedNotes,
+                                isActive = isActive
+                            )
+                            inventoryDao.updateItem(updated)
+                            updatedBatches.add(updated)
+                        }
+                        FamilyUpdateOutcome(
+                            blockedMessage = null,
+                            updatedBatches = updatedBatches,
+                            applyTechnicalSpecs = applyTechnicalSpecs
+                        )
+                    }
+                }
+
+                if (outcome.blockedMessage != null) {
+                    _toastEvents.emit(outcome.blockedMessage)
+                    return@launch
+                }
+
+                val currentScanned = _uiState.value.scannedBarcode?.trim().orEmpty()
+                val matchesCurrentScanned = currentScanned.isNotBlank() &&
+                    outcome.updatedBatches.any { com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(it, currentScanned) }
+                if (!isActive && matchesCurrentScanned) {
+                    _uiState.update {
+                        it.copy(
+                            scannedBarcode = null,
+                            currentItemImageUri = null,
+                            outOfStockAlertMessage = null,
+                            assayNumberInput = ""
+                        )
+                    }
+                } else if (isActive && outcome.applyTechnicalSpecs && matchesCurrentScanned) {
+                    populateFieldsFromBarcode(currentScanned)
+                }
+                val statusNotice = if (isActive) "فعال" else "غیرفعال"
+                _toastEvents.emit("مشخصات مدل «$newTitle» و تمام پارت‌های آن ($statusNotice) به‌روزرسانی شد.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateModelFamilyDetails failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در به‌روزرسانی مشخصات مدل؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    /**
+     * ارجاع کالای مرجوعی به سازنده / بنکدار و خروج از انبار
+     */
+    fun returnItemToManufacturer(
+        itemId: Long,
+        manufacturer: String,
+        returnReason: String,
+        grossWeight: Double,
+        stoneWeight: Double
+    ) {
+        if (!grossWeight.isFinite() || !stoneWeight.isFinite() || grossWeight < 0.0 || stoneWeight < 0.0) {
+            viewModelScope.launch { _toastEvents.emit("⛔ مقادیر وزن واردشده معتبر نیست.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (errorMsg, successMsg) = financialMutex.withLock {
+                    db.withTransaction {
+                        val item = inventoryDao.getItemById(itemId)
+                            ?: return@withTransaction Pair("⛔ پارت موردنظر یافت نشد.", null)
+                        if (item.status != com.example.data.db.GoldItemEntity.STATUS_RETURNED) {
+                            return@withTransaction Pair("⛔ ارجاع به سازنده فقط برای پارت‌های با وضعیت «مرجوعی» مجاز است.", null)
+                        }
+                        val shamsiDate = com.example.ui.components.PersianFormatters.getCurrentShamsiDate()
+                        val mfgLabel = manufacturer.trim().ifBlank { "سازنده نامشخص" }
+                        val safeGross = if (grossWeight > 0.0) grossWeight else item.weight
+                        val safeStone = stoneWeight.coerceIn(0.0, safeGross)
+                        val netW = (safeGross - safeStone).coerceAtLeast(0.0)
+                        val updatedNote = buildString {
+                            if (item.notes.isNotBlank()) append("${item.notes} | ")
+                            append("مسترد به سازنده ($mfgLabel) - علت: $returnReason - وزن ناخالص: $safeGross گرم (خالص: $netW گرم) - تاریخ: $shamsiDate")
+                        }
+                        val updated = item.copy(
+                            status = "مسترد به سازنده",
+                            location = "سازنده: $mfgLabel",
+                            weight = safeGross,
+                            stoneWeight = safeStone,
+                            netWeight = netW,
+                            notes = updatedNote
+                        )
+                        inventoryDao.updateItem(updated)
+                        Pair(null, "قطعه «${item.title}» به سازنده ($mfgLabel) ارجاع داده شد.")
+                    }
+                }
+                errorMsg?.let { _toastEvents.emit(it) }
+                successMsg?.let { _toastEvents.emit(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "returnItemToManufacturer failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت ارجاع به سازنده؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    /**
+     * ارسال کالای مرجوعی به کارگاه تعمیرات طلاسازی
+     */
+    fun sendReturnedItemToWorkshop(
+        itemId: Long,
+        workshopName: String,
+        repairDescription: String,
+        grossWeight: Double,
+        stoneWeight: Double
+    ) {
+        if (!grossWeight.isFinite() || !stoneWeight.isFinite() || grossWeight < 0.0 || stoneWeight < 0.0) {
+            viewModelScope.launch { _toastEvents.emit("⛔ مقادیر وزن واردشده معتبر نیست.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (errorMsg, successMsg) = financialMutex.withLock {
+                    db.withTransaction {
+                        val item = inventoryDao.getItemById(itemId)
+                            ?: return@withTransaction Pair("⛔ پارت موردنظر یافت نشد.", null)
+                        if (item.status != com.example.data.db.GoldItemEntity.STATUS_RETURNED) {
+                            return@withTransaction Pair("⛔ ارسال به کارگاه تعمیرات فقط برای پارت‌های با وضعیت «مرجوعی» مجاز است.", null)
+                        }
+                        val shamsiDate = com.example.ui.components.PersianFormatters.getCurrentShamsiDate()
+                        val wsLabel = workshopName.trim().ifBlank { "کارگاه طلاسازی" }
+                        val safeGross = if (grossWeight > 0.0) grossWeight else item.weight
+                        val safeStone = stoneWeight.coerceIn(0.0, safeGross)
+                        val netW = (safeGross - safeStone).coerceAtLeast(0.0)
+                        val updatedNote = buildString {
+                            if (item.notes.isNotBlank()) append("${item.notes} | ")
+                            append("ارسال به تعمیرات ($wsLabel) - شرح: $repairDescription - وزن: $safeGross گرم - تاریخ: $shamsiDate")
+                        }
+                        val updated = item.copy(
+                            status = com.example.data.db.GoldItemEntity.STATUS_IN_REPAIR,
+                            location = com.example.data.db.GoldItemEntity.LOCATION_WORKSHOP,
+                            weight = safeGross,
+                            stoneWeight = safeStone,
+                            netWeight = netW,
+                            notes = updatedNote
+                        )
+                        inventoryDao.updateItem(updated)
+                        Pair(null, "قطعه «${item.title}» جهت تعمیر به کارگاه ارسال گردید.")
+                    }
+                }
+                errorMsg?.let { _toastEvents.emit(it) }
+                successMsg?.let { _toastEvents.emit(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "sendReturnedItemToWorkshop failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ارسال کالا به کارگاه؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    /**
+     * تکمیل تعمیر کارگاهی و بازگشت قطعه به انبار (ویترین / گاوصندوق) با وضعیت «موجود» و وزن نهایی
+     */
+    fun completeWorkshopRepair(
+        itemId: Long,
+        finalGrossWeight: Double,
+        finalStoneWeight: Double,
+        targetLocation: String,
+        repairCompletionNotes: String
+    ) {
+        if (!finalGrossWeight.isFinite() || !finalStoneWeight.isFinite() || finalGrossWeight < 0.0 || finalStoneWeight < 0.0) {
+            viewModelScope.launch { _toastEvents.emit("⛔ مقادیر وزن نهایی واردشده معتبر نیست.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (errorMsg, successMsg) = financialMutex.withLock {
+                    db.withTransaction {
+                        val item = inventoryDao.getItemById(itemId)
+                            ?: return@withTransaction Pair("⛔ پارت موردنظر یافت نشد.", null)
+                        if (item.status != com.example.data.db.GoldItemEntity.STATUS_IN_REPAIR) {
+                            return@withTransaction Pair("⛔ ثبت اتمام تعمیر فقط برای پارت‌های با وضعیت «در دست تعمیر» مجاز است.", null)
+                        }
+                        val cleanLoc = targetLocation.trim().ifBlank { com.example.data.db.GoldItemEntity.LOCATION_SHOWCASE }
+                        if (cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_RETURNED ||
+                            cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_MELTING
+                        ) {
+                            return@withTransaction Pair("⛔ موقعیت بازگشت انتخاب‌شده («$cleanLoc») معتبر نیست.", null)
+                        }
+                        val isBankCoin = com.example.data.util.InventoryStockChecker.isStandardBankCoin(item)
+                        val safeGross = if (finalGrossWeight > 0.0) finalGrossWeight else item.weight
+                        if (!isBankCoin && safeGross <= 0.001) {
+                            return@withTransaction Pair("⛔ وزن نهایی قطعه باید بیشتر از صفر باشد.", null)
+                        }
+                        val shamsiDate = com.example.ui.components.PersianFormatters.getCurrentShamsiDate()
+                        val safeStone = if (isBankCoin) 0.0 else finalStoneWeight.coerceIn(0.0, safeGross)
+                        val netW = if (isBankCoin) 0.0 else (safeGross - safeStone).coerceAtLeast(0.0)
+                        val extraNote = repairCompletionNotes.trim()
+                        val logEntry = buildString {
+                            append("تعمیر تکمیل و به $cleanLoc بازگشت (وزن نهایی: ${com.example.ui.components.PersianFormatters.formatWeight(safeGross)} گرم")
+                            if (extraNote.isNotBlank()) append(" - $extraNote")
+                            append(") - تاریخ: $shamsiDate")
+                        }
+                        val updatedNote = if (item.notes.isNotBlank()) "${item.notes} | $logEntry" else logEntry
+                        val updated = item.copy(
+                            status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                            location = cleanLoc,
+                            weight = safeGross,
+                            stoneWeight = safeStone,
+                            netWeight = netW,
+                            notes = updatedNote
+                        )
+                        inventoryDao.updateItem(updated)
+                        Pair(null, "قطعه «${item.title}» پس از اتمام تعمیر با وضعیت «موجود» به $cleanLoc بازگردانده شد.")
+                    }
+                }
+                errorMsg?.let { _toastEvents.emit(it) }
+                successMsg?.let { _toastEvents.emit(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "completeWorkshopRepair failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت اتمام تعمیر؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    /**
+     * استخراج خودکار نرخ لحظه‌ای طلای ۱۸ عیار از تابلوی بازار (یا ورودی ماشین‌حساب) جهت ثبت
+     * به‌عنوان نرخ مرجع در رکورد ذوب؛ بدون تغییر در سود/زیان مبتنی بر بهای خرید تاریخی.
+     */
+    private fun resolveCurrent18kMarketPrice(fallbackPrice: Long = 0L): Long {
+        val state = _uiState.value
+        val resolved = com.example.data.util.CustomerCreditCalculator.resolveToday18kPrice(
+            marketItems = state.marketItems,
+            calculatorGoldPriceInput = state.goldPriceInput,
+            isCalculatorCoinMode = state.goldType == GoldType.COIN
+        )
+        return when {
+            resolved > 0L -> resolved
+            fallbackPrice > 0L -> fallbackPrice
+            else -> 0L
+        }
+    }
+
+    /**
+     * ذوب کالای مرجوعی و تبدیل مستقیم آن به طلای آبشده با بارکد جدید در انبار
+     * (همراه با ثبت رکورد ترازنامه و سود/زیان ذوب جهت هماهنگی کامل با گزارش مالی)
+     */
+    fun meltReturnedItemToAbshodeh(
+        itemId: Long,
+        grossWeight: Double,
+        stoneWeight: Double,
+        carat: Int,
+        notes: String,
+        newBarcode: String,
+        meltingFee: Long = 0L,
+        assayNumber: String = ""
+    ) {
+        if (!grossWeight.isFinite() || !stoneWeight.isFinite() ||
+            grossWeight < 0.0 || stoneWeight < 0.0 || meltingFee < 0L
+        ) {
+            viewModelScope.launch { _toastEvents.emit("⛔ مقادیر وزن یا هزینه ذوب نامعتبر است.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (errorMsg, finalMeltedBarcode) = financialMutex.withLock {
+                    db.withTransaction {
+                        val item = inventoryDao.getItemById(itemId)
+                            ?: return@withTransaction Pair("⛔ پارت موردنظر یافت نشد.", null)
+                        if (item.status != com.example.data.db.GoldItemEntity.STATUS_RETURNED) {
+                            return@withTransaction Pair("⛔ ذوب تکی فقط برای پارت‌های با وضعیت «مرجوعی» مجاز است.", null)
+                        }
+                        val safeGross = if (grossWeight > 0.0) grossWeight else com.example.ui.components.resolveMeltGrossWeight(item)
+                        val safeStone = stoneWeight.coerceIn(0.0, safeGross)
+                        val netW = MoneyMath.subtractWeights(safeGross, safeStone)
+                        if (netW <= 0.001) {
+                            return@withTransaction Pair("⛔ وزن خالص طلای قابل ذوب باید بیشتر از صفر باشد.", null)
+                        }
+                        val shamsiDate = com.example.ui.components.PersianFormatters.getCurrentShamsiDate()
+                        val safeMeltingFee = meltingFee.coerceAtLeast(0L)
+                        val cleanAssay = assayNumber.trim()
+
+                        val existingBarcodes = inventoryDao.getAllInventoryList()
+                            .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
+                            .toSet()
+                        val requestedBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(newBarcode)
+                        val resolvedBarcode = if (requestedBarcode.isNotBlank() && !existingBarcodes.contains(requestedBarcode)) {
+                            requestedBarcode
+                        } else {
+                            val targetFamilyId = if (item.parentId > 0L) item.parentId else item.id.coerceAtLeast(1L)
+                            com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                                category = "آبشده",
+                                title = "طلای آبشده",
+                                parentId = targetFamilyId,
+                                partNumber = 1,
+                                existingBarcodes = existingBarcodes
+                            )
+                        }
+
+                        // ۱. به‌روزرسانی و بایگانی قطعه قبلی به وضعیت «ذوب شده»
+                        val updatedOriginalNote = buildString {
+                            if (item.notes.isNotBlank()) append("${item.notes} | ")
+                            append("ذوب شد و با بارکد آبشده $resolvedBarcode به انبار منتقل گردید - تاریخ: $shamsiDate")
+                        }
+                        val updatedOriginal = item.copy(
+                            status = com.example.data.db.GoldItemEntity.STATUS_MELTED,
+                            location = com.example.data.db.GoldItemEntity.LOCATION_MELTING,
+                            notes = updatedOriginalNote
+                        )
+                        inventoryDao.updateItem(updatedOriginal)
+
+                        // محاسبه تراز وزنی و مالی این قطعه برای ثبت در ترازنامه ذوب
+                        val resolvedOrigGross = com.example.ui.components.resolveMeltGrossWeight(item).let { if (it > 0.0) it else safeGross }
+                        val inputNet = MoneyMath.subtractWeights(resolvedOrigGross, item.stoneWeight.coerceAtLeast(0.0)).let {
+                            if (it > 0.0) it else netW
+                        }
+                        val origCarat = com.example.ui.components.resolveDefaultMeltCarat(item)
+                        val input750Bd = MoneyMath.weight750Equivalent(inputNet, origCarat)
+                        val output750Bd = MoneyMath.weight750Equivalent(netW, carat)
+                        val diff750Bd = output750Bd.subtract(input750Bd)
+                        val input750Eq = MoneyMath.roundWeight4(input750Bd)
+                        val output750Eq = MoneyMath.roundWeight4(output750Bd)
+                        val diff750Eq = MoneyMath.roundWeight4(diff750Bd)
+
+                        val rawPurchaseTotal = if (item.purchasePricePerGram > 0L) {
+                            if (com.example.ui.components.isStandardBankCoinItem(item)) {
+                                MoneyMath.coinRawValueToman(item.purchasePricePerGram, item.quantity)
+                            } else {
+                                MoneyMath.toToman(input750Bd.multiply(MoneyMath.bd(item.purchasePricePerGram), MoneyMath.MATH_CONTEXT))
+                            }
+                        } else 0L
+                        val purchaseWagePct = if (item.notes.contains("اجرت خرید:")) {
+                            PersianFormatters.parseAmount(
+                                item.notes.substringAfter("اجرت خرید:").substringBefore("%").substringBefore("|").trim()
+                            )
+                        } else 0.0
+                        val lostPurchaseWage = if (rawPurchaseTotal > 0L && purchaseWagePct > 0.0) {
+                            MoneyMath.percentOf(rawPurchaseTotal, purchaseWagePct)
+                        } else 0L
+                        val lostAccessories = PersianFormatters.parseToman(item.accessories).coerceAtLeast(0L)
+                        val burnedExpenseTotal = lostPurchaseWage + lostAccessories
+                        val totalDropAndFees = burnedExpenseTotal + safeMeltingFee
+                        val totalCostBasis = (rawPurchaseTotal + totalDropAndFees).coerceAtLeast(0L)
+                        val effectiveCostPerGram = when {
+                            com.example.ui.components.isStandardBankCoinItem(item) && output750Eq > 0.0 ->
+                                MoneyMath.averagePricePerGram(rawPurchaseTotal, output750Eq)
+                            com.example.ui.components.isStandardBankCoinItem(item) && input750Eq > 0.0 ->
+                                MoneyMath.averagePricePerGram(rawPurchaseTotal, input750Eq)
+                            else -> item.purchasePricePerGram
+                        }
+                        val weightChangeVal = MoneyMath.toToman(diff750Bd.multiply(MoneyMath.bd(effectiveCostPerGram), MoneyMath.MATH_CONTEXT))
+                        val netPnL = weightChangeVal - totalDropAndFees
+
+                        // ۲. ثبت طلای آبشده جدید با بارکد یکتا در گاوصندوق
+                        val abshodehNote = buildString {
+                            if (cleanAssay.isNotBlank()) append("انگ ری‌گیری: $cleanAssay | ")
+                            append("حاصل از ذوب قطعه مرجوعی «${item.title}» (بارکد قبلی: ${item.barcode})")
+                            if (notes.isNotBlank()) append(" | $notes")
+                            append(" - تاریخ: $shamsiDate")
+                        }
+                        val newMeltedItem = com.example.data.db.GoldItemEntity(
+                            barcode = resolvedBarcode,
+                            title = "طلای آبشده",
+                            goldType = "GOLD_MELTED",
+                            weight = netW,
+                            carat = carat,
+                            stoneWeight = 0.0,
+                            netWeight = netW,
+                            wagePercent = 0.0,
+                            wageAmount = 0L,
+                            purchasePricePerGram = effectiveCostPerGram,
+                            profitPercent = 0.0,
+                            quantity = 1,
+                            location = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
+                            status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                            notes = abshodehNote,
+                            createdAt = System.currentTimeMillis(),
+                            meltingFee = safeMeltingFee,
+                            burnedExpense = burnedExpenseTotal,
+                            assayNumber = cleanAssay
+                        )
+                        val newId = inventoryDao.insertItem(newMeltedItem)
+
+                        val nowTs = System.currentTimeMillis()
+                        val resolvedMkt18k = resolveCurrent18kMarketPrice(fallbackPrice = effectiveCostPerGram)
+                        meltBatchDao.insertMeltBatch(
+                            com.example.data.db.MeltBatchEntity(
+                                abshodehFamilyId = newId,
+                                abshodehBarcode = resolvedBarcode,
+                                title = "ذوب تکی: ${item.title}",
+                                status = com.example.data.db.MeltBatchEntity.STATUS_COMPLETED,
+                                sourceItemIdsCsv = item.id.toString(),
+                                sourceBarcodesSummary = "${item.barcode} (${item.title})",
+                                sourceItemCount = 1,
+                                inputGrossWeight = resolvedOrigGross,
+                                inputStoneWeight = item.stoneWeight,
+                                inputNetWeight = inputNet,
+                                inputWeight750Eq = input750Eq,
+                                weightedAvgPurchasePricePerGram = effectiveCostPerGram,
+                                totalRawPurchaseValue = rawPurchaseTotal,
+                                lostPurchaseWageTotal = lostPurchaseWage,
+                                lostAccessoriesTotal = lostAccessories,
+                                lostStoneValueTotal = 0L,
+                                meltingFeeTotal = safeMeltingFee,
+                                totalCostBasis = totalCostBasis,
+                                outputNetWeight = netW,
+                                outputCarat = carat,
+                                outputWeight750Eq = output750Eq,
+                                weightDiff750Eq = diff750Eq,
+                                ingotCount = 1,
+                                ingotWeightsSummary = PersianFormatters.formatWeight(netW),
+                                assayNumber = cleanAssay,
+                                marketGoldPrice18kUsed = resolvedMkt18k,
+                                outputMarketValueTotal = if (resolvedMkt18k > 0L) MoneyMath.toToman(output750Bd.multiply(MoneyMath.bd(resolvedMkt18k), MoneyMath.MATH_CONTEXT)) else 0L,
+                                weightChangeValueToman = weightChangeVal,
+                                totalValueDropToman = totalDropAndFees,
+                                netMeltProfitOrLoss = netPnL,
+                                sentAt = nowTs,
+                                completedAt = nowTs,
+                                notes = notes
+                            )
+                        )
+                        Pair(null, resolvedBarcode)
+                    }
+                }
+                if (errorMsg != null) {
+                    _toastEvents.emit(errorMsg)
+                } else if (finalMeltedBarcode != null) {
+                    _toastEvents.emit("قطعه ذوب شد و به عنوان «طلای آبشده» با بارکد $finalMeltedBarcode در گاوصندوق ثبت گردید.")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "meltReturnedItemToAbshodeh failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت ذوب قطعه؛ تمام تغییرات به حالت قبل بازگردانده شد.")
+            }
+        }
+    }
+
+    /**
+     * گام ۱ ذوب تجمیعی مرجوعی‌ها:
+     * محاسبه میانگین موزون قیمت خرید و افت ارزش قطعات مرجوعی انتخاب‌شده، بایگانی آن‌ها به وضعیت «ذوب شده»
+     * و ثبت یک مدل جدید «طلای آبشده (در حال ذوب)» با Parent ID مستقل در انبار + سند بوته ذوب در ترازنامه
+     */
+    fun sendReturnedItemsToBatchMelt(
+        selectedItems: List<com.example.data.db.GoldItemEntity>,
+        stoneWeightsByItemId: Map<Long, Double>,
+        caratsByItemId: Map<Long, Int>,
+        accessoriesByItemId: Map<Long, Long>,
+        meltingFeeTotal: Long,
+        furnaceNotes: String
+    ) {
+        if (selectedItems.isEmpty()) return
+        if (meltingFeeTotal < 0L ||
+            stoneWeightsByItemId.values.any { !it.isFinite() || it < 0.0 } ||
+            accessoriesByItemId.values.any { it < 0L }
+        ) {
+            viewModelScope.launch { _toastEvents.emit("⛔ مقادیر وزن سنگ، متعلقات یا هزینه ذوب نامعتبر است.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (errorMsg, resultPair) = financialMutex.withLock {
+                    db.withTransaction {
+                        val allInv = inventoryDao.getAllInventoryList()
+                        val liveReturnedItems = selectedItems
+                            .map { it.id }
+                            .distinct()
+                            .mapNotNull { id -> allInv.firstOrNull { it.id == id } ?: inventoryDao.getItemById(id) }
+                            .filter { it.status == com.example.data.db.GoldItemEntity.STATUS_RETURNED }
+                        if (liveReturnedItems.isEmpty()) {
+                            return@withTransaction Pair("⛔ هیچ پارت معتبری با وضعیت «مرجوعی» برای ارسال به بوته ذوب یافت نشد.", null)
+                        }
+                        val existingBarcodes = allInv
+                            .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
+                            .toSet()
+                        val provisionalFamilyId = ((allInv.maxOfOrNull { it.id } ?: 0L) + 1L).coerceAtLeast(1L)
+                        val crucibleBarcode = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                            category = "آبشده",
+                            title = "طلای آبشده",
+                            parentId = provisionalFamilyId,
+                            partNumber = 1,
+                            existingBarcodes = existingBarcodes
+                        )
+
+                        val shamsiDate = PersianFormatters.getCurrentShamsiDate()
+                        var totalGrossBd = BigDecimal.ZERO
+                        var totalStoneBd = BigDecimal.ZERO
+                        var totalNetBd = BigDecimal.ZERO
+                        var totalWeight750Bd = BigDecimal.ZERO
+                        var totalRawPurchase = 0L
+                        var totalLostWage = 0L
+                        var totalLostAccessories = 0L
+                        var weightedCaratNumeratorBd = BigDecimal.ZERO
+
+                        val sourceSummaryParts = mutableListOf<String>()
+                        val resolvedItemUpdates = mutableListOf<Triple<com.example.data.db.GoldItemEntity, Double, Int>>()
+
+                        liveReturnedItems.forEach { item ->
+                            val grossW = com.example.ui.components.resolveMeltGrossWeight(item)
+                            val stoneW = (stoneWeightsByItemId[item.id] ?: item.stoneWeight).coerceIn(0.0, grossW)
+                            val netW = MoneyMath.subtractWeights(grossW, stoneW)
+                            val carat = (caratsByItemId[item.id] ?: com.example.ui.components.resolveDefaultMeltCarat(item)).coerceIn(100, 999)
+                            val w750Bd = MoneyMath.weight750Equivalent(netW, carat)
+
+                            val purchaseWagePct = if (item.notes.contains("اجرت خرید:")) {
+                                PersianFormatters.parseAmount(
+                                    item.notes.substringAfter("اجرت خرید:").substringBefore("%").substringBefore("|").trim()
+                                )
+                            } else 0.0
+
+                            val rawVal = if (item.purchasePricePerGram > 0L) {
+                                if (com.example.ui.components.isStandardBankCoinItem(item)) {
+                                    MoneyMath.coinRawValueToman(item.purchasePricePerGram, item.quantity)
+                                } else {
+                                    MoneyMath.toToman(w750Bd.multiply(MoneyMath.bd(item.purchasePricePerGram), MoneyMath.MATH_CONTEXT))
+                                }
+                            } else 0L
+                            val wageVal = if (rawVal > 0L && purchaseWagePct > 0.0) MoneyMath.percentOf(rawVal, purchaseWagePct) else 0L
+                            val accVal = (accessoriesByItemId[item.id] ?: PersianFormatters.parseToman(item.accessories)).coerceAtLeast(0L)
+
+                            totalGrossBd = totalGrossBd.add(MoneyMath.bdStrict(grossW, "وزن ناخالص ذوب"))
+                            totalStoneBd = totalStoneBd.add(MoneyMath.bdStrict(stoneW, "وزن سنگ ذوب"))
+                            totalNetBd = totalNetBd.add(MoneyMath.bdStrict(netW, "وزن خالص ذوب"))
+                            totalWeight750Bd = totalWeight750Bd.add(w750Bd)
+                            totalRawPurchase += rawVal
+                            totalLostWage += wageVal
+                            totalLostAccessories += accVal
+                            weightedCaratNumeratorBd = weightedCaratNumeratorBd.add(MoneyMath.bdStrict(netW, "وزن خالص ذوب").multiply(MoneyMath.bd(carat), MoneyMath.MATH_CONTEXT))
+
+                            sourceSummaryParts.add("${item.barcode} (${item.title}: ${PersianFormatters.formatWeight(netW)}g عیار $carat)")
+                            resolvedItemUpdates.add(Triple(item, stoneW, carat))
+                        }
+
+                        val totalGross = MoneyMath.roundWeight(totalGrossBd)
+                        val totalStoneW = MoneyMath.roundWeight(totalStoneBd)
+                        val totalNet = MoneyMath.roundWeight(totalNetBd)
+                        val totalWeight750 = MoneyMath.roundWeight4(totalWeight750Bd)
+
+                        if (totalNet <= 0.001) {
+                            return@withTransaction Pair("⛔ مجموع وزن خالص اقلام انتخابی برای ذوب باید بیشتر از صفر باشد.", null)
+                        }
+
+                        val weightedCarat = MoneyMath.toToman(
+                            weightedCaratNumeratorBd.divide(totalNetBd, MoneyMath.DIVISION_SCALE, MoneyMath.ROUNDING_MODE)
+                        ).toInt().coerceIn(500, 999)
+                        val weightedAvgRawPerGram = MoneyMath.averagePricePerGram(totalRawPurchase, totalWeight750)
+                        val cleanMeltingFee = meltingFeeTotal.coerceAtLeast(0L)
+                        val burnedExpenseTotal = totalLostWage + totalLostAccessories
+                        val totalValueDrop = burnedExpenseTotal + cleanMeltingFee
+                        val totalCostBasis = (totalRawPurchase + totalValueDrop).coerceAtLeast(0L)
+
+                        val cleanNotes = furnaceNotes.trim()
+                        val crucibleTitle = "طلای آبشده (بوته ذوب ${PersianFormatters.toPersianDigits(liveReturnedItems.size.toString())} قلم)"
+                        val crucibleNotes = buildString {
+                            append("بوته ذوب تجمیعی (${liveReturnedItems.size} قطعه مرجوعی): ")
+                            append(sourceSummaryParts.joinToString(" ، "))
+                            if (cleanNotes.isNotBlank()) append(" | $cleanNotes")
+                            append(" - ارسال به کوره: $shamsiDate")
+                        }
+
+                        val nowTs = System.currentTimeMillis()
+                        val crucibleEntity = com.example.data.db.GoldItemEntity(
+                            parentId = 0L,
+                            barcode = crucibleBarcode,
+                            title = crucibleTitle,
+                            goldType = "GOLD_MELTED",
+                            weight = totalNet,
+                            carat = weightedCarat,
+                            stoneWeight = 0.0,
+                            netWeight = totalNet,
+                            wagePercent = 0.0,
+                            wageAmount = 0L,
+                            purchasePricePerGram = weightedAvgRawPerGram,
+                            profitPercent = 0.0,
+                            quantity = 1,
+                            location = com.example.data.db.GoldItemEntity.LOCATION_MELTING,
+                            status = com.example.data.db.GoldItemEntity.STATUS_IN_MELTING,
+                            notes = crucibleNotes,
+                            createdAt = nowTs,
+                            meltingFee = cleanMeltingFee,
+                            burnedExpense = burnedExpenseTotal
+                        )
+                        val newMasterId = inventoryDao.insertItem(crucibleEntity)
+
+                        // به‌روزرسانی تمام قطعات مرجوعی انتخاب‌شده به وضعیت «ذوب شده» با ثبت اوزان/عیار/متعلقات نهایی
+                        resolvedItemUpdates.forEach { (item, finalStoneW, finalCarat) ->
+                            val grossW = com.example.ui.components.resolveMeltGrossWeight(item)
+                            val finalNetW = MoneyMath.subtractWeights(grossW, finalStoneW)
+                            val finalAccVal = (accessoriesByItemId[item.id] ?: PersianFormatters.parseToman(item.accessories)).coerceAtLeast(0L)
+                            val itemUpdatedNote = buildString {
+                                if (item.notes.isNotBlank()) append("${item.notes} | ")
+                                append("ذوب تجمیعی در بوته $crucibleBarcode (خالص: ${PersianFormatters.formatWeight(finalNetW)}g، عیار: $finalCarat) - تاریخ: $shamsiDate")
+                            }
+                            inventoryDao.updateItem(
+                                item.copy(
+                                    weight = grossW,
+                                    stoneWeight = finalStoneW,
+                                    netWeight = finalNetW,
+                                    carat = finalCarat,
+                                    accessories = if (finalAccVal > 0L) finalAccVal.toString() else "",
+                                    status = com.example.data.db.GoldItemEntity.STATUS_MELTED,
+                                    location = com.example.data.db.GoldItemEntity.LOCATION_MELTING,
+                                    notes = itemUpdatedNote
+                                )
+                            )
+                        }
+
+                        // ثبت سند بوته ذوب برای تطبیق دقیق با ترازنامه وزنی و سود و زیان
+                        meltBatchDao.insertMeltBatch(
+                            com.example.data.db.MeltBatchEntity(
+                                abshodehFamilyId = newMasterId,
+                                abshodehBarcode = crucibleBarcode,
+                                title = crucibleTitle,
+                                status = com.example.data.db.MeltBatchEntity.STATUS_IN_MELTING,
+                                sourceItemIdsCsv = liveReturnedItems.joinToString(",") { it.id.toString() },
+                                sourceBarcodesSummary = sourceSummaryParts.joinToString(" ، "),
+                                sourceItemCount = liveReturnedItems.size,
+                                inputGrossWeight = totalGross,
+                                inputStoneWeight = totalStoneW,
+                                inputNetWeight = totalNet,
+                                inputWeight750Eq = totalWeight750,
+                                weightedAvgPurchasePricePerGram = weightedAvgRawPerGram,
+                                totalRawPurchaseValue = totalRawPurchase,
+                                lostPurchaseWageTotal = totalLostWage,
+                                lostAccessoriesTotal = totalLostAccessories,
+                                lostStoneValueTotal = 0L,
+                                meltingFeeTotal = cleanMeltingFee,
+                                totalCostBasis = totalCostBasis,
+                                outputNetWeight = 0.0,
+                                outputCarat = weightedCarat,
+                                outputWeight750Eq = 0.0,
+                                weightDiff750Eq = 0.0,
+                                ingotCount = 1,
+                                totalValueDropToman = totalValueDrop,
+                                sentAt = nowTs,
+                                notes = cleanNotes
+                            )
+                        )
+                        Pair(null, Pair(liveReturnedItems.size, crucibleBarcode))
+                    }
+                }
+                if (errorMsg != null) {
+                    _toastEvents.emit(errorMsg)
+                } else if (resultPair != null) {
+                    val (itemCount, crucibleBarcode) = resultPair
+                    _toastEvents.emit(
+                        "🔥 ${PersianFormatters.toPersianDigits(itemCount.toString())} قطعه مرجوعی به کوره ذوب ارسال و با بارکد $crucibleBarcode ثبت شد.\nجهت تکمیل ذوب و ثبت عیار ری‌گیری از قسمت مدیریت انبار اقدام نمایید."
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "sendReturnedItemsToBatchMelt failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت بوته ذوب تجمیعی؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    /**
+     * گام ۲ ذوب تجمیعی: تکمیل ذوب، ثبت عیار ری‌گیری، وزن نهایی، محاسبه سود/زیان و تبدیل به ۱ یا چند شمش آماده فروش
+     */
+    fun completeBatchMelting(
+        crucibleRootItemId: Long,
+        outputNetWeight: Double,
+        outputCarat: Int,
+        finalMeltingFeeTotal: Long,
+        marketGoldPrice18kUsed: Long,
+        assayNumber: String,
+        targetLocation: String,
+        ingotSpecs: List<com.example.ui.components.SplitIngotSpec>,
+        completionNotes: String,
+        updatedPurchasePricePerGram: Long = 0L,
+        profitPercent: Double = 1.0
+    ) {
+        if (!outputNetWeight.isFinite() || outputNetWeight <= 0.0 ||
+            finalMeltingFeeTotal < 0L ||
+            marketGoldPrice18kUsed < 0L ||
+            updatedPurchasePricePerGram < 0L ||
+            !profitPercent.isFinite() || profitPercent < 0.0 ||
+            ingotSpecs.any { !it.weight.isFinite() || it.weight < 0.0 }
+        ) {
+            viewModelScope.launch { _toastEvents.emit("⛔ مقادیر وزن یا مبلغ واردشده برای تکمیل ذوب معتبر نیست.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (errorMsg, resultPair) = financialMutex.withLock {
+                    db.withTransaction {
+                        val crucibleItem = inventoryDao.getItemById(crucibleRootItemId)
+                            ?: return@withTransaction Pair("⛔ سند بوته ذوب موردنظر یافت نشد.", null)
+                        if (crucibleItem.status != com.example.data.db.GoldItemEntity.STATUS_IN_MELTING) {
+                            return@withTransaction Pair("⛔ این پارت در وضعیت «در حال ذوب» نمی‌باشد.", null)
+                        }
+                        val cleanLoc = targetLocation.trim().ifBlank { com.example.data.db.GoldItemEntity.LOCATION_SAFE }
+                        if (cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_RETURNED ||
+                            cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_MELTING
+                        ) {
+                            return@withTransaction Pair("⛔ موقعیت انتخاب‌شده برای ثبت شمش آبشده معتبر نیست.", null)
+                        }
+                        val familyId = if (crucibleItem.parentId > 0L) crucibleItem.parentId else crucibleItem.id
+                        val existingMeltRecord = meltBatchDao.getByFamilyId(familyId)
+
+                        val safeCarat = outputCarat.coerceIn(500, 999)
+                        val safeFee = finalMeltingFeeTotal.coerceAtLeast(0L)
+                        val output750Bd = MoneyMath.weight750Equivalent(outputNetWeight, safeCarat)
+                        val input750Bd = existingMeltRecord?.inputWeight750Eq?.let { MoneyMath.bdStrict(it, "هم‌ارز ۷۵۰ ورودی ذوب") }
+                            ?: MoneyMath.weight750Equivalent(crucibleItem.netWeight, crucibleItem.carat)
+                        val diff750Bd = output750Bd.subtract(input750Bd)
+                        val output750Eq = MoneyMath.roundWeight4(output750Bd)
+                        val input750Eq = MoneyMath.roundWeight4(input750Bd)
+                        val diff750Eq = MoneyMath.roundWeight4(diff750Bd)
+
+                        val preservedWeightedPurchasePrice = if (updatedPurchasePricePerGram > 0L) {
+                            updatedPurchasePricePerGram
+                        } else {
+                            existingMeltRecord?.weightedAvgPurchasePricePerGram?.takeIf { it > 0L }
+                                ?: crucibleItem.purchasePricePerGram
+                        }
+                        val rawPurchaseTotal = if (
+                            updatedPurchasePricePerGram > 0L &&
+                            (existingMeltRecord == null || updatedPurchasePricePerGram != existingMeltRecord.weightedAvgPurchasePricePerGram)
+                        ) {
+                            MoneyMath.toToman(input750Bd.multiply(MoneyMath.bd(updatedPurchasePricePerGram), MoneyMath.MATH_CONTEXT))
+                        } else {
+                            existingMeltRecord?.totalRawPurchaseValue
+                                ?: MoneyMath.toToman(input750Bd.multiply(MoneyMath.bd(preservedWeightedPurchasePrice), MoneyMath.MATH_CONTEXT))
+                        }
+                        val lostWage = existingMeltRecord?.lostPurchaseWageTotal ?: 0L
+                        val lostAccessories = existingMeltRecord?.lostAccessoriesTotal ?: 0L
+                        val lostStoneVal = existingMeltRecord?.lostStoneValueTotal ?: 0L
+                        val totalDropAndFees = lostWage + lostAccessories + lostStoneVal + safeFee
+                        val totalCostBasis = (rawPurchaseTotal + totalDropAndFees).coerceAtLeast(0L)
+
+                        val weightChangeVal = MoneyMath.toToman(diff750Bd.multiply(MoneyMath.bd(preservedWeightedPurchasePrice), MoneyMath.MATH_CONTEXT))
+                        val netPnL = weightChangeVal - totalDropAndFees
+                        val preservedBurnedExpense = if (existingMeltRecord != null) {
+                            existingMeltRecord.lostPurchaseWageTotal + existingMeltRecord.lostAccessoriesTotal + existingMeltRecord.lostStoneValueTotal
+                        } else {
+                            crucibleItem.burnedExpense
+                        }
+
+                        val cleanIngots = ingotSpecs.filter { it.weight > 0.0001 }.ifEmpty {
+                            listOf(
+                                com.example.ui.components.SplitIngotSpec(
+                                    weight = outputNetWeight,
+                                    assayNumber = assayNumber.trim(),
+                                    notes = completionNotes.trim()
+                                )
+                            )
+                        }
+                        val shamsiDate = PersianFormatters.getCurrentShamsiDate()
+                        val cleanAssay = assayNumber.trim()
+                        val cleanCompletionNote = completionNotes.trim()
+
+                        // تقسیم متناسب با وزن کل هزینه ذوب و کل هزینه سوخت‌شده بین تمام شمش‌های ایجادشده
+                        val totalPiecesWeightBd = cleanIngots.fold(BigDecimal.ZERO) { acc, s -> acc.add(MoneyMath.bdStrict(s.weight, "وزن شمش")) }
+                            .let { if (it <= BigDecimal.ZERO) BigDecimal("0.0001") else it }
+                        var allocatedFeeSoFar = 0L
+                        var allocatedBurnedSoFar = 0L
+                        val perIngotFees = cleanIngots.mapIndexed { idx, spec ->
+                            when {
+                                cleanIngots.size == 1 -> safeFee
+                                idx == cleanIngots.lastIndex -> (safeFee - allocatedFeeSoFar).coerceAtLeast(0L)
+                                else -> MoneyMath.prorateToman(safeFee, MoneyMath.bdStrict(spec.weight, "وزن شمش"), totalPiecesWeightBd).also {
+                                    allocatedFeeSoFar += it
+                                }
+                            }
+                        }
+                        val perIngotBurned = cleanIngots.mapIndexed { idx, spec ->
+                            when {
+                                cleanIngots.size == 1 -> preservedBurnedExpense
+                                idx == cleanIngots.lastIndex -> (preservedBurnedExpense - allocatedBurnedSoFar).coerceAtLeast(0L)
+                                else -> MoneyMath.prorateToman(preservedBurnedExpense, MoneyMath.bdStrict(spec.weight, "وزن شمش"), totalPiecesWeightBd).also {
+                                    allocatedBurnedSoFar += it
+                                }
+                            }
+                        }
+
+                        val modelDisplayTitle = if (cleanIngots.size > 1) {
+                            "طلای آبشده (${PersianFormatters.toPersianDigits(cleanIngots.size.toString())} شمش)"
+                        } else {
+                            "طلای آبشده"
+                        }
+
+                        fun buildIngotNotes(idx: Int, spec: com.example.ui.components.SplitIngotSpec): String {
+                            val partNum = idx + 1
+                            val resolvedAssay = spec.assayNumber.trim().ifBlank { cleanAssay }
+                            val customPartNote = spec.notes.trim()
+                            return buildString {
+                                if (cleanIngots.size > 1) append("شمش #$partNum از ${cleanIngots.size} | ")
+                                if (resolvedAssay.isNotBlank()) append("انگ ری‌گیری: $resolvedAssay | ")
+                                if (customPartNote.isNotBlank()) append("$customPartNote | ")
+                                if (existingMeltRecord != null && existingMeltRecord.sourceBarcodesSummary.isNotBlank()) {
+                                    append("حاصل ذوب: ${existingMeltRecord.sourceBarcodesSummary} | ")
+                                }
+                                append("تکمیل ذوب: $shamsiDate")
+                                if (cleanIngots.size > 1 && cleanCompletionNote.isNotBlank()) {
+                                    append(" | $cleanCompletionNote")
+                                } else if (cleanIngots.size == 1 && customPartNote.isBlank() && cleanCompletionNote.isNotBlank()) {
+                                    append(" | $cleanCompletionNote")
+                                }
+                            }
+                        }
+
+                        val firstIngot = cleanIngots.first()
+                        inventoryDao.updateItem(
+                            crucibleItem.copy(
+                                title = modelDisplayTitle,
+                                weight = firstIngot.weight,
+                                stoneWeight = 0.0,
+                                netWeight = firstIngot.weight,
+                                carat = safeCarat,
+                                purchasePricePerGram = preservedWeightedPurchasePrice,
+                                profitPercent = profitPercent.coerceAtLeast(0.0),
+                                status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                                location = cleanLoc,
+                                quantity = 1,
+                                notes = buildIngotNotes(0, firstIngot),
+                                meltingFee = perIngotFees.first(),
+                                burnedExpense = perIngotBurned.first(),
+                                assayNumber = firstIngot.assayNumber.trim().ifBlank { cleanAssay }
+                            )
+                        )
+
+                        // در صورت تقسیم به چند شمش کوچک، ایجاد پارت‌های ۲ تا N زیرمجموعه همان Parent ID با بارکد یکتا و سهم متناسب هزینه‌ها
+                        if (cleanIngots.size > 1) {
+                            val existingBarcodes = inventoryDao.getAllInventoryList()
+                                .mapNotNull { it.barcode.trim().uppercase().takeIf { b -> b.isNotBlank() } }
+                                .toMutableSet()
+                            val nowTs = System.currentTimeMillis()
+                            cleanIngots.drop(1).forEachIndexed { dropIdx, spec ->
+                                val realIdx = dropIdx + 1
+                                val partNum = realIdx + 1
+                                val partBarcode = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                                    category = "آبشده",
+                                    title = "طلای آبشده",
+                                    parentId = familyId,
+                                    partNumber = partNum,
+                                    existingBarcodes = existingBarcodes
+                                )
+                                existingBarcodes.add(partBarcode.uppercase())
+                                inventoryDao.insertItem(
+                                    com.example.data.db.GoldItemEntity(
+                                        parentId = familyId,
+                                        barcode = partBarcode,
+                                        title = modelDisplayTitle,
+                                        goldType = "GOLD_MELTED",
+                                        weight = spec.weight,
+                                        carat = safeCarat,
+                                        stoneWeight = 0.0,
+                                        netWeight = spec.weight,
+                                        wagePercent = 0.0,
+                                        wageAmount = 0L,
+                                        purchasePricePerGram = preservedWeightedPurchasePrice,
+                                        profitPercent = profitPercent.coerceAtLeast(0.0),
+                                        quantity = 1,
+                                        location = cleanLoc,
+                                        status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                                        notes = buildIngotNotes(realIdx, spec),
+                                        createdAt = nowTs + realIdx,
+                                        meltingFee = perIngotFees[realIdx],
+                                        burnedExpense = perIngotBurned[realIdx],
+                                        assayNumber = spec.assayNumber.trim().ifBlank { cleanAssay },
+                                        isActive = crucibleItem.isActive
+                                    )
+                                )
+                            }
+                        }
+
+                        // تکمیل سند بوته ذوب در دیتابیس برای همگام‌سازی کامل با ترازنامه وزنی و سود و زیان
+                        val nowDoneTs = System.currentTimeMillis()
+                        val ingotSummaryStr = cleanIngots.joinToString(" + ") { PersianFormatters.formatWeight(it.weight) }
+                        val combinedAssays = cleanIngots
+                            .mapNotNull { it.assayNumber.trim().takeIf { a -> a.isNotBlank() } }
+                            .distinct()
+                            .joinToString(" ، ")
+                            .ifBlank { cleanAssay }
+                        val resolvedMarket18k = resolveCurrent18kMarketPrice(fallbackPrice = preservedWeightedPurchasePrice)
+                        val resolvedOutputMarketVal = if (resolvedMarket18k > 0L) {
+                            MoneyMath.toToman(output750Bd.multiply(MoneyMath.bd(resolvedMarket18k), MoneyMath.MATH_CONTEXT))
+                        } else 0L
+                        if (existingMeltRecord != null) {
+                            meltBatchDao.updateMeltBatch(
+                                existingMeltRecord.copy(
+                                    title = modelDisplayTitle,
+                                    status = com.example.data.db.MeltBatchEntity.STATUS_COMPLETED,
+                                    weightedAvgPurchasePricePerGram = preservedWeightedPurchasePrice,
+                                    totalRawPurchaseValue = rawPurchaseTotal,
+                                    meltingFeeTotal = safeFee,
+                                    totalCostBasis = totalCostBasis,
+                                    outputNetWeight = outputNetWeight,
+                                    outputCarat = safeCarat,
+                                    outputWeight750Eq = output750Eq,
+                                    weightDiff750Eq = diff750Eq,
+                                    ingotCount = cleanIngots.size,
+                                    ingotWeightsSummary = ingotSummaryStr,
+                                    assayNumber = combinedAssays,
+                                    marketGoldPrice18kUsed = resolvedMarket18k,
+                                    outputMarketValueTotal = resolvedOutputMarketVal,
+                                    weightChangeValueToman = weightChangeVal,
+                                    totalValueDropToman = totalDropAndFees,
+                                    netMeltProfitOrLoss = netPnL,
+                                    completedAt = nowDoneTs,
+                                    notes = listOf(existingMeltRecord.notes, cleanCompletionNote).filter { it.isNotBlank() }.joinToString(" | ")
+                                )
+                            )
+                        } else {
+                            meltBatchDao.insertMeltBatch(
+                                com.example.data.db.MeltBatchEntity(
+                                    abshodehFamilyId = familyId,
+                                    abshodehBarcode = crucibleItem.barcode,
+                                    title = modelDisplayTitle,
+                                    status = com.example.data.db.MeltBatchEntity.STATUS_COMPLETED,
+                                    sourceItemCount = 1,
+                                    inputGrossWeight = crucibleItem.weight,
+                                    inputNetWeight = crucibleItem.netWeight,
+                                    inputWeight750Eq = input750Eq,
+                                    weightedAvgPurchasePricePerGram = preservedWeightedPurchasePrice,
+                                    totalRawPurchaseValue = rawPurchaseTotal,
+                                    meltingFeeTotal = safeFee,
+                                    totalCostBasis = totalCostBasis,
+                                    outputNetWeight = outputNetWeight,
+                                    outputCarat = safeCarat,
+                                    outputWeight750Eq = output750Eq,
+                                    weightDiff750Eq = diff750Eq,
+                                    ingotCount = cleanIngots.size,
+                                    ingotWeightsSummary = ingotSummaryStr,
+                                    assayNumber = combinedAssays,
+                                    marketGoldPrice18kUsed = resolvedMarket18k,
+                                    outputMarketValueTotal = resolvedOutputMarketVal,
+                                    weightChangeValueToman = weightChangeVal,
+                                    totalValueDropToman = totalDropAndFees,
+                                    netMeltProfitOrLoss = netPnL,
+                                    sentAt = crucibleItem.createdAt,
+                                    completedAt = nowDoneTs,
+                                    notes = cleanCompletionNote
+                                )
+                            )
+                        }
+                        Pair(null, Pair(cleanIngots.size, safeCarat))
+                    }
+                }
+                if (errorMsg != null) {
+                    _toastEvents.emit(errorMsg)
+                } else if (resultPair != null) {
+                    val (ingotCount, caratRes) = resultPair
+                    _toastEvents.emit("✅ ذوب تکمیل و ${PersianFormatters.toPersianDigits(ingotCount.toString())} شمش آبشده با عیار ${PersianFormatters.toPersianDigits(caratRes.toString())} آماده فروش شد.")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "completeBatchMelting failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در تکمیل ذوب و ثبت شمش‌ها؛ تمام تغییرات لغو شد.")
+            }
+        }
+    }
+
+    /**
+     * اسکن بارکد قطعه طلا و لود یا افزودن خودکار آن در فاکتور جاری
+     */
+    fun scanAndAddGoldItemToInvoice(barcode: String, onComplete: ((Boolean) -> Unit)? = null) {
+        val cleanBarcode = barcode.trim()
+        if (cleanBarcode.isBlank()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val item = resolveInventoryItemByBarcodeOrSerial(cleanBarcode)
+            if (item == null || !item.isActive) {
+                _toastEvents.emit("❌ کالا با بارکد «$cleanBarcode» در انبار یافت نشد!")
+                withContext(Dispatchers.Main) { onComplete?.invoke(false) }
+                return@launch
+            }
+
+            if (com.example.data.util.GoldBarcodeUtil.isSpecificSerialSold(item, cleanBarcode)) {
+                val cleanNorm = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(cleanBarcode)
+                val msg = "⚠️ بارکد سریالی «$cleanNorm» از پارت «${item.title}» قبلاً فروخته شده است!"
+                _toastEvents.emit(msg)
+                withContext(Dispatchers.Main) {
+                    com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                    _uiState.update { it.copy(outOfStockAlertMessage = msg) }
+                    onComplete?.invoke(false)
+                }
+                return@launch
+            }
+
+            // بررسی وضعیت اتمام موجودی با رعایت دسته‌بندی‌های وزنی
+            val stockStatus = com.example.data.util.InventoryStockChecker.checkStock(item)
+            if (stockStatus.isOutOfStock) {
+                val alertMsg = stockStatus.message ?: "⚠️ اتمام موجودی! موجودی این قطعه («${item.title}») در انبار به پایان رسیده است."
+                _toastEvents.emit(alertMsg)
+                withContext(Dispatchers.Main) {
+                    com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                    _uiState.update { it.copy(outOfStockAlertMessage = alertMsg) }
+                    onComplete?.invoke(false)
+                }
+                return@launch
+            }
+
+            val state = _uiState.value
+            val cleanNorm = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(cleanBarcode)
+            val isPackagedBatch = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(item.goldType, item.title, item.barcode)
+            val allCartUsedSerials = state.invoiceGoldItems
+                .flatMap { it.resolvedSerialList() }
+                .map { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it) }
+                .filter { it.isNotBlank() }
+                .toSet()
+            if (isPackagedBatch && cleanNorm.isNotBlank() && allCartUsedSerials.contains(cleanNorm)) {
+                _toastEvents.emit("⚠️ بارکد سریالی «$cleanNorm» قبلاً به این فاکتور اضافه شده است!")
+                withContext(Dispatchers.Main) {
+                    com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                    onComplete?.invoke(false)
+                }
+                return@launch
+            }
+
+            val matchingCartItems = state.invoiceGoldItems.filter { it.containsAnyBatchMatch(item) }
+            val inCartCount = matchingCartItems.sumOf { cartItem ->
+                val serials = cartItem.resolvedSerialList()
+                val matchedForThisBatch = serials.count { com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(item, it) }
+                if (matchedForThisBatch > 0 && serials.size >= cartItem.count.coerceAtLeast(1)) {
+                    matchedForThisBatch
+                } else {
+                    cartItem.count.coerceAtLeast(1)
+                }
+            }
+            val inCartWeight = matchingCartItems.sumOf { cartItem ->
+                val serials = cartItem.resolvedSerialList()
+                val matchedForThisBatch = serials.count { com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(item, it) }
+                if (matchedForThisBatch > 0 && serials.size >= cartItem.count.coerceAtLeast(1) && cartItem.count > 0) {
+                    (cartItem.grossWeight.coerceAtLeast(0.0) / cartItem.count.toDouble()) * matchedForThisBatch
+                } else {
+                    cartItem.grossWeight.coerceAtLeast(0.0)
+                }
+            }
+
+            val goldTypeEnum = com.example.data.model.InvoiceGoldItem.parseGoldType(item.goldType, item.title)
+            val resolvedCoinType = if (goldTypeEnum == GoldType.COIN) {
+                CoinType.resolve(title = item.title, carat = item.carat) ?: state.selectedCoinType
+            } else {
+                state.selectedCoinType
+            }
+            val isStdCoin = goldTypeEnum == GoldType.COIN && resolvedCoinType != CoinType.PARSIAN
+
+            if ((item.quantity - inCartCount) <= 0) {
+                _toastEvents.emit("⚠️ تمامی موجودی (${PersianFormatters.toPersianDigits(item.quantity.toString())} عدد) از «${item.title}» در این فاکتور ثبت شده است.")
+                withContext(Dispatchers.Main) {
+                    com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                    onComplete?.invoke(false)
+                }
+                return@launch
+            }
+            val isParsian = goldTypeEnum == GoldType.COIN && resolvedCoinType == CoinType.PARSIAN
+            val isLegacySingleIngot = goldTypeEnum == GoldType.GOLD_INGOT && item.quantity > 1 &&
+                com.example.ui.components.IngotWeightOption.ALL_OPTIONS.any { kotlin.math.abs(it.weightGrams - item.weight) < 0.001 } &&
+                kotlin.math.abs(item.weight - resolveIngotUnitWeight(item)) < 0.001
+            val isLegacySingleParsian = isParsian && item.quantity > 1 &&
+                com.example.ui.components.ParsianWeightOption.ALL_OPTIONS.any { kotlin.math.abs(it.weightGrams - item.weight) < 0.001 } &&
+                kotlin.math.abs(item.weight - resolveParsianUnitWeight(item)) < 0.001
+            val effectiveAvailableWeight = when {
+                isLegacySingleIngot -> resolveIngotUnitWeight(item) * item.quantity
+                isLegacySingleParsian -> resolveParsianUnitWeight(item) * item.quantity
+                else -> item.weight
+            }
+            if (!isStdCoin && (effectiveAvailableWeight - inCartWeight) <= 0.001) {
+                _toastEvents.emit("⚠️ تمامی موجودی وزنی قطعه «${item.title}» در این فاکتور ثبت شده است.")
+                withContext(Dispatchers.Main) {
+                    com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                    onComplete?.invoke(false)
+                }
+                return@launch
+            }
+
+            // تشخیص کالاهای با وزن دقیق ثابت (سکه، سکه پارسیان، آبشده، شمش)
+            val isFixedWeight = goldTypeEnum == GoldType.COIN ||
+                goldTypeEnum == GoldType.GOLD_MELTED ||
+                goldTypeEnum == GoldType.GOLD_INGOT ||
+                item.goldType.contains("COIN", ignoreCase = true) ||
+                item.goldType.contains("MELTED", ignoreCase = true) ||
+                item.goldType.contains("INGOT", ignoreCase = true) ||
+                item.title.contains("سکه") ||
+                item.title.contains("پارسیان") ||
+                item.title.contains("آبشده") ||
+                item.title.contains("ابشده") ||
+                item.title.contains("شمش")
+
+            // برای کالاهای ساخته‌شده با تعداد بیش از ۱ عدد (مثل ۱۰ النگو)، هر بار باید روی ترازو وزن شود
+            if (!isFixedWeight && item.quantity > 1) {
+                withContext(Dispatchers.Main) {
+                    _uiState.update { it.copy(isIssueInvoiceSheetOpen = false) }
+                    onComplete?.invoke(true)
+                }
+                populateFieldsFromBarcode(cleanBarcode)
+                return@launch
+            }
+
+            val unitGrossWeight: Double
+            val unitNetWeight: Double
+            val unitStoneWeight: Double
+            val itemTitleForInvoice: String
+            val pricePerUnitOrGram: Long
+
+            when (goldTypeEnum) {
+                GoldType.GOLD_INGOT -> {
+                    val unitIngotW = resolveIngotUnitWeight(item).coerceAtLeast(0.001)
+                    unitGrossWeight = unitIngotW
+                    unitNetWeight = unitIngotW
+                    unitStoneWeight = 0.0
+                    itemTitleForInvoice = buildIngotTitleWithWeight(item.title, unitIngotW)
+                    pricePerUnitOrGram = findCoinMarketItem(CoinType.PARSIAN, state.marketItems)?.price?.let { MoneyMath.tomanFromDoubleOrZero(it) }?.takeIf { it > 0L }
+                        ?: PersianFormatters.parseToman(state.goldPriceInput).let { if (it > 0L) it else 23_100_000L }
+                }
+                GoldType.COIN -> {
+                    if (isStdCoin) {
+                        unitGrossWeight = 1.0
+                        unitNetWeight = 0.0
+                        unitStoneWeight = 0.0
+                        itemTitleForInvoice = item.title
+                        pricePerUnitOrGram = findCoinMarketItem(resolvedCoinType, state.marketItems)?.price?.let { MoneyMath.tomanFromDoubleOrZero(it) }?.takeIf { it > 0L }
+                            ?: resolvedCoinType.defaultPrice
+                    } else {
+                        val unitParsianW = resolveParsianUnitWeight(item).coerceAtLeast(0.001)
+                        unitGrossWeight = unitParsianW
+                        unitNetWeight = unitParsianW
+                        unitStoneWeight = 0.0
+                        itemTitleForInvoice = item.title
+                        pricePerUnitOrGram = findCoinMarketItem(CoinType.PARSIAN, state.marketItems)?.price?.let { MoneyMath.tomanFromDoubleOrZero(it) }?.takeIf { it > 0L }
+                            ?: PersianFormatters.parseToman(state.goldPriceInput).let { if (it > 0L) it else 23_100_000L }
+                    }
+                }
+                else -> {
+                    unitGrossWeight = item.weight.coerceAtLeast(0.001)
+                    unitNetWeight = item.netWeight.coerceAtLeast(0.001)
+                    unitStoneWeight = item.stoneWeight.coerceAtLeast(0.0)
+                    itemTitleForInvoice = item.title
+                    pricePerUnitOrGram = PersianFormatters.parseToman(state.goldPriceInput).let { if (it > 0L) it else 23_100_000L }
+                }
+            }
+
+            val effectiveCarat = if (item.carat > 0) item.carat else goldTypeEnum.defaultCarat
+            val profitPercent = PersianFormatters.parseAmount(state.profitPercentInput).let { if (it >= 0.0) it else 7.0 }
+            val taxPercent = PersianFormatters.parseAmount(state.taxPercentInput).coerceAtLeast(0.0)
+
+            val rawGoldPrice: Long
+            val wage: Long
+            val profit: Long
+            val tax: Long
+            val finalPrice: Long
+
+            if (isStdCoin) {
+                rawGoldPrice = pricePerUnitOrGram
+                wage = 0L
+                profit = MoneyMath.percentOf(rawGoldPrice, profitPercent)
+                tax = MoneyMath.percentOf(profit, taxPercent)
+                finalPrice = rawGoldPrice + profit + tax
+            } else {
+                val isNoWageOrMelted = goldTypeEnum == GoldType.GOLD_NO_WAGE || goldTypeEnum == GoldType.GOLD_MELTED
+                rawGoldPrice = MoneyMath.rawGoldValueToman(pricePerUnitOrGram, unitNetWeight, effectiveCarat)
+                val effectiveWagePct = if (goldTypeEnum == GoldType.COIN || isNoWageOrMelted) 0.0 else item.wagePercent
+                wage = if (goldTypeEnum == GoldType.COIN || isNoWageOrMelted) 0L else if (effectiveWagePct > 0.0) MoneyMath.percentOf(rawGoldPrice, effectiveWagePct) else item.wageAmount
+                profit = MoneyMath.percentOf(rawGoldPrice + wage, profitPercent)
+                val effectiveTaxPct = if (isNoWageOrMelted) 0.0 else taxPercent
+                tax = MoneyMath.percentOf(wage + profit, effectiveTaxPct)
+                finalPrice = rawGoldPrice + wage + profit + tax
+            }
+
+            val assignedSerialBarcode = com.example.data.util.GoldBarcodeUtil.resolveMatchedActiveSerial(item, cleanBarcode)
+                ?: item.barcode
+            val invoiceItem = com.example.data.model.InvoiceGoldItem(
+                id = "${assignedSerialBarcode}_${java.util.UUID.randomUUID()}",
+                rowIndex = state.invoiceGoldItems.size,
+                title = itemTitleForInvoice,
+                barcode = assignedSerialBarcode,
+                goldType = goldTypeEnum,
+                carat = effectiveCarat,
+                grossWeight = unitGrossWeight,
+                stoneDeduction = unitStoneWeight,
+                netWeight = unitNetWeight,
+                pricePerGram = pricePerUnitOrGram,
+                mesghalPrice = if (isStdCoin) 0L else MoneyMath.gramToMesghalPrice(pricePerUnitOrGram),
+                wagePercent = if (goldTypeEnum == GoldType.COIN || goldTypeEnum == GoldType.GOLD_NO_WAGE || goldTypeEnum == GoldType.GOLD_MELTED) 0.0 else item.wagePercent,
+                wageAmount = wage,
+                profitPercent = profitPercent,
+                profitAmount = profit,
+                taxPercent = if (goldTypeEnum == GoldType.GOLD_NO_WAGE || goldTypeEnum == GoldType.GOLD_MELTED) 0.0 else taxPercent,
+                taxAmount = tax,
+                accessoriesPrice = 0L,
+                discountAmount = 0L,
+                finalPrice = finalPrice,
+                count = 1,
+                imageUri = item.imageUri,
+                assayNumber = if (goldTypeEnum == GoldType.GOLD_MELTED) resolveItemAssayNumber(item) else "",
+                serialBarcodes = if (isPackagedBatch && assignedSerialBarcode.isNotBlank()) listOf(assignedSerialBarcode) else emptyList(),
+                coinTypeKey = if (goldTypeEnum == GoldType.COIN) resolvedCoinType.name else ""
+            )
+
+            val updatedList = com.example.data.model.InvoiceGoldItem.mergeOrAppendPackagedItem(
+                currentList = state.invoiceGoldItems,
+                newItem = invoiceItem,
+                isPackagedSerial = isPackagedBatch,
+                isBuyMode = state.invoiceMode == InvoiceMode.BUY
+            )
+            val mergedIntoExisting = updatedList.size == state.invoiceGoldItems.size
+            _uiState.update { it.copy(invoiceGoldItems = updatedList, outOfStockAlertMessage = null) }
+            val unitMsg = if (isStdCoin) "۱ عدد" else "${PersianFormatters.formatWeight(unitGrossWeight)} گرم"
+            val serialMsg = if (isPackagedBatch && assignedSerialBarcode.isNotBlank()) " | سریال $assignedSerialBarcode" else ""
+            val mergeHint = if (mergedIntoExisting) " (ادغام در ردیف هم‌مشخصات)" else ""
+            _toastEvents.emit("✅ «$itemTitleForInvoice» ($unitMsg$serialMsg) به فاکتور افزوده شد$mergeHint")
+            withContext(Dispatchers.Main) {
+                com.example.ui.components.SoundFeedbackHelper.playSuccessBeep()
+                onComplete?.invoke(true)
+            }
+        }
+    }
+
+    private fun resolveItemAssayNumber(item: com.example.data.db.GoldItemEntity): String {
+        return item.assayNumber.trim().ifBlank {
+            if (item.notes.contains("انگ ری‌گیری:")) {
+                item.notes.substringAfter("انگ ری‌گیری:").substringBefore("|").trim()
+            } else {
+                ""
+            }
+        }
+    }
+
+    private fun resolveInvoiceItemBarcode(item: com.example.data.model.InvoiceGoldItem): String {
+        return item.barcode.trim()
+    }
+
+    fun removeGoldItemFromInvoice(itemId: String) {
+        val currentItems = _uiState.value.invoiceGoldItems
+        val updated = currentItems.filterNot { it.id == itemId }
+        _uiState.update { it.copy(invoiceGoldItems = updated) }
+        viewModelScope.launch {
+            _toastEvents.emit("قلم طلا از فاکتور حذف شد.")
+        }
+    }
+
+    /**
+     * Look up item by barcode and populate fields without adding to invoice
+     */
+    fun populateFieldsFromBarcode(barcode: String) {
+        val cleanBarcode = barcode.trim()
+        if (cleanBarcode.isBlank()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val item = resolveInventoryItemByBarcodeOrSerial(cleanBarcode)
+            if (item == null || !item.isActive) {
+                _toastEvents.emit("❌ کالا با بارکد «$cleanBarcode» در انبار یافت نشد!")
+                return@launch
+            }
+
+            val resolvedSerialBarcode = com.example.data.util.GoldBarcodeUtil.resolveMatchedActiveSerial(item, cleanBarcode)
+                ?: com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(cleanBarcode).ifBlank { item.barcode }
+            val isThisSerialSold = com.example.data.util.GoldBarcodeUtil.isSpecificSerialSold(item, cleanBarcode)
+
+            // بررسی وضعیت اتمام موجودی (وزن، تعداد و فروش) با در نظر گرفتن دسته‌بندی‌های وزنی
+            val stockStatus = com.example.data.util.InventoryStockChecker.checkStock(item)
+            val resolvedGoldType = com.example.data.model.InvoiceGoldItem.parseGoldType(item.goldType, item.title)
+            val currentSnapshot = _uiState.value
+            val resolvedCoinType = if (resolvedGoldType == GoldType.COIN) {
+                CoinType.resolve(title = item.title, carat = item.carat) ?: currentSnapshot.selectedCoinType
+            } else {
+                currentSnapshot.selectedCoinType
+            }
+
+            val wasStandardCoin = currentSnapshot.goldType == GoldType.COIN && currentSnapshot.selectedCoinType != CoinType.PARSIAN
+            val isNowStandardCoin = resolvedGoldType == GoldType.COIN && resolvedCoinType != CoinType.PARSIAN
+            val updatedPriceInput = when {
+                isNowStandardCoin && (!wasStandardCoin || currentSnapshot.selectedCoinType != resolvedCoinType) -> {
+                    val match = findCoinMarketItem(resolvedCoinType, currentSnapshot.marketItems)
+                    val rawCoinPrice = match?.priceFormatted ?: PersianFormatters.formatCurrency(resolvedCoinType.defaultPrice)
+                    rawCoinPrice.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { currentSnapshot.goldPriceInput }
+                }
+                !isNowStandardCoin && wasStandardCoin -> {
+                    val gold18Match = currentSnapshot.marketItems.find { it.id == "gold18" || it.id == "gold_18k" }
+                    val rawGramPrice = gold18Match?.priceFormatted ?: currentSnapshot.goldPriceInput
+                    rawGramPrice.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { currentSnapshot.goldPriceInput }
+                }
+                else -> currentSnapshot.goldPriceInput
+            }
+            val resolvedCarat = if (item.carat > 0) item.carat else if (resolvedGoldType == GoldType.COIN) resolvedCoinType.carat else resolvedGoldType.defaultCarat
+
+            val isIngot = resolvedGoldType == GoldType.GOLD_INGOT
+            val isParsian = resolvedGoldType == GoldType.COIN && resolvedCoinType == CoinType.PARSIAN
+            val resolvedIngotUnit = if (isIngot) resolveIngotUnitWeight(item) else 0.0
+            val resolvedParsianUnit = if (isParsian) resolveParsianUnitWeight(item) else 0.0
+            val populatedTitle = if (isIngot) buildIngotTitleWithWeight(item.title, resolvedIngotUnit) else item.title
+            val populatedIngotUnitStr = if (isIngot && resolvedIngotUnit > 0.0) formatCleanDecimal(resolvedIngotUnit) else currentSnapshot.ingotUnitWeightInput
+            val populatedParsianUnitStr = if (isParsian && resolvedParsianUnit > 0.0) formatCleanDecimal(resolvedParsianUnit) else currentSnapshot.parsianUnitWeightInput
+
+            if (stockStatus.isOutOfStock || isThisSerialSold) {
+                val alertMsg = if (isThisSerialSold) {
+                    "⚠️ بارکد سریالی «$resolvedSerialBarcode» قبلاً فروخته شده است."
+                } else {
+                    stockStatus.message ?: "⚠️ اتمام موجودی! موجودی این قطعه («${item.title}») در انبار به پایان رسیده است."
+                }
+                _toastEvents.emit(alertMsg)
+                withContext(Dispatchers.Main) {
+                    com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                    _uiState.update { state ->
+                        state.copy(
+                            outOfStockAlertMessage = alertMsg,
+                            scannedBarcode = resolvedSerialBarcode,
+                            goldType = resolvedGoldType,
+                            selectedCoinType = resolvedCoinType,
+                            goldPriceInput = updatedPriceInput,
+                            invoiceItemTitleInput = populatedTitle,
+                            ingotUnitWeightInput = populatedIngotUnitStr,
+                            parsianUnitWeightInput = populatedParsianUnitStr,
+                            quantityInput = "1",
+                            weightInput = when {
+                                isNowStandardCoin -> "1"
+                                isIngot && resolvedIngotUnit > 0.0 -> populatedIngotUnitStr
+                                isParsian && resolvedParsianUnit > 0.0 -> populatedParsianUnitStr
+                                item.weight > 0 -> item.weight.toString()
+                                else -> "0"
+                            },
+                            caratInput = resolvedCarat.toString(),
+                            carat = resolvedCarat,
+                            assayNumberInput = if (resolvedGoldType == GoldType.GOLD_MELTED) resolveItemAssayNumber(item) else "",
+                            wagePercentInput = if (resolvedGoldType == GoldType.COIN || resolvedGoldType == GoldType.GOLD_NO_WAGE || resolvedGoldType == GoldType.GOLD_MELTED) "0" else item.wagePercent.toString(),
+                            currentItemImageUri = item.imageUri.ifBlank { null }
+                        )
+                    }
+                    calculateNow()
+                }
+                return@launch
+            }
+
+            // تشخیص کالاهای با وزن دقیق ثابت (سکه، سکه پارسیان، آبشده، شمش)
+            val isFixedWeight = resolvedGoldType == GoldType.COIN ||
+                    resolvedGoldType == GoldType.GOLD_MELTED ||
+                    resolvedGoldType == GoldType.GOLD_INGOT ||
+                    item.goldType.contains("COIN", ignoreCase = true) ||
+                    item.goldType.contains("MELTED", ignoreCase = true) ||
+                    item.goldType.contains("INGOT", ignoreCase = true) ||
+                    item.title.contains("سکه") ||
+                    item.title.contains("پارسیان") ||
+                    item.title.contains("آبشده") ||
+                    item.title.contains("ابشده") ||
+                    item.title.contains("شمش")
+
+            // طبق الزام اتحادیه طلا: اگر کالا غیر از سکه/پارسیان/آبشده/شمش باشد و بیش از ۱ عدد در انبار باشد،
+            // احتمال تفاوت وزنی قطعات ساخته‌شده وجود دارد؛ بنابراین تکست‌باکس وزن خالی می‌ماند تا فروشنده خود قطعه را وزن کند.
+            val shouldClearWeight = !isFixedWeight && item.quantity > 1
+            val populatedWeight = when {
+                isNowStandardCoin -> "1"
+                isIngot && resolvedIngotUnit > 0.0 -> populatedIngotUnitStr
+                isParsian && resolvedParsianUnit > 0.0 -> populatedParsianUnitStr
+                shouldClearWeight -> ""
+                item.weight > 0 -> item.weight.toString()
+                else -> "0"
+            }
+
+            withContext(Dispatchers.Main) {
+                _uiState.update { state ->
+                    state.copy(
+                        outOfStockAlertMessage = null,
+                        scannedBarcode = resolvedSerialBarcode,
+                        goldType = resolvedGoldType,
+                        selectedCoinType = resolvedCoinType,
+                        goldPriceInput = updatedPriceInput,
+                        invoiceItemTitleInput = populatedTitle,
+                        ingotUnitWeightInput = populatedIngotUnitStr,
+                        parsianUnitWeightInput = populatedParsianUnitStr,
+                        quantityInput = "1",
+                        weightInput = populatedWeight,
+                        caratInput = resolvedCarat.toString(),
+                        carat = resolvedCarat,
+                        assayNumberInput = if (resolvedGoldType == GoldType.GOLD_MELTED) resolveItemAssayNumber(item) else "",
+                        wagePercentInput = if (resolvedGoldType == GoldType.COIN || resolvedGoldType == GoldType.GOLD_NO_WAGE || resolvedGoldType == GoldType.GOLD_MELTED) "0" else item.wagePercent.toString(),
+                        currentItemImageUri = item.imageUri.ifBlank { null }
+                    )
+                }
+                calculateNow()
+                if (shouldClearWeight) {
+                    _toastEvents.emit("✅ مشخصات «${item.title}» بارگذاری شد. موجودی این ردیف ${PersianFormatters.toPersianDigits(item.quantity.toString())} عدد است؛ وزن دقیق قطعه انتخابی را روی ترازو سنجیده و وارد نمایید.")
+                } else {
+                    _toastEvents.emit("✅ مشخصات «$populatedTitle» بارگذاری شد.")
+                }
+            }
+        }
+    }
+
+    fun clearScannedBarcode() {
+        _uiState.update { state ->
+            state.copy(
+                scannedBarcode = null,
+                currentItemImageUri = null,
+                outOfStockAlertMessage = null,
+                assayNumberInput = ""
+            )
+        }
+        viewModelScope.launch {
+            _toastEvents.emit("بارکد از حافظه پاک شد و کالا به حالت بدون بارکد تغییر یافت.")
+        }
+    }
+
+    fun clearOutOfStockAlert() {
+        _uiState.update { it.copy(outOfStockAlertMessage = null) }
+    }
+
+    fun clearInvoiceGoldItems() {
+        _uiState.update { it.copy(invoiceGoldItems = emptyList()) }
+    }
+
+    fun cancelActiveInvoiceAndUnlockItems() {
+        clearInvoiceGoldItems()
+        setIssueInvoiceSheetOpen(false)
+    }
+
+    fun addCurrentGoldItemToInvoice(
+        saleCount: Int = 1,
+        matchedBarcode: String? = null,
+        customTitle: String? = null,
+        itemDescription: String = ""
+    ) {
+        // اگر هنوز دکمه محاسبه زده نشده یا مقادیر تغییر کرده، ابتدا محاسبه را انجام می‌دهیم
+        calculateNow()
+        val state = _uiState.value
+        val result = state.result
+
+        val isBuy = state.invoiceMode == InvoiceMode.BUY
+        val isCoin = state.goldType == com.example.data.model.GoldType.COIN
+        val isParsian = isCoin && state.selectedCoinType == CoinType.PARSIAN
+        val isStandardCoin = isCoin && !isParsian
+        val isNoWage = state.goldType == com.example.data.model.GoldType.GOLD_NO_WAGE
+        val isMelted = state.goldType == com.example.data.model.GoldType.GOLD_MELTED
+        val isIngot = state.goldType == com.example.data.model.GoldType.GOLD_INGOT
+
+        val countFromState = PersianFormatters.normalizeToEnglishDigits(state.quantityInput)
+            .filter { it.isDigit() }
+            .toIntOrNull()
+            ?.coerceAtLeast(1) ?: saleCount.coerceAtLeast(1)
+        val rawBarcodeCandidate = matchedBarcode?.trim().orEmpty().ifBlank { state.scannedBarcode?.trim().orEmpty() }
+        val isPackagedScannedFromState = !isBuy && rawBarcodeCandidate.isNotBlank() && (isStandardCoin || isIngot || isParsian)
+        val actualCount = when {
+            isMelted -> 1
+            isPackagedScannedFromState -> 1
+            isStandardCoin || isIngot || isParsian -> countFromState
+            else -> saleCount.coerceAtLeast(1)
+        }
+
+        if (customTitle.isNullOrBlank() && state.invoiceItemTitleInput.isBlank()) {
+            viewModelScope.launch {
+                _toastEvents.emit("لطفاً ابتدا شرح طلا را وارد فرمایید")
+            }
+            return
+        }
+
+        val grossWeight = PersianFormatters.parseAmount(state.weightInput)
+        if ((!isStandardCoin && grossWeight <= 0.0) || ((isStandardCoin || isIngot || isParsian) && actualCount <= 0) || result == null) {
+            viewModelScope.launch {
+                _toastEvents.emit("لطفاً ابتدا وزن یا تعداد طلا را وارد فرمایید")
+            }
+            return
+        }
+
+        val actualBarcode = rawBarcodeCandidate
+        val normActualBc = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(actualBarcode)
+        var isPackagedBatchForCart = !isBuy && (isStandardCoin || isIngot || isParsian) && normActualBc.isNotBlank()
+        if (!isBuy && actualBarcode.isNotBlank()) {
+            val invItem = resolveInventoryItemFromList(cachedInventoryList, actualBarcode)
+            if (invItem != null) {
+                if (com.example.data.util.GoldBarcodeUtil.isSpecificSerialSold(invItem, actualBarcode)) {
+                    viewModelScope.launch {
+                        _toastEvents.emit("⚠️ بارکد سریالی «$actualBarcode» قبلاً فروخته شده است.")
+                    }
+                    return
+                }
+                val stockStatus = com.example.data.util.InventoryStockChecker.checkStock(invItem)
+                if (stockStatus.isOutOfStock) {
+                    viewModelScope.launch {
+                        _toastEvents.emit(stockStatus.message ?: "⛔ این قطعه در حال حاضر قابل فروش نیست.")
+                    }
+                    return
+                }
+                val isPackagedBatch = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(invItem.goldType, invItem.title, invItem.barcode)
+                isPackagedBatchForCart = isPackagedBatch
+                val allCartUsedSerials = state.invoiceGoldItems
+                    .flatMap { it.resolvedSerialList() }
+                    .map { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it) }
+                    .filter { it.isNotBlank() }
+                    .toSet()
+                if (isPackagedBatch && normActualBc.isNotBlank() && allCartUsedSerials.contains(normActualBc)) {
+                    viewModelScope.launch {
+                        _toastEvents.emit("⚠️ بارکد سریالی «$normActualBc» قبلاً در این فاکتور ثبت شده است.")
+                    }
+                    return
+                }
+                val matchingCartItems = state.invoiceGoldItems.filter { it.containsAnyBatchMatch(invItem) }
+                val inCartCount = matchingCartItems.sumOf { cartItem ->
+                    val serials = cartItem.resolvedSerialList()
+                    val matchedForThisBatch = serials.count { com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(invItem, it) }
+                    if (matchedForThisBatch > 0 && serials.size >= cartItem.count.coerceAtLeast(1)) {
+                        matchedForThisBatch
+                    } else {
+                        cartItem.count.coerceAtLeast(1)
+                    }
+                }
+                val inCartWeight = matchingCartItems.sumOf { cartItem ->
+                    val serials = cartItem.resolvedSerialList()
+                    val matchedForThisBatch = serials.count { com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(invItem, it) }
+                    if (matchedForThisBatch > 0 && serials.size >= cartItem.count.coerceAtLeast(1) && cartItem.count > 0) {
+                        (cartItem.grossWeight.coerceAtLeast(0.0) / cartItem.count.toDouble()) * matchedForThisBatch
+                    } else {
+                        cartItem.grossWeight.coerceAtLeast(0.0)
+                    }
+                }
+                val remainingCount = (invItem.quantity - inCartCount).coerceAtLeast(0)
+                if (actualCount > remainingCount) {
+                    viewModelScope.launch {
+                        _toastEvents.emit("⚠️ تعداد درخواستی بیش از موجودی باقی‌مانده انبار (${PersianFormatters.toPersianDigits(remainingCount.toString())} عدد) است.")
+                    }
+                    return
+                }
+                if (!isStandardCoin) {
+                    val remainingWeight = (invItem.weight - inCartWeight).coerceAtLeast(0.0)
+                    val isLegacySingleIngotWeight = isIngot && invItem.quantity > 1 &&
+                        com.example.ui.components.IngotWeightOption.ALL_OPTIONS.any { kotlin.math.abs(it.weightGrams - invItem.weight) < 0.001 } &&
+                        kotlin.math.abs(invItem.weight - resolveIngotUnitWeight(invItem)) < 0.001
+                    val isLegacySingleParsianWeight = isParsian && invItem.quantity > 1 &&
+                        com.example.ui.components.ParsianWeightOption.ALL_OPTIONS.any { kotlin.math.abs(it.weightGrams - invItem.weight) < 0.001 } &&
+                        kotlin.math.abs(invItem.weight - resolveParsianUnitWeight(invItem)) < 0.001
+                    val effectiveRemainingWeight = when {
+                        isLegacySingleIngotWeight -> resolveIngotUnitWeight(invItem) * remainingCount
+                        isLegacySingleParsianWeight -> resolveParsianUnitWeight(invItem) * remainingCount
+                        else -> remainingWeight
+                    }
+                    if (grossWeight > effectiveRemainingWeight + 0.001) {
+                        viewModelScope.launch {
+                            _toastEvents.emit("⚠️ وزن درخواستی بیش از موجودی باقی‌مانده انبار (${PersianFormatters.formatWeight(effectiveRemainingWeight)} گرم) است.")
+                        }
+                        return
+                    }
+                }
+            }
+        }
+
+        val stoneDeduction = if (!isCoin && !isMelted && !isIngot) PersianFormatters.parseAmount(state.stoneDeductionInput) else 0.0
+        val netGoldWeight = if (isStandardCoin) 0.0 else MoneyMath.subtractWeights(grossWeight, stoneDeduction)
+        val pricePerGram = PersianFormatters.parseToman(state.goldPriceInput)
+        val mesghal = if (isStandardCoin) 0L else if (state.mesghalPriceInput.isNotEmpty()) PersianFormatters.parseToman(state.mesghalPriceInput) else MoneyMath.gramToMesghalPrice(pricePerGram)
+        val wagePercent = if (isBuy || isCoin || isNoWage || isMelted) 0.0 else PersianFormatters.parseAmount(state.wagePercentInput)
+        val wageAmount = if (isBuy || isCoin || isNoWage || isMelted) 0L else result.wageAmount
+        val profitPercent = if (isBuy && !isStandardCoin && !isMelted && !isIngot) 0.0 else PersianFormatters.parseAmount(state.profitPercentInput)
+        val profitAmount = if (isBuy && !isStandardCoin && !isMelted && !isIngot) 0L else result.profitAmount
+        val taxPercent = if (isBuy || isNoWage || isMelted) 0.0 else PersianFormatters.parseAmount(state.taxPercentInput)
+        val taxAmount = if (isBuy || isNoWage || isMelted) 0L else result.taxAmount
+        val accessoriesPrice = if (!isCoin && !isMelted && !isIngot) PersianFormatters.parseToman(state.accessoriesPriceInput) else 0L
+        val discountAmount = if (!isBuy) PersianFormatters.parseToman(state.discountAmountInput) else 0L
+        val finalPrice = if (isBuy) result.finalBuyPrice else result.finalSellPrice
+
+        val title = if (!customTitle.isNullOrBlank()) {
+            customTitle.trim()
+        } else if (state.invoiceItemTitleInput.isNotBlank()) {
+            state.invoiceItemTitleInput.trim()
+        } else {
+            when (state.goldType) {
+                com.example.data.model.GoldType.COIN -> state.selectedCoinType.title
+                com.example.data.model.GoldType.GOLD_MELTED -> "طلای آبشده"
+                com.example.data.model.GoldType.GOLD_INGOT -> buildIngotTitleWithWeight(
+                    "شمش طلا",
+                    PersianFormatters.parseAmount(state.ingotUnitWeightInput).let { if (it > 0.0) it else grossWeight }
+                )
+                com.example.data.model.GoldType.GOLD_24K -> "طلای ۲۴ عیار"
+                com.example.data.model.GoldType.GOLD_NO_WAGE -> "طلای بدون اجرت"
+                else -> if (isBuy) "طلای ۱۸ عیار خریداری‌شده" else "طلای ۱۸ عیار"
+            }
+        }
+
+        val itemUniqueId = if (actualBarcode.isNotBlank()) "${actualBarcode}_${java.util.UUID.randomUUID()}" else java.util.UUID.randomUUID().toString()
+
+        val newItem = com.example.data.model.InvoiceGoldItem(
+            id = itemUniqueId,
+            rowIndex = state.invoiceGoldItems.size,
+            title = title,
+            barcode = actualBarcode,
+            goldType = state.goldType,
+            carat = state.carat,
+            grossWeight = if (isStandardCoin) actualCount.toDouble() else grossWeight,
+            stoneDeduction = stoneDeduction,
+            netWeight = netGoldWeight,
+            pricePerGram = pricePerGram,
+            mesghalPrice = mesghal,
+            wagePercent = wagePercent,
+            wageAmount = wageAmount,
+            profitPercent = profitPercent,
+            profitAmount = profitAmount,
+            taxPercent = taxPercent,
+            taxAmount = taxAmount,
+            accessoriesPrice = accessoriesPrice,
+            discountAmount = discountAmount,
+            finalPrice = finalPrice,
+            count = actualCount,
+            imageUri = state.currentItemImageUri ?: "",
+            description = itemDescription.trim(),
+            assayNumber = if (isMelted) state.assayNumberInput.trim() else "",
+            serialBarcodes = if (isPackagedBatchForCart && normActualBc.isNotBlank()) listOf(normActualBc) else emptyList(),
+            coinTypeKey = if (state.goldType == GoldType.COIN) state.selectedCoinType.name else ""
+        )
+
+        val updatedList = com.example.data.model.InvoiceGoldItem.mergeOrAppendPackagedItem(
+            currentList = state.invoiceGoldItems,
+            newItem = newItem,
+            isPackagedSerial = isPackagedBatchForCart,
+            isBuyMode = isBuy
+        )
+        val unitWeightForReset = if (isIngot) {
+            PersianFormatters.parseAmount(state.ingotUnitWeightInput).let { if (it > 0.0) it else 1.0 }
+        } else {
+            PersianFormatters.parseAmount(state.parsianUnitWeightInput).let { if (it > 0.0) it else 1.0 }
+        }
+        _uiState.update {
+            it.copy(
+                invoiceGoldItems = updatedList,
+                currentItemImageUri = null,
+                scannedBarcode = null,
+                stoneDeductionInput = "",
+                accessoriesPriceInput = "",
+                discountAmountInput = "",
+                assayNumberInput = "",
+                quantityInput = "1",
+                weightInput = if (isIngot || isParsian) formatCleanDecimal(unitWeightForReset) else it.weightInput
+            )
+        }
+        calculateNow()
+
+        viewModelScope.launch {
+            _toastEvents.emit("«$title» با موفقیت به فاکتور اضافه شد (${PersianFormatters.toPersianDigits(updatedList.size.toString())} قلم ثبت شد)")
+        }
+    }
+
+
+    fun saveAndIssueInvoice(
+        customerName: String,
+        customerPhone: String,
+        itemTitle: String,
+        notes: String = "",
+        paymentMethod: String = "CASH",
+        installmentPrepaymentMethod: String = "POS",
+        paidAmount: Long = 0L,
+        remainingAmount: Long = 0L,
+        isSettled: Boolean = true,
+        dueDateShamsi: String = "",
+        dueTimestamp: Long = 0L,
+        hasDueReminder: Boolean = true,
+        bankAccountInfo: String = "",
+        installmentsJson: String = "",
+        appliedCredit: com.example.data.db.CustomerCreditEntity? = null,
+        selectedGoldCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList(),
+        goldCreditRevaluations: Map<Long, Long> = emptyMap(),
+        usedTomanCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList(),
+        tomanAmountDeducted: Long = 0L,
+        goldSurplusAmount: Long = 0L,
+        goldSurplusToFixedCredit: Boolean = true,
+        todayGoldPriceUsedForCredit: Long = 0L,
+        revaluedCreditAmount: Long = 0L,
+        creditSurplusRefundAmount: Long = 0L,
+        creditSurplusRefundMethod: String = "",
+        creditSurplusRefundInfo: String = "",
+        customerBankAccount: com.example.data.model.CustomerBankAccount? = null,
+        onComplete: ((com.example.data.db.SalesInvoiceEntity) -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): com.example.data.db.SalesInvoiceEntity? {
+        if (!isIssuingInvoiceInFlight.compareAndSet(false, true)) {
+            val busyMsg = "درخواست صدور فاکتور در حال پردازش است؛ لطفاً چند لحظه صبر کنید."
+            viewModelScope.launch { _toastEvents.emit(busyMsg) }
+            onError?.invoke(busyMsg)
+            return null
+        }
+
+        val state = _uiState.value
+        val items = state.invoiceGoldItems
+
+        val invoice: com.example.data.db.SalesInvoiceEntity
+        val itemsToDeduct: List<com.example.data.model.InvoiceGoldItem>
+        val finalPrice: Long
+        val isMultiCreditFlow: Boolean
+        val effectiveGoldTotalValue: Long
+        val goldAppliedToInvoice: Long
+        val actualTomanDeducted: Long
+        val effectiveSurplusToFixed: Long
+        val effectiveSurplusCashRefund: Long
+        val primaryAppliedCredit: com.example.data.db.CustomerCreditEntity?
+        val hasCreditApplied: Boolean
+        val effectiveAppliedCredit: Long
+        val creditSettlementDirection: String
+        val creditNetDifference: Long
+        val actualIsSettled: Boolean
+        val shamsiDate: String
+        val invoiceNumber: String
+
+        try {
+            fun requireFiniteWeightOrPercent(value: Double, label: String): Double {
+                if (!value.isFinite() || value < -0.0001) {
+                    throw IllegalArgumentException("مقدار $label نامعتبر یا منفی است.")
+                }
+                return value.coerceAtLeast(0.0)
+            }
+
+            val grossWeight: Double
+            val stoneDeduction: Double
+            val netGoldWeight: Double
+            val pricePerGram: Long
+            val mesghal: Long
+            val wagePercent: Double
+            val wageAmount: Long
+            val profitPercent: Double
+            val profitAmount: Long
+            val taxPercent: Double
+            val taxAmount: Long
+            val accessoriesPrice: Long
+            val discountAmount: Long
+            val mainItemTitle: String
+            val goldTypeName: String
+            val mainCarat: Int
+            val itemsJsonString: String
+
+            if (items.isNotEmpty()) {
+                finalPrice = InvoicePaymentLogic.validateNonNegative(items.sumOf { it.finalPrice }, "مبلغ کل فاکتور")
+                grossWeight = requireFiniteWeightOrPercent(MoneyMath.sumWeights(items.map { it.grossWeight }), "وزن ناخالص")
+                stoneDeduction = requireFiniteWeightOrPercent(MoneyMath.sumWeights(items.map { it.stoneDeduction }), "وزن سنگ")
+                netGoldWeight = requireFiniteWeightOrPercent(MoneyMath.sumWeights(items.map { it.netWeight }), "وزن خالص طلا")
+                pricePerGram = InvoicePaymentLogic.validateNonNegative(items.firstOrNull()?.pricePerGram ?: 0L, "نرخ هر گرم")
+                mesghal = InvoicePaymentLogic.validateNonNegative(items.firstOrNull()?.mesghalPrice ?: MoneyMath.gramToMesghalPrice(pricePerGram), "نرخ مثقال")
+                wagePercent = requireFiniteWeightOrPercent(items.firstOrNull { it.wagePercent > 0.0 }?.wagePercent ?: (items.firstOrNull()?.wagePercent ?: 0.0), "درصد اجرت")
+                wageAmount = InvoicePaymentLogic.validateNonNegative(items.sumOf { it.wageAmount }, "مبلغ اجرت")
+                profitPercent = requireFiniteWeightOrPercent(items.firstOrNull { it.profitPercent > 0.0 }?.profitPercent ?: (items.firstOrNull()?.profitPercent ?: 0.0), "درصد سود")
+                profitAmount = InvoicePaymentLogic.validateNonNegative(items.sumOf { it.profitAmount }, "مبلغ سود")
+                taxPercent = requireFiniteWeightOrPercent(items.firstOrNull { it.taxPercent > 0.0 }?.taxPercent ?: (items.firstOrNull()?.taxPercent ?: 0.0), "درصد مالیات")
+                taxAmount = InvoicePaymentLogic.validateNonNegative(items.sumOf { it.taxAmount }, "مبلغ مالیات")
+                accessoriesPrice = InvoicePaymentLogic.validateNonNegative(items.sumOf { it.accessoriesPrice }, "مبلغ متعلقات")
+                discountAmount = InvoicePaymentLogic.validateNonNegative(items.sumOf { it.discountAmount }, "مبلغ تخفیف")
+                mainItemTitle = when {
+                    items.size > 1 -> {
+                        val isGenericOrItemMatch = itemTitle.isBlank() ||
+                                itemTitle in listOf("طلای ۱۸ عیار", "مصنوع طلا", "طلای خریداری شده", "فروش طلا", "خرید طلا") ||
+                                items.any { it.title.trim().equals(itemTitle.trim(), ignoreCase = true) }
+                        if (isGenericOrItemMatch) {
+                            val itemNames = items.take(2).joinToString(" + ") { it.title }
+                            val suffix = if (items.size > 2) " و..." else ""
+                            "${items.size} قلم طلا ($itemNames$suffix)"
+                        } else {
+                            itemTitle.trim()
+                        }
+                    }
+                    items.size == 1 -> {
+                        val single = items.first()
+                        single.title.trim().ifBlank {
+                            if (itemTitle.isNotBlank() && itemTitle !in listOf("طلای ۱۸ عیار", "مصنوع طلا", "طلای خریداری شده")) {
+                                itemTitle.trim()
+                            } else {
+                                if (state.invoiceMode == InvoiceMode.BUY) "طلای خریداری شده" else "مصنوع طلا"
+                            }
+                        }
+                    }
+                    else -> itemTitle.trim().ifBlank { if (state.invoiceMode == InvoiceMode.BUY) "طلای خریداری شده" else "مصنوع طلا" }
+                }
+                goldTypeName = if (items.all { it.goldType == items[0].goldType }) items[0].goldType.name else "MULTI"
+                mainCarat = items.firstOrNull()?.carat ?: 750
+                val indexedItems = items.mapIndexed { idx, itm ->
+                    itm.copy(
+                        rowIndex = idx,
+                        id = if (itm.id.isNotBlank() && items.count { it.id == itm.id } == 1) itm.id else "${itm.id.ifBlank { "item" }}_idx_$idx"
+                    )
+                }
+                itemsToDeduct = indexedItems
+                itemsJsonString = com.example.data.model.InvoiceGoldItem.listToJson(indexedItems)
+            } else {
+                calculateNow()
+                val freshState = _uiState.value
+                val result = freshState.result ?: run {
+                    isIssuingInvoiceInFlight.set(false)
+                    val err = "محاسبه فاکتور کامل نیست؛ لطفاً مقادیر را بررسی کنید."
+                    viewModelScope.launch { _toastEvents.emit("⛔ $err") }
+                    onError?.invoke(err)
+                    return null
+                }
+                val isBuy = freshState.invoiceMode == InvoiceMode.BUY
+                val isCoin = freshState.goldType == com.example.data.model.GoldType.COIN
+                val isParsian = isCoin && freshState.selectedCoinType == CoinType.PARSIAN
+                val isStandardCoin = isCoin && !isParsian
+                val isNoWage = freshState.goldType == com.example.data.model.GoldType.GOLD_NO_WAGE
+                val isMelted = freshState.goldType == com.example.data.model.GoldType.GOLD_MELTED
+                val isSingleIngot = freshState.goldType == com.example.data.model.GoldType.GOLD_INGOT
+
+                val countFromState = PersianFormatters.normalizeToEnglishDigits(freshState.quantityInput)
+                    .filter { it.isDigit() }
+                    .toIntOrNull()
+                    ?.coerceAtLeast(1) ?: 1
+                val actualCount = if (isMelted) 1 else countFromState
+
+                val rawGross = PersianFormatters.parseAmount(freshState.weightInput)
+                grossWeight = requireFiniteWeightOrPercent(if (isStandardCoin) actualCount.toDouble() else rawGross, "وزن ناخالص")
+                stoneDeduction = requireFiniteWeightOrPercent(if (!isCoin && !isMelted && !isSingleIngot) PersianFormatters.parseAmount(freshState.stoneDeductionInput) else 0.0, "وزن سنگ")
+                netGoldWeight = requireFiniteWeightOrPercent(if (isStandardCoin) 0.0 else MoneyMath.subtractWeights(grossWeight, stoneDeduction), "وزن خالص")
+                pricePerGram = InvoicePaymentLogic.validateNonNegative(PersianFormatters.parseToman(freshState.goldPriceInput), "نرخ هر گرم")
+                mesghal = InvoicePaymentLogic.validateNonNegative(if (isStandardCoin) 0L else if (freshState.mesghalPriceInput.isNotEmpty()) PersianFormatters.parseToman(freshState.mesghalPriceInput) else MoneyMath.gramToMesghalPrice(pricePerGram), "نرخ مثقال")
+                wagePercent = requireFiniteWeightOrPercent(if (isBuy || isCoin || isNoWage || isMelted) 0.0 else PersianFormatters.parseAmount(freshState.wagePercentInput), "درصد اجرت")
+                profitPercent = requireFiniteWeightOrPercent(if (isBuy && !isStandardCoin && !isMelted && !isSingleIngot) 0.0 else PersianFormatters.parseAmount(freshState.profitPercentInput), "درصد سود")
+                taxPercent = requireFiniteWeightOrPercent(if (isBuy || isNoWage || isMelted) 0.0 else PersianFormatters.parseAmount(freshState.taxPercentInput), "درصد مالیات")
+                accessoriesPrice = InvoicePaymentLogic.validateNonNegative(if (!isCoin && !isMelted && !isSingleIngot) PersianFormatters.parseToman(freshState.accessoriesPriceInput) else 0L, "مبلغ متعلقات")
+                discountAmount = InvoicePaymentLogic.validateNonNegative(if (!isBuy) PersianFormatters.parseToman(freshState.discountAmountInput) else 0L, "مبلغ تخفیف")
+                finalPrice = InvoicePaymentLogic.validateNonNegative(if (isBuy) result.finalBuyPrice else result.finalSellPrice, "مبلغ کل فاکتور")
+                mainItemTitle = itemTitle.trim().ifBlank { if (isBuy) "طلای خریداری شده" else "مصنوع طلا" }
+                goldTypeName = freshState.goldType.name
+                mainCarat = freshState.carat
+                wageAmount = InvoicePaymentLogic.validateNonNegative(if (isBuy) 0L else result.wageAmount, "مبلغ اجرت")
+                profitAmount = InvoicePaymentLogic.validateNonNegative(if (isBuy && !isStandardCoin && !isMelted && !isSingleIngot) 0L else result.profitAmount, "مبلغ سود")
+                taxAmount = InvoicePaymentLogic.validateNonNegative(if (isBuy) 0L else result.taxAmount, "مبلغ مالیات")
+                val actualBarcode = freshState.scannedBarcode?.trim().orEmpty()
+                val singleItem = com.example.data.model.InvoiceGoldItem(
+                    id = if (actualBarcode.isNotBlank()) "${actualBarcode}_idx_0" else "item_idx_0",
+                    rowIndex = 0,
+                    title = mainItemTitle,
+                    barcode = actualBarcode,
+                    goldType = freshState.goldType,
+                    carat = mainCarat,
+                    grossWeight = grossWeight,
+                    stoneDeduction = stoneDeduction,
+                    netWeight = netGoldWeight,
+                    pricePerGram = pricePerGram,
+                    mesghalPrice = mesghal,
+                    wagePercent = wagePercent,
+                    wageAmount = wageAmount,
+                    profitPercent = profitPercent,
+                    profitAmount = profitAmount,
+                    taxPercent = taxPercent,
+                    taxAmount = taxAmount,
+                    accessoriesPrice = accessoriesPrice,
+                    discountAmount = discountAmount,
+                    finalPrice = finalPrice,
+                    count = actualCount,
+                    imageUri = freshState.currentItemImageUri ?: "",
+                    description = notes.trim(),
+                    assayNumber = if (isMelted) freshState.assayNumberInput.trim() else "",
+                    coinTypeKey = if (isCoin) freshState.selectedCoinType.name else ""
+                )
+                itemsToDeduct = listOf(singleItem)
+                itemsJsonString = com.example.data.model.InvoiceGoldItem.listToJson(listOf(singleItem))
+            }
+
+            val safeTomanDeductedInput = InvoicePaymentLogic.validateNonNegative(tomanAmountDeducted, "اعتبار تومانی مصرف‌شده")
+            val safeGoldSurplusInput = InvoicePaymentLogic.validateNonNegative(goldSurplusAmount, "مازاد اعتبار طلایی")
+            val safeCreditRateInput = InvoicePaymentLogic.validateNonNegative(todayGoldPriceUsedForCredit, "نرخ طلای تسویه اعتبار")
+            val safeRevaluedCreditInput = InvoicePaymentLogic.validateNonNegative(revaluedCreditAmount, "مبلغ اعتبار")
+            val safeCreditSurplusRefundInput = InvoicePaymentLogic.validateNonNegative(creditSurplusRefundAmount, "عودت مازاد اعتبار")
+            goldCreditRevaluations.values.forEach { crVal ->
+                InvoicePaymentLogic.validateNonNegative(crVal, "ارزش روز اعتبار طلایی")
+            }
+
+            shamsiDate = PersianFormatters.getCurrentShamsiDate()
+            val randomSuffix = (1000..9999).random()
+            val invoicePrefix = if (state.invoiceMode == InvoiceMode.BUY) "BUY" else "INV"
+            invoiceNumber = "$invoicePrefix-${System.currentTimeMillis() % 100000}-$randomSuffix"
+
+            isMultiCreditFlow = selectedGoldCredits.isNotEmpty() || safeTomanDeductedInput > 0L
+            effectiveGoldTotalValue = if (selectedGoldCredits.isNotEmpty()) {
+                InvoicePaymentLogic.validateNonNegative(
+                    selectedGoldCredits.sumOf {
+                        goldCreditRevaluations[it.id] ?: com.example.data.util.CustomerCreditCalculator.evaluateActiveCreditValue(
+                            credit = it,
+                            today18kPrice = safeCreditRateInput,
+                            marketItems = state.marketItems
+                        )
+                    },
+                    "ارزش کل اعتبار طلایی"
+                )
+            } else 0L
+            goldAppliedToInvoice = minOf(effectiveGoldTotalValue, finalPrice)
+            actualTomanDeducted = if (safeTomanDeductedInput > 0L) {
+                safeTomanDeductedInput.coerceAtMost((finalPrice - goldAppliedToInvoice).coerceAtLeast(0L))
+            } else 0L
+            val computedGoldSurplus = if (selectedGoldCredits.isNotEmpty()) {
+                (effectiveGoldTotalValue - finalPrice).coerceAtLeast(0L)
+            } else {
+                safeGoldSurplusInput
+            }
+            effectiveSurplusToFixed = if (goldSurplusToFixedCredit && computedGoldSurplus > 0L) computedGoldSurplus else 0L
+            effectiveSurplusCashRefund = when {
+                isMultiCreditFlow -> if (!goldSurplusToFixedCredit && computedGoldSurplus > 0L) computedGoldSurplus else 0L
+                else -> safeCreditSurplusRefundInput
+            }
+
+            primaryAppliedCredit = selectedGoldCredits.firstOrNull()
+                ?: usedTomanCredits.firstOrNull()
+                ?: appliedCredit
+            hasCreditApplied = state.invoiceMode != InvoiceMode.BUY && (
+                isMultiCreditFlow || (appliedCredit != null && safeRevaluedCreditInput > 0L)
+            )
+            effectiveAppliedCredit = InvoicePaymentLogic.resolveAppliedCreditToInvoice(
+                hasCreditApplied = hasCreditApplied,
+                isMultiCreditFlow = isMultiCreditFlow,
+                goldAppliedToInvoice = goldAppliedToInvoice,
+                actualTomanDeducted = actualTomanDeducted,
+                revaluedCreditAmount = safeRevaluedCreditInput,
+                finalPrice = finalPrice
+            )
+            creditSettlementDirection = when {
+                !hasCreditApplied -> ""
+                finalPrice > effectiveAppliedCredit -> com.example.data.db.CustomerCreditEntity.DIRECTION_CUSTOMER_PAYS
+                effectiveSurplusCashRefund > 0L || effectiveSurplusToFixed > 0L || effectiveAppliedCredit > finalPrice ->
+                    com.example.data.db.CustomerCreditEntity.DIRECTION_STORE_REFUNDS
+                else -> com.example.data.db.CustomerCreditEntity.DIRECTION_EXACT_ZERO
+            }
+            creditNetDifference = when {
+                !hasCreditApplied -> 0L
+                effectiveSurplusCashRefund > 0L -> effectiveSurplusCashRefund
+                effectiveSurplusToFixed > 0L -> effectiveSurplusToFixed
+                else -> kotlin.math.abs(finalPrice - effectiveAppliedCredit)
+            }
+
+            val settlementOutcome = InvoicePaymentLogic.resolveInvoicePaymentSettlement(
+                isBuyMode = state.invoiceMode == InvoiceMode.BUY,
+                hasCreditApplied = hasCreditApplied,
+                paymentMethod = paymentMethod,
+                finalPrice = finalPrice,
+                passedPaidAmount = paidAmount,
+                passedRemainingAmount = remainingAmount,
+                passedIsSettled = isSettled,
+                effectiveAppliedCredit = effectiveAppliedCredit
+            )
+            val actualPaidAmount = settlementOutcome.paidAmount
+            val actualRemainingAmount = settlementOutcome.remainingAmount
+            actualIsSettled = settlementOutcome.isSettled
+
+            val normalizedInstallmentsJson = if (installmentsJson.isNotBlank()) {
+                val parsedInst = com.example.data.model.InvoiceInstallment.listFromJsonStrict(installmentsJson)
+                parsedInst.forEach { inst ->
+                    InvoicePaymentLogic.validateNonNegative(inst.amount, "مبلغ قسط شماره ${inst.installmentNumber}")
+                }
+                if (parsedInst.isNotEmpty() && !actualIsSettled) {
+                    val reconciled = InvoicePaymentLogic.reconcileUnpaidInstallmentsToRemaining(
+                        installments = parsedInst,
+                        targetRemaining = actualRemainingAmount,
+                        paymentMethodForAutoPaid = installmentPrepaymentMethod,
+                        todayShamsi = shamsiDate,
+                        nowTs = System.currentTimeMillis(),
+                        allowAutoMarkPaid = (actualPaidAmount > 0L)
+                    )
+                    com.example.data.model.InvoiceInstallment.listToJson(reconciled)
+                } else {
+                    installmentsJson.trim()
+                }
+            } else {
+                ""
+            }
+
+            val appliedCreditDetailsJsonString = if (hasCreditApplied) {
+                org.json.JSONObject().apply {
+                    put("creditId", primaryAppliedCredit?.id ?: 0L)
+                    put("todayGoldPrice18kUsed", safeCreditRateInput)
+                    put("totalGoldCreditValue", effectiveGoldTotalValue)
+                    put("goldAppliedToInvoice", goldAppliedToInvoice)
+                    put("tomanAmountDeducted", actualTomanDeducted)
+                    put("goldSurplusAmount", computedGoldSurplus)
+                    put("goldSurplusToFixedCredit", goldSurplusToFixedCredit)
+                    put("revaluedCreditAmount", effectiveAppliedCredit)
+                    put("newInvoiceFinalPrice", finalPrice)
+                    put("settlementDirection", creditSettlementDirection)
+                    put("netDifferenceAmount", creditNetDifference)
+                    put("refundToCustomerAmount", effectiveSurplusCashRefund)
+                    put("refundToCustomerMethod", if (effectiveSurplusCashRefund > 0L) creditSurplusRefundMethod else "")
+                    put("refundToCustomerInfo", if (effectiveSurplusCashRefund > 0L) creditSurplusRefundInfo else "")
+                    if (selectedGoldCredits.isNotEmpty()) {
+                        val goldArr = org.json.JSONArray()
+                        selectedGoldCredits.forEach { cr ->
+                            val crVal = goldCreditRevaluations[cr.id] ?: cr.originalAmount
+                            goldArr.put(org.json.JSONObject().apply {
+                                put("creditId", cr.id)
+                                put("sourceInvoiceNumber", cr.sourceInvoiceNumber)
+                                put("originalNetWeight", cr.originalNetWeight)
+                                put("revaluedAmount", crVal)
+                                put("originType", cr.originType)
+                            })
+                        }
+                        put("goldCreditsApplied", goldArr)
+                    }
+                    if (primaryAppliedCredit != null) {
+                        put("sourceInvoiceId", primaryAppliedCredit.sourceInvoiceId)
+                        put("sourceInvoiceNumber", primaryAppliedCredit.sourceInvoiceNumber)
+                        put("creditKind", primaryAppliedCredit.creditKind)
+                        put("originType", primaryAppliedCredit.originType)
+                    }
+                }.toString()
+            } else ""
+
+            invoice = com.example.data.db.SalesInvoiceEntity(
+                invoiceNumber = invoiceNumber,
+                dateShamsi = shamsiDate,
+                timestamp = System.currentTimeMillis(),
+                customerName = customerName.trim().ifBlank { if (state.invoiceMode == InvoiceMode.BUY) "فروشنده محترم" else "مشتری محترم" },
+                customerPhone = PersianFormatters.normalizeToEnglishDigits(customerPhone.trim()),
+                itemTitle = mainItemTitle,
+                goldType = goldTypeName,
+                carat = mainCarat,
+                grossWeight = grossWeight,
+                stoneDeductionWeight = stoneDeduction,
+                netGoldWeight = netGoldWeight,
+                pricePerGram = pricePerGram,
+                mesghalPrice = mesghal,
+                wagePercent = wagePercent,
+                wageAmount = wageAmount,
+                profitPercent = profitPercent,
+                profitAmount = profitAmount,
+                taxPercent = taxPercent,
+                taxAmount = taxAmount,
+                accessoriesPrice = accessoriesPrice,
+                discountAmount = discountAmount,
+                finalPrice = finalPrice,
+                notes = notes.trim(),
+                paymentMethod = paymentMethod,
+                installmentPrepaymentMethod = installmentPrepaymentMethod,
+                paidAmount = actualPaidAmount,
+                remainingAmount = actualRemainingAmount,
+                isSettled = actualIsSettled,
+                dueDateShamsi = if (actualIsSettled) "" else dueDateShamsi,
+                dueTimestamp = if (actualIsSettled) 0L else dueTimestamp,
+                hasDueReminder = !actualIsSettled && hasDueReminder,
+                bankAccountInfo = bankAccountInfo.trim(),
+                itemsJson = itemsJsonString,
+                installmentsJson = normalizedInstallmentsJson,
+                invoiceType = if (state.invoiceMode == InvoiceMode.BUY) "BUY" else "SELL",
+                appliedCreditId = if (hasCreditApplied) (primaryAppliedCredit?.id ?: 0L) else 0L,
+                appliedCreditAmount = effectiveAppliedCredit,
+                appliedCreditDetailsJson = appliedCreditDetailsJsonString,
+                creditRefundToCustomerAmount = if (hasCreditApplied) effectiveSurplusCashRefund else 0L,
+                creditRefundToCustomerMethod = if (hasCreditApplied && effectiveSurplusCashRefund > 0L) creditSurplusRefundMethod else "",
+                creditRefundToCustomerInfo = if (hasCreditApplied && effectiveSurplusCashRefund > 0L) creditSurplusRefundInfo.trim() else ""
+            )
+        } catch (e: CancellationException) {
+            isIssuingInvoiceInFlight.set(false)
+            throw e
+        } catch (e: Exception) {
+            isIssuingInvoiceInFlight.set(false)
+            val errMsg = "⛔ ${e.message ?: "مقادیر مالی فاکتور نامعتبر است."}"
+            Log.w("GoldCalculatorViewModel", "Invoice preparation rejected: ${e::class.java.simpleName}")
+            viewModelScope.launch { _toastEvents.emit(errMsg) }
+            onError?.invoke(errMsg)
+            return null
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val savedInvoice = financialMutex.withLock {
+                    db.withTransaction {
+                        // اعتبارسنجی لحظه‌ای موجودی دیتابیس برای تمام اقلام دارای بارکد پیش از ثبت قطعی فاکتور فروش
+                        if (itemsToDeduct.isNotEmpty() && state.invoiceMode != InvoiceMode.BUY) {
+                            val plannedCountByInvId = mutableMapOf<Long, Int>()
+                            val plannedWeightByInvId = mutableMapOf<Long, Double>()
+                            val plannedSerialsByInvId = mutableMapOf<Long, MutableSet<String>>()
+
+                            for (item in itemsToDeduct) {
+                                val itemSerials = item.resolvedSerialList()
+                                val primaryBarcode = item.barcode.trim().ifBlank { itemSerials.firstOrNull().orEmpty() }
+                                if (primaryBarcode.isBlank()) continue
+
+                                val deductionChunks: List<Pair<com.example.data.db.GoldItemEntity?, List<String>>> = if (itemSerials.size > 1) {
+                                    val grouped = linkedMapOf<Long, Pair<com.example.data.db.GoldItemEntity, MutableList<String>>>()
+                                    val unresolvedSerials = mutableListOf<String>()
+                                    for (ser in itemSerials) {
+                                        val resolvedInv = resolveInventoryItemByBarcodeOrSerial(ser)
+                                        if (resolvedInv != null) {
+                                            val entry = grouped.getOrPut(resolvedInv.id) { resolvedInv to mutableListOf() }
+                                            entry.second.add(ser)
+                                        } else {
+                                            unresolvedSerials.add(ser)
+                                        }
+                                    }
+                                    buildList {
+                                        grouped.values.forEach { (entity, list) -> add(entity to list.toList()) }
+                                        if (unresolvedSerials.isNotEmpty()) add(null to unresolvedSerials.toList())
+                                    }
+                                } else {
+                                    val singleInv = resolveInventoryItemByBarcodeOrSerial(primaryBarcode)
+                                    listOf(singleInv to itemSerials.ifEmpty { listOf(primaryBarcode) })
+                                }
+
+                                val totalItemCount = item.count.coerceAtLeast(1)
+                                val perUnitGross = if (totalItemCount > 0) item.grossWeight / totalItemCount.toDouble() else item.grossWeight
+
+                                for ((resolvedInvRaw, chunkSerials) in deductionChunks) {
+                                    val invItem = resolvedInvRaw?.let { inventoryDao.getItemById(it.id) ?: it } ?: continue
+                                    val stockStatus = com.example.data.util.InventoryStockChecker.checkStock(invItem)
+                                    if (stockStatus.isOutOfStock) {
+                                        val errMsg = stockStatus.message ?: "⛔ قطعه «${invItem.title}» در انبار قابل فروش نیست."
+                                        throw InvoiceValidationAbortException(errMsg)
+                                    }
+
+                                    val chunkCount = if (itemSerials.size > 1) chunkSerials.size.coerceAtLeast(1) else totalItemCount
+                                    val isPackagedBatch = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
+                                        invItem.goldType,
+                                        invItem.title,
+                                        invItem.barcode
+                                    )
+                                    if (isPackagedBatch) {
+                                        val usedSerials = plannedSerialsByInvId.getOrPut(invItem.id) { mutableSetOf() }
+                                        for (targetSer in chunkSerials) {
+                                            val normSer = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(targetSer)
+                                            if (normSer.isBlank()) continue
+                                            if (com.example.data.util.GoldBarcodeUtil.isSpecificSerialSold(invItem, normSer)) {
+                                                throw InvoiceValidationAbortException("⚠️ بارکد سریالی «$normSer» قبلاً فروخته شده است.")
+                                            }
+                                            if (!usedSerials.add(normSer)) {
+                                                throw InvoiceValidationAbortException("⚠️ بارکد سریالی «$normSer» به‌صورت تکراری در این فاکتور انتخاب شده است.")
+                                            }
+                                        }
+                                    }
+
+                                    val nextPlannedQty = (plannedCountByInvId[invItem.id] ?: 0) + chunkCount
+                                    if (nextPlannedQty > invItem.quantity) {
+                                        val availQty = (invItem.quantity - (plannedCountByInvId[invItem.id] ?: 0)).coerceAtLeast(0)
+                                        throw InvoiceValidationAbortException("⚠️ تعداد درخواستی برای «${invItem.title}» بیش از موجودی فعلی انبار (${PersianFormatters.toPersianDigits(availQty.toString())} عدد) است.")
+                                    }
+                                    plannedCountByInvId[invItem.id] = nextPlannedQty
+
+                                    val isMeltedSaleCheck = item.goldType == GoldType.GOLD_MELTED ||
+                                        com.example.data.model.InvoiceGoldItem.parseGoldType(invItem.goldType, invItem.title) == GoldType.GOLD_MELTED
+                                    if (!item.isStandardCoinItem() && !isMeltedSaleCheck) {
+                                        val isParsianSale = item.goldType == GoldType.COIN && !item.isStandardCoinItem()
+                                        val chunkGrossTarget = if (itemSerials.size > 1) perUnitGross * chunkCount else item.grossWeight
+                                        val isLegacyIngot = item.goldType == GoldType.GOLD_INGOT && invItem.quantity > 1 &&
+                                            com.example.ui.components.IngotWeightOption.ALL_OPTIONS.any { kotlin.math.abs(it.weightGrams - invItem.weight) < 0.001 } &&
+                                            kotlin.math.abs(invItem.weight - resolveIngotUnitWeight(invItem)) < 0.001
+                                        val isLegacyParsian = isParsianSale && invItem.quantity > 1 &&
+                                            com.example.ui.components.ParsianWeightOption.ALL_OPTIONS.any { kotlin.math.abs(it.weightGrams - invItem.weight) < 0.001 } &&
+                                            kotlin.math.abs(invItem.weight - resolveParsianUnitWeight(invItem)) < 0.001
+
+                                        if (!isLegacyIngot && !isLegacyParsian) {
+                                            val plannedDeductGross = when {
+                                                item.goldType == GoldType.GOLD_INGOT -> if (chunkGrossTarget > 0.0) chunkGrossTarget else resolveIngotUnitWeight(invItem) * chunkCount
+                                                isParsianSale -> if (chunkGrossTarget > 0.0) chunkGrossTarget else resolveParsianUnitWeight(invItem) * chunkCount
+                                                else -> chunkGrossTarget
+                                            }
+                                            val nextPlannedWt = (plannedWeightByInvId[invItem.id] ?: 0.0) + plannedDeductGross
+                                            if (nextPlannedWt > invItem.weight + 0.001) {
+                                                val availWt = (invItem.weight - (plannedWeightByInvId[invItem.id] ?: 0.0)).coerceAtLeast(0.0)
+                                                throw InvoiceValidationAbortException("⚠️ وزن درخواستی برای «${invItem.title}» بیش از موجودی انبار (${PersianFormatters.formatWeight(availWt)} گرم) است.")
+                                            }
+                                            plannedWeightByInvId[invItem.id] = nextPlannedWt
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+            // ثبت یا یافتن شناسه یکتای مشتری (customerId) پیش از ذخیره فاکتور تا با ویرایش موبایل ارتباط قطع نشود
+            val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customerPhone.trim())
+            val cleanName = customerName.trim()
+            var resolvedCustomerId = selectedGoldCredits.firstOrNull { it.customerId > 0L }?.customerId
+                ?: usedTomanCredits.firstOrNull { it.customerId > 0L }?.customerId
+                ?: appliedCredit?.customerId?.takeIf { it > 0L }
+                ?: 0L
+            val isSellInvoice = state.invoiceMode != InvoiceMode.BUY
+            if (cleanPhone.isNotBlank() && cleanPhone.any { it.isDigit() }) {
+                val allCust = customerDao.getAllCustomersList()
+                val existing = allCust.firstOrNull { PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == cleanPhone }
+                    ?: customerDao.getCustomerByPhone(cleanPhone)
+                if (existing != null) {
+                    val updatedBankAccountsJson = if (customerBankAccount != null) {
+                        val currentAccounts = com.example.data.model.CustomerBankAccount.parseList(existing.bankAccountsJson).toMutableList()
+                        val existingIdx = currentAccounts.indexOfFirst {
+                            (it.id.isNotBlank() && it.id == customerBankAccount.id) ||
+                            (it.cardNumber.isNotBlank() && it.cardNumber == customerBankAccount.cardNumber) ||
+                            (it.accountNumber.isNotBlank() && it.accountNumber == customerBankAccount.accountNumber) ||
+                            (it.shabaNumber.isNotBlank() && it.shabaNumber == customerBankAccount.shabaNumber)
+                        }
+                        if (existingIdx >= 0) {
+                            currentAccounts[existingIdx] = customerBankAccount
+                        } else {
+                            currentAccounts.add(customerBankAccount)
+                        }
+                        com.example.data.model.CustomerBankAccount.toJsonArray(currentAccounts)
+                    } else {
+                        existing.bankAccountsJson
+                    }
+
+                    customerDao.updateCustomer(
+                        existing.copy(
+                            name = if (cleanName.isNotBlank()) cleanName else existing.name,
+                            phone = cleanPhone,
+                            totalPurchasesCount = if (isSellInvoice) existing.totalPurchasesCount + 1 else existing.totalPurchasesCount,
+                            totalPurchasesAmount = if (isSellInvoice) existing.totalPurchasesAmount + finalPrice else existing.totalPurchasesAmount,
+                            bankAccountsJson = updatedBankAccountsJson
+                        )
+                    )
+                    resolvedCustomerId = existing.id
+                } else {
+                    val initialBankAccountsJson = if (customerBankAccount != null) {
+                        com.example.data.model.CustomerBankAccount.toJsonArray(listOf(customerBankAccount))
+                    } else {
+                        ""
+                    }
+
+                    resolvedCustomerId = customerDao.insertCustomer(
+                        com.example.data.db.CustomerEntity(
+                            name = cleanName.ifBlank { if (state.invoiceMode == InvoiceMode.BUY) "فروشنده محترم" else "مشتری محترم" },
+                            phone = cleanPhone,
+                            totalPurchasesCount = if (isSellInvoice) 1 else 0,
+                            totalPurchasesAmount = if (isSellInvoice) finalPrice else 0L,
+                            bankAccountsJson = initialBankAccountsJson
+                        )
+                    )
+                }
+            } else if (resolvedCustomerId == 0L && cleanName.isNotBlank()) {
+                val matchedByName = customerDao.getAllCustomersList().firstOrNull {
+                    it.name.trim().equals(cleanName, ignoreCase = true)
+                }
+                if (matchedByName != null) {
+                    resolvedCustomerId = matchedByName.id
+                }
+            }
+
+            val invoiceWithCustomer = invoice.copy(customerId = resolvedCustomerId)
+            val id = salesInvoiceDao.insertInvoice(invoiceWithCustomer)
+            val savedInvoice = invoiceWithCustomer.copy(id = id)
+
+            if (hasCreditApplied) {
+                if (isMultiCreditFlow) {
+                    // ۱. مصرف کامل اعتبارهای طلایی انتخاب‌شده
+                    for (goldCredit in selectedGoldCredits) {
+                        val freshGoldCredit = customerCreditDao.getCreditById(goldCredit.id)
+                            ?: throw InvoiceValidationAbortException("⛔ اعتبار طلایی انتخاب‌شده در سیستم یافت نشد.")
+                        if (freshGoldCredit.status != com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE) {
+                            throw InvoiceValidationAbortException("⛔ اعتبار طلایی انتخاب‌شده قبلاً مصرف یا لغو شده است.")
+                        }
+                        val crReval = goldCreditRevaluations[freshGoldCredit.id]
+                            ?: com.example.data.util.CustomerCreditCalculator.evaluateActiveCreditValue(
+                                credit = freshGoldCredit,
+                                today18kPrice = todayGoldPriceUsedForCredit,
+                                marketItems = state.marketItems
+                            )
+                        val auditLine = buildString {
+                            append("تسویه در فاکتور $invoiceNumber ($shamsiDate): ارزش روز ${PersianFormatters.formatCurrency(crReval)} ت")
+                            if (effectiveSurplusToFixed > 0L) {
+                                append(" | مازاد تبدیل‌شده به اعتبار ثابت تومانی: ${PersianFormatters.formatCurrency(effectiveSurplusToFixed)} ت")
+                            } else if (effectiveSurplusCashRefund > 0L) {
+                                append(" | مازاد عودت‌داده‌شده: ${PersianFormatters.formatCurrency(effectiveSurplusCashRefund)} ت")
+                            }
+                        }
+                        val updatedNotes = if (freshGoldCredit.notes.isBlank()) auditLine else "${freshGoldCredit.notes}\n$auditLine"
+                        customerCreditDao.updateCredit(
+                            freshGoldCredit.copy(
+                                status = com.example.data.db.CustomerCreditEntity.STATUS_CONSUMED,
+                                consumedInvoiceId = id,
+                                consumedInvoiceNumber = invoiceNumber,
+                                consumedTimestamp = savedInvoice.timestamp,
+                                consumedDateShamsi = shamsiDate,
+                                todayGoldPrice18kUsed = todayGoldPriceUsedForCredit,
+                                revaluedCreditAmount = crReval,
+                                newInvoiceFinalPrice = finalPrice,
+                                settlementDirection = creditSettlementDirection,
+                                netDifferenceAmount = creditNetDifference,
+                                refundToCustomerMethod = when {
+                                    effectiveSurplusCashRefund > 0L -> creditSurplusRefundMethod
+                                    effectiveSurplusToFixed > 0L -> "FIXED_TOMAN_CREDIT"
+                                    else -> ""
+                                },
+                                refundToCustomerInfo = if (effectiveSurplusCashRefund > 0L) creditSurplusRefundInfo.trim() else "",
+                                notes = updatedNotes
+                            )
+                        )
+                    }
+
+                    // ۲. کسر دقیق و مرحله‌به‌مرحله (FIFO) از اعتبارهای ثابت تومانی بدون ایجاد ردیف تکراری
+                    if (actualTomanDeducted > 0L && usedTomanCredits.isNotEmpty()) {
+                        var remainToDeduct = actualTomanDeducted
+                        val fifoCredits = usedTomanCredits.sortedWith(compareBy<com.example.data.db.CustomerCreditEntity> { it.createdAt }.thenBy { it.id })
+                        for (tomanCr in fifoCredits) {
+                            if (remainToDeduct <= 0L) break
+                            val freshCr = customerCreditDao.getCreditById(tomanCr.id) ?: tomanCr
+                            if (freshCr.status != com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE) continue
+                            val avail = (freshCr.originalAmount - freshCr.usedAmount).coerceAtLeast(0L)
+                            if (avail <= 0L) continue
+
+                            val deductHere = minOf(avail, remainToDeduct)
+                            val newUsed = (freshCr.usedAmount + deductHere).coerceAtMost(freshCr.originalAmount)
+                            val newRemaining = (freshCr.originalAmount - newUsed).coerceAtLeast(0L)
+                            val usageNote = "فاکتور $invoiceNumber ($shamsiDate): کسر ${PersianFormatters.formatCurrency(deductHere)} ت | مانده: ${PersianFormatters.formatCurrency(newRemaining)} ت"
+                            val updatedNotes = if (freshCr.notes.isBlank()) usageNote else "${freshCr.notes}\n$usageNote"
+
+                            if (newRemaining == 0L) {
+                                customerCreditDao.updateCredit(
+                                    freshCr.copy(
+                                        usedAmount = freshCr.originalAmount,
+                                        status = com.example.data.db.CustomerCreditEntity.STATUS_CONSUMED,
+                                        consumedInvoiceId = id,
+                                        consumedInvoiceNumber = invoiceNumber,
+                                        consumedTimestamp = savedInvoice.timestamp,
+                                        consumedDateShamsi = shamsiDate,
+                                        todayGoldPrice18kUsed = 0L,
+                                        revaluedCreditAmount = freshCr.originalAmount,
+                                        newInvoiceFinalPrice = finalPrice,
+                                        settlementDirection = if (finalPrice > actualTomanDeducted) com.example.data.db.CustomerCreditEntity.DIRECTION_CUSTOMER_PAYS else com.example.data.db.CustomerCreditEntity.DIRECTION_EXACT_ZERO,
+                                        netDifferenceAmount = kotlin.math.abs(finalPrice - effectiveAppliedCredit),
+                                        notes = updatedNotes
+                                    )
+                                )
+                            } else {
+                                customerCreditDao.updateCredit(
+                                    freshCr.copy(
+                                        usedAmount = newUsed,
+                                        notes = updatedNotes
+                                    )
+                                )
+                            }
+                            remainToDeduct -= deductHere
+                        }
+                        if (remainToDeduct > 0L) {
+                            throw InvoiceValidationAbortException("⛔ مانده اعتبار ثابت تومانی کافی نیست یا در عملیات دیگری مصرف شده است.")
+                        }
+                    }
+
+                    // ۳. در صورت مازاد اعتبار طلایی و انتخاب ثبت در اعتبار تومانی، ثبت دقیقاً یک اعتبار تومانی جدید برای مابه‌التفاوت
+                    if (effectiveSurplusToFixed > 0L) {
+                        val cleanSurplus = effectiveSurplusToFixed
+                        val refCustId = resolvedCustomerId.takeIf { it > 0L }
+                            ?: selectedGoldCredits.firstOrNull { it.customerId > 0L }?.customerId
+                            ?: 0L
+                        val surplusNote = "مازاد اعتبار طلایی در فاکتور $invoiceNumber (ارزش کل اعتبار طلایی: ${PersianFormatters.formatCurrency(effectiveGoldTotalValue)} ت | مبلغ فاکتور: ${PersianFormatters.formatCurrency(finalPrice)} ت)"
+                        customerCreditDao.insertCredit(
+                            com.example.data.db.CustomerCreditEntity(
+                                customerId = refCustId,
+                                customerName = savedInvoice.customerName,
+                                customerPhone = savedInvoice.customerPhone,
+                                sourceInvoiceId = id,
+                                sourceInvoiceNumber = invoiceNumber,
+                                sourceDateShamsi = shamsiDate,
+                                sourceTimestamp = savedInvoice.timestamp,
+                                returnedItemsJson = "",
+                                originalAmount = cleanSurplus,
+                                usedAmount = 0L,
+                                originalNetWeight = 0.0,
+                                originalPricePerGram = 0L,
+                                notes = surplusNote,
+                                status = com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE,
+                                creditKind = com.example.data.db.CustomerCreditEntity.KIND_FIXED_TOMAN,
+                                originType = com.example.data.db.CustomerCreditEntity.ORIGIN_GOLD_SURPLUS,
+                                manualPaymentMethod = "",
+                                createdAt = savedInvoice.timestamp + 1L
+                            )
+                        )
+                    }
+                } else if (appliedCredit != null) {
+                    val freshSingle = customerCreditDao.getCreditById(appliedCredit.id)
+                        ?: throw InvoiceValidationAbortException("⛔ اعتبار خرید انتخاب‌شده یافت نشد.")
+                    if (freshSingle.status != com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE) {
+                        throw InvoiceValidationAbortException("⛔ اعتبار خرید انتخاب‌شده قبلاً مصرف یا لغو شده است.")
+                    }
+                    customerCreditDao.markCreditConsumed(
+                        creditId = appliedCredit.id,
+                        consumedInvoiceId = id,
+                        consumedInvoiceNumber = invoiceNumber,
+                        consumedTimestamp = savedInvoice.timestamp,
+                        consumedDateShamsi = shamsiDate,
+                        todayGoldPrice18kUsed = todayGoldPriceUsedForCredit,
+                        revaluedCreditAmount = effectiveAppliedCredit,
+                        newInvoiceFinalPrice = finalPrice,
+                        settlementDirection = creditSettlementDirection,
+                        netDifferenceAmount = creditNetDifference,
+                        refundToCustomerMethod = creditSurplusRefundMethod,
+                        refundToCustomerInfo = creditSurplusRefundInfo.trim()
+                    )
+                }
+            }
+
+            // کسر قطعی و همه‌جانبه اقلام از انبار طلا (فقط برای اقلام دارای بارکد؛ اقلام بدون بارکد در انبار جستجو نمی‌شوند)
+            if (itemsToDeduct.isNotEmpty() && state.invoiceMode != InvoiceMode.BUY) {
+                val nowTime = System.currentTimeMillis()
+                for (item in itemsToDeduct) {
+                    val itemSerials = item.resolvedSerialList()
+                    val primaryBarcode = item.barcode.trim().ifBlank { itemSerials.firstOrNull().orEmpty() }
+                    if (primaryBarcode.isBlank()) {
+                        continue
+                    }
+
+                    // گروه‌بندی سریال‌های یک ردیف (حتی اگر از پارت‌های هم‌مشخصات باشند) بر اساس شناسه پارت در انبار
+                    val deductionChunks: List<Pair<com.example.data.db.GoldItemEntity?, List<String>>> = if (itemSerials.size > 1) {
+                        val grouped = linkedMapOf<Long, Pair<com.example.data.db.GoldItemEntity, MutableList<String>>>()
+                        val unresolvedSerials = mutableListOf<String>()
+                        for (ser in itemSerials) {
+                            val resolvedInv = resolveInventoryItemByBarcodeOrSerial(ser)
+                            if (resolvedInv != null) {
+                                val entry = grouped.getOrPut(resolvedInv.id) { resolvedInv to mutableListOf() }
+                                entry.second.add(ser)
+                            } else {
+                                unresolvedSerials.add(ser)
+                            }
+                        }
+                        buildList {
+                            grouped.values.forEach { (entity, list) -> add(entity to list.toList()) }
+                            if (unresolvedSerials.isNotEmpty()) add(null to unresolvedSerials.toList())
+                        }
+                    } else {
+                        val singleInv = resolveInventoryItemByBarcodeOrSerial(primaryBarcode)
+                        listOf(singleInv to itemSerials.ifEmpty { listOf(primaryBarcode) })
+                    }
+
+                    val totalItemCount = item.count.coerceAtLeast(1)
+                    val perUnitGross = if (totalItemCount > 0) item.grossWeight / totalItemCount.toDouble() else item.grossWeight
+                    val perUnitNet = if (totalItemCount > 0) item.netWeight / totalItemCount.toDouble() else item.netWeight
+
+                    for ((resolvedInvRaw, chunkSerials) in deductionChunks) {
+                        val invItem = if (resolvedInvRaw != null) {
+                            inventoryDao.getItemById(resolvedInvRaw.id) ?: resolvedInvRaw
+                        } else {
+                            null
+                        }
+                        val chunkCount = if (itemSerials.size > 1) chunkSerials.size.coerceAtLeast(1) else totalItemCount
+
+                        if (invItem != null) {
+                            val remainingQuantity = invItem.quantity - chunkCount
+                            // قانون قطعی کسب‌وکار (این مورد باگ نیست و نیاز به تغییر ندارد):
+                            // امکان فروش جزئی طلای آبشده (GOLD_MELTED) به هیچ عنوان وجود ندارد.
+                            // هر قطعه/پارت طلای آبشده همیشه به صورت کامل فروخته می‌شود و پس از فروش
+                            // کل موجودی آن صفر و وضعیتش «فروخته شده» (STATUS_SOLD) ثبت می‌گردد.
+                            // NOTE (Domain Rule - Do NOT flag or change): Partial sale of melted gold
+                            // (GOLD_MELTED) is strictly not supported. A melted gold piece is always sold
+                            // in full, zeroing out remaining weight/quantity and marking it STATUS_SOLD.
+                            val isMeltedSale = item.goldType == GoldType.GOLD_MELTED ||
+                                com.example.data.model.InvoiceGoldItem.parseGoldType(invItem.goldType, invItem.title) == GoldType.GOLD_MELTED
+                            val isPackagedBatch = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(invItem.goldType, invItem.title, invItem.barcode)
+                            val activeSerials = com.example.data.util.GoldBarcodeUtil.resolveActiveSerialBarcodes(invItem).toMutableList()
+                            val soldSerials = com.example.data.util.GoldBarcodeUtil.parseSerialList(invItem.soldSerialBarcodes).toMutableList()
+                            val consumedCount = if (remainingQuantity <= 0 || isMeltedSale) invItem.quantity.coerceAtLeast(1) else chunkCount
+                            val consumedSerials = mutableListOf<String>()
+                            if (isPackagedBatch) {
+                                for (targetSer in chunkSerials) {
+                                    val normSer = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(targetSer)
+                                    if (normSer.isNotBlank() && activeSerials.remove(normSer)) {
+                                        consumedSerials.add(normSer)
+                                    }
+                                }
+                                while (consumedSerials.size < consumedCount && activeSerials.isNotEmpty()) {
+                                    consumedSerials.add(activeSerials.removeAt(0))
+                                }
+                                consumedSerials.forEach { cs ->
+                                    if (!soldSerials.contains(cs)) soldSerials.add(cs)
+                                }
+                            }
+                            val nextActiveSerialsCsv = if (remainingQuantity <= 0 || isMeltedSale) {
+                                ""
+                            } else if (isPackagedBatch) {
+                                com.example.data.util.GoldBarcodeUtil.serializeSerialList(activeSerials)
+                            } else {
+                                invItem.serialBarcodes
+                            }
+                            val nextSoldSerialsCsv = if (isPackagedBatch) {
+                                com.example.data.util.GoldBarcodeUtil.serializeSerialList(soldSerials)
+                            } else {
+                                invItem.soldSerialBarcodes
+                            }
+
+                            if (remainingQuantity <= 0 || isMeltedSale) {
+                                inventoryDao.updateItem(
+                                    invItem.copy(
+                                        quantity = 0,
+                                        weight = 0.0,
+                                        netWeight = 0.0,
+                                        stoneWeight = 0.0,
+                                        status = com.example.data.db.GoldItemEntity.STATUS_SOLD,
+                                        soldInvoiceNumber = savedInvoice.invoiceNumber,
+                                        soldTimestamp = nowTime,
+                                        serialBarcodes = nextActiveSerialsCsv,
+                                        soldSerialBarcodes = nextSoldSerialsCsv
+                                    )
+                                )
+                            } else {
+                                val unitWeightInInv = if (invItem.quantity > 0) invItem.weight / invItem.quantity.toDouble() else 0.0
+                                val unitNetInInv = if (invItem.quantity > 0) invItem.netWeight / invItem.quantity.toDouble() else 0.0
+                                val chunkGrossTarget = if (itemSerials.size > 1) perUnitGross * chunkCount else item.grossWeight
+                                val chunkNetTarget = if (itemSerials.size > 1) perUnitNet * chunkCount else item.netWeight
+                                val chunkStoneTarget = if (itemSerials.size > 1) (item.stoneDeduction / totalItemCount.coerceAtLeast(1).toDouble()) * chunkCount else item.stoneDeduction
+                                val isParsianSale = item.goldType == GoldType.COIN && !item.isStandardCoinItem()
+                                val isLegacyIngotSingleWeight = item.goldType == GoldType.GOLD_INGOT && invItem.quantity > 1 &&
+                                    com.example.ui.components.IngotWeightOption.ALL_OPTIONS.any { kotlin.math.abs(it.weightGrams - invItem.weight) < 0.001 } &&
+                                    kotlin.math.abs(invItem.weight - resolveIngotUnitWeight(invItem)) < 0.001
+                                val isLegacyParsianSingleWeight = isParsianSale && invItem.quantity > 1 &&
+                                    com.example.ui.components.ParsianWeightOption.ALL_OPTIONS.any { kotlin.math.abs(it.weightGrams - invItem.weight) < 0.001 } &&
+                                    kotlin.math.abs(invItem.weight - resolveParsianUnitWeight(invItem)) < 0.001
+                                val isLegacySingleWeight = isLegacyIngotSingleWeight || isLegacyParsianSingleWeight
+
+                                val deductGross = when {
+                                    item.isStandardCoinItem() -> (unitWeightInInv * chunkCount).coerceAtLeast(0.0)
+                                    item.goldType == GoldType.GOLD_INGOT -> {
+                                        val resolvedUnit = resolveIngotUnitWeight(invItem)
+                                        if (isLegacySingleWeight) 0.0
+                                        else if (chunkGrossTarget > 0.0) chunkGrossTarget
+                                        else resolvedUnit * chunkCount
+                                    }
+                                    isParsianSale -> {
+                                        val resolvedUnit = resolveParsianUnitWeight(invItem)
+                                        if (isLegacySingleWeight) 0.0
+                                        else if (chunkGrossTarget > 0.0) chunkGrossTarget
+                                        else resolvedUnit * chunkCount
+                                    }
+                                    else -> chunkGrossTarget
+                                }
+                                val deductNet = when {
+                                    item.isStandardCoinItem() -> (unitNetInInv * chunkCount).coerceAtLeast(0.0)
+                                    item.goldType == GoldType.GOLD_INGOT -> {
+                                        if (isLegacySingleWeight) 0.0
+                                        else if (chunkNetTarget > 0.0) chunkNetTarget
+                                        else deductGross
+                                    }
+                                    isParsianSale -> {
+                                        if (isLegacySingleWeight) 0.0
+                                        else if (chunkNetTarget > 0.0) chunkNetTarget
+                                        else deductGross
+                                    }
+                                    else -> chunkNetTarget
+                                }
+                                val deductStone = if (item.isStandardCoinItem() || isLegacySingleWeight) {
+                                    0.0
+                                } else {
+                                    chunkStoneTarget.coerceAtLeast(0.0)
+                                }
+                                val remainingGrossWeight = (invItem.weight - deductGross).coerceAtLeast(0.0)
+                                val remainingStoneWeight = (invItem.stoneWeight - deductStone)
+                                    .coerceAtLeast(0.0)
+                                    .coerceAtMost(remainingGrossWeight)
+                                val remainingNetWeight = if (item.isStandardCoinItem()) {
+                                    0.0
+                                } else {
+                                    val rawRemNet = (invItem.netWeight - deductNet).coerceAtLeast(0.0)
+                                    if (deductStone > 0.0) {
+                                        minOf(rawRemNet, (remainingGrossWeight - remainingStoneWeight).coerceAtLeast(0.0))
+                                    } else {
+                                        rawRemNet.coerceAtMost(remainingGrossWeight)
+                                    }
+                                }
+                                val isWeightExhaustedNonCoin = !item.isStandardCoinItem() &&
+                                    !isLegacySingleWeight &&
+                                    (remainingGrossWeight <= 0.001 || remainingNetWeight <= 0.001)
+
+                                if (isWeightExhaustedNonCoin) {
+                                    val finalizedSoldSerials = if (isPackagedBatch) {
+                                        com.example.data.util.GoldBarcodeUtil.serializeSerialList(soldSerials + activeSerials)
+                                    } else {
+                                        nextSoldSerialsCsv
+                                    }
+                                    inventoryDao.updateItem(
+                                        invItem.copy(
+                                            quantity = 0,
+                                            weight = 0.0,
+                                            netWeight = 0.0,
+                                            stoneWeight = 0.0,
+                                            status = com.example.data.db.GoldItemEntity.STATUS_SOLD,
+                                            soldInvoiceNumber = savedInvoice.invoiceNumber,
+                                            soldTimestamp = nowTime,
+                                            serialBarcodes = "",
+                                            soldSerialBarcodes = finalizedSoldSerials
+                                        )
+                                    )
+                                } else {
+                                    inventoryDao.updateItem(
+                                        invItem.copy(
+                                            quantity = remainingQuantity,
+                                            weight = remainingGrossWeight,
+                                            stoneWeight = remainingStoneWeight,
+                                            netWeight = remainingNetWeight,
+                                            status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                                            serialBarcodes = nextActiveSerialsCsv,
+                                            soldSerialBarcodes = nextSoldSerialsCsv
+                                        )
+                                    )
+                                }
+                            }
+                        } else {
+                            chunkSerials.forEach { fallbackCode ->
+                                if (fallbackCode.isNotBlank()) {
+                                    inventoryDao.markItemAsSold(
+                                        barcode = fallbackCode,
+                                        invoiceNumber = savedInvoice.invoiceNumber,
+                                        timestamp = nowTime
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+                        savedInvoice
+                    }
+                }
+
+                _uiState.update {
+                    it.copy(
+                        invoiceGoldItems = emptyList(),
+                        scannedBarcode = null,
+                        currentItemImageUri = null,
+                        suppressAutoCreditForPartialReturn = false
+                    )
+                }
+
+                // اگر اقساطی با سررسید است و آلارم فعال است، پس از قطعی شدن تراکنش زمان‌بندی شود
+                if (!actualIsSettled && dueDateShamsi.isNotBlank() && hasDueReminder) {
+                    com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(
+                        getApplication(),
+                        savedInvoice
+                    )
+                }
+
+                val titleMsg = if (state.invoiceMode == InvoiceMode.BUY) "فاکتور خرید" else "فاکتور فروش"
+                _toastEvents.emit("$titleMsg شماره ${savedInvoice.invoiceNumber} با موفقیت ثبت شد")
+                withContext(Dispatchers.Main) {
+                    onComplete?.invoke(savedInvoice)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                _toastEvents.emit(e.userMessage)
+                withContext(Dispatchers.Main) {
+                    onError?.invoke(e.userMessage)
+                }
+            } catch (e: IllegalArgumentException) {
+                val errMsg = "⛔ ${e.message ?: "مقادیر مالی فاکتور نامعتبر است."}"
+                Log.w("GoldCalculatorViewModel", "Invoice transaction aborted by validation: ${e::class.java.simpleName}")
+                _toastEvents.emit(errMsg)
+                withContext(Dispatchers.Main) {
+                    onError?.invoke(errMsg)
+                }
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Failed issuing invoice transaction: ${e::class.java.simpleName}")
+                val errMsg = "خطا در ثبت قطعی فاکتور؛ هیچ تغییری در دیتابیس و انبار ذخیره نشد."
+                _toastEvents.emit(errMsg)
+                withContext(Dispatchers.Main) {
+                    onError?.invoke(errMsg)
+                }
+            } finally {
+                isIssuingInvoiceInFlight.set(false)
+            }
+        }
+
+        return invoice
+    }
+
+    fun setInvoiceMode(mode: InvoiceMode, clearInvoice: Boolean = false) {
+        _uiState.update { current ->
+            val updatedItems = if (clearInvoice) emptyList() else current.invoiceGoldItems
+            val isBuying = mode == InvoiceMode.BUY
+            val isModeSwitching = current.invoiceMode != mode
+            val shouldClearBarcode = isModeSwitching || clearInvoice
+            val unitIngotW = PersianFormatters.parseAmount(current.ingotUnitWeightInput).let { if (it > 0.0) it else 1.0 }
+            val unitParsianW = PersianFormatters.parseAmount(current.parsianUnitWeightInput).let { if (it > 0.0) it else 1.0 }
+            val defaultTypeTitle = when (current.goldType) {
+                GoldType.COIN -> current.selectedCoinType.title
+                GoldType.GOLD_INGOT -> buildIngotTitleWithWeight("شمش طلا", unitIngotW)
+                else -> current.goldType.title
+            }
+            val updatedWeight = if (isModeSwitching) {
+                when (current.goldType) {
+                    GoldType.GOLD_18K,
+                    GoldType.GOLD_24K,
+                    GoldType.GOLD_NO_WAGE,
+                    GoldType.GOLD_MELTED -> ""
+                    GoldType.GOLD_INGOT -> formatCleanDecimal(unitIngotW)
+                    GoldType.COIN -> if (current.selectedCoinType == CoinType.PARSIAN) formatCleanDecimal(unitParsianW) else "1"
+                }
+            } else {
+                current.weightInput
+            }
+            current.copy(
+                invoiceMode = mode,
+                invoiceGoldItems = updatedItems,
+                taxPercentInput = if (isBuying) "0" else current.taxPercentInput,
+                discountAmountInput = if (isBuying) "" else current.discountAmountInput,
+                scannedBarcode = if (shouldClearBarcode) null else current.scannedBarcode,
+                currentItemImageUri = if (shouldClearBarcode) null else current.currentItemImageUri,
+                outOfStockAlertMessage = if (shouldClearBarcode) null else current.outOfStockAlertMessage,
+                invoiceItemTitleInput = if (isModeSwitching) defaultTypeTitle else current.invoiceItemTitleInput,
+                weightInput = updatedWeight,
+                quantityInput = if (isModeSwitching) "1" else current.quantityInput,
+                assayNumberInput = if (shouldClearBarcode) "" else current.assayNumberInput
+            )
+        }
+        calculateNow()
+    }
+
+    private suspend fun saveCustomerBankAccountInTx(
+        customerPhone: String,
+        customerName: String,
+        account: com.example.data.model.CustomerBankAccount,
+        customerId: Long = 0L
+    ) {
+        val trimmedPhone = PersianFormatters.normalizeToEnglishDigits(customerPhone.trim())
+        val trimmedName = customerName.trim()
+        val customerById = if (customerId > 0L) customerDao.getCustomerById(customerId) else null
+        val customer = customerById ?: run {
+            if (trimmedPhone.isBlank() || trimmedPhone.none { it.isDigit() }) {
+                return
+            }
+            val allCust = customerDao.getAllCustomersList()
+            allCust.firstOrNull { PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == trimmedPhone }
+                ?: customerDao.getCustomerByPhone(trimmedPhone)
+        }
+
+        if (customer != null) {
+            val currentAccounts = com.example.data.model.CustomerBankAccount.parseList(customer.bankAccountsJson).toMutableList()
+            val existingIdx = currentAccounts.indexOfFirst {
+                (it.id.isNotBlank() && it.id == account.id) ||
+                (it.cardNumber.isNotBlank() && it.cardNumber == account.cardNumber) ||
+                (it.accountNumber.isNotBlank() && it.accountNumber == account.accountNumber) ||
+                (it.shabaNumber.isNotBlank() && it.shabaNumber == account.shabaNumber)
+            }
+            if (existingIdx >= 0) {
+                currentAccounts[existingIdx] = account
+            } else {
+                currentAccounts.add(account)
+            }
+            customerDao.updateCustomer(customer.copy(bankAccountsJson = com.example.data.model.CustomerBankAccount.toJsonArray(currentAccounts)))
+        } else {
+            val newCustomer = com.example.data.db.CustomerEntity(
+                name = trimmedName.ifBlank { "مشتری محترم" },
+                phone = trimmedPhone,
+                bankAccountsJson = com.example.data.model.CustomerBankAccount.toJsonArray(listOf(account))
+            )
+            customerDao.insertCustomer(newCustomer)
+        }
+    }
+
+    fun saveCustomerBankAccount(
+        customerPhone: String,
+        customerName: String,
+        account: com.example.data.model.CustomerBankAccount,
+        customerId: Long = 0L
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        saveCustomerBankAccountInTx(
+                            customerPhone = customerPhone,
+                            customerName = customerName,
+                            account = account,
+                            customerId = customerId
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Error saving customer bank account: ${e::class.java.simpleName}", e)
+                _toastEvents.emit("خطا در ذخیره حساب بانکی مشتری.")
+            }
+        }
+    }
+
+    fun markSalesInvoiceAsSettled(
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        paymentMethod: String = "POS",
+        bankAccountInfo: String = "",
+        settlementDetailNote: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val todayShamsi = PersianFormatters.getCurrentShamsiDate()
+                val nowTs = System.currentTimeMillis()
+                val (liveInvoice, res) = financialMutex.withLock {
+                    db.withTransaction {
+                        val current = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
+                        val outcome = InvoicePaymentLogic.applyFullSettlement(
+                            invoice = current,
+                            paymentMethod = paymentMethod,
+                            bankAccountInfo = bankAccountInfo,
+                            settlementDetailNote = settlementDetailNote,
+                            todayShamsi = todayShamsi,
+                            nowTs = nowTs
+                        )
+                        if (outcome is InvoiceMutationOutcome.Success) {
+                            salesInvoiceDao.updateInvoice(outcome.updatedInvoice)
+                        }
+                        current to outcome
+                    }
+                }
+                when (res) {
+                    is InvoiceMutationOutcome.Rejected -> {
+                        if (liveInvoice.isSettled) {
+                            com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), liveInvoice.id)
+                        }
+                        _toastEvents.emit(res.message)
+                    }
+                    is InvoiceMutationOutcome.Success -> {
+                        com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), res.updatedInvoice.id)
+                        _toastEvents.emit("فاکتور شماره ${res.updatedInvoice.invoiceNumber} با موفقیت تسویه کامل شد")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Error settling invoice id=${invoice.id}: ${e::class.java.simpleName}", e)
+                _toastEvents.emit("خطا در تسویه کامل فاکتور؛ تغییری ذخیره نشد.")
+            }
+        }
+    }
+
+    /**
+     * ثبت و تسویه مجزای یک قسط از فاکتور اقساطی
+     */
+    fun payInvoiceInstallment(
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        installmentId: String,
+        paymentMethod: String = "POS",
+        bankAccountInfo: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val todayShamsi = PersianFormatters.getCurrentShamsiDate()
+                val nowTs = System.currentTimeMillis()
+                val (liveInvoice, res) = financialMutex.withLock {
+                    db.withTransaction {
+                        val current = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
+                        val outcome = InvoicePaymentLogic.applySingleInstallmentPayment(
+                            invoice = current,
+                            installmentId = installmentId,
+                            paymentMethod = paymentMethod,
+                            bankAccountInfo = bankAccountInfo,
+                            todayShamsi = todayShamsi,
+                            nowTs = nowTs
+                        )
+                        if (outcome is InvoiceMutationOutcome.Success) {
+                            salesInvoiceDao.updateInvoice(outcome.updatedInvoice)
+                        }
+                        current to outcome
+                    }
+                }
+                when (res) {
+                    is InvoiceMutationOutcome.Rejected -> {
+                        if (liveInvoice.isSettled) {
+                            com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), liveInvoice.id)
+                        }
+                        _toastEvents.emit(res.message)
+                    }
+                    is InvoiceMutationOutcome.Success -> {
+                        val updatedInvoice = res.updatedInvoice
+                        val instNumStr = PersianFormatters.toPersianDigits((res.paidInstallmentNumber ?: 0).toString())
+                        if (res.settledNow) {
+                            com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), updatedInvoice.id)
+                            _toastEvents.emit("قسط شماره $instNumStr پرداخت شد و کلیه اقساط فاکتور ${updatedInvoice.invoiceNumber} تسویه گردید.")
+                        } else {
+                            if (updatedInvoice.hasDueReminder && updatedInvoice.dueDateShamsi.isNotBlank()) {
+                                com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(getApplication(), updatedInvoice)
+                            } else {
+                                com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), updatedInvoice.id)
+                            }
+                            _toastEvents.emit("قسط شماره $instNumStr به مبلغ ${PersianFormatters.formatCurrency(res.appliedAmount)} تومان با موفقیت تسویه شد.")
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Error paying installment for invoice id=${invoice.id}: ${e::class.java.simpleName}", e)
+                _toastEvents.emit("خطا در ثبت پرداخت قسط؛ تغییری ذخیره نشد.")
+            }
+        }
+    }
+
+    /**
+     * ویرایش تاریخ‌ها و مبالغ اقساط یک فاکتور
+     */
+    fun updateInvoiceInstallments(
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        updatedInstallments: List<com.example.data.model.InvoiceInstallment>
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = financialMutex.withLock {
+                    db.withTransaction {
+                        val current = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
+                        val outcome = InvoicePaymentLogic.applyUpdatedInstallmentsSchedule(
+                            invoice = current,
+                            updatedInstallments = updatedInstallments
+                        )
+                        if (outcome is InvoiceMutationOutcome.Success) {
+                            salesInvoiceDao.updateInvoice(outcome.updatedInvoice)
+                        }
+                        outcome
+                    }
+                }
+                when (res) {
+                    is InvoiceMutationOutcome.Rejected -> _toastEvents.emit(res.message)
+                    is InvoiceMutationOutcome.Success -> {
+                        val updated = res.updatedInvoice
+                        if (updated.hasDueReminder && !updated.isSettled) {
+                            com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(
+                                getApplication(),
+                                updated
+                            )
+                        } else {
+                            com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(
+                                getApplication(),
+                                updated.id
+                            )
+                        }
+                        _toastEvents.emit("اقساط فاکتور با موفقیت به‌روزرسانی شد")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Error updating installments for invoice id=${invoice.id}: ${e::class.java.simpleName}", e)
+                _toastEvents.emit("خطا در ویرایش اقساط فاکتور؛ تغییری ذخیره نشد.")
+            }
+        }
+    }
+
+    fun addPaymentToSalesInvoice(
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        addedAmount: Long,
+        paymentMethod: String = "POS",
+        bankAccountInfo: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val todayShamsi = PersianFormatters.getCurrentShamsiDate()
+                val nowTs = System.currentTimeMillis()
+                val (liveInvoice, res) = financialMutex.withLock {
+                    db.withTransaction {
+                        val current = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
+                        val outcome = InvoicePaymentLogic.applyAddedPayment(
+                            invoice = current,
+                            addedAmount = addedAmount,
+                            paymentMethod = paymentMethod,
+                            bankAccountInfo = bankAccountInfo,
+                            todayShamsi = todayShamsi,
+                            nowTs = nowTs
+                        )
+                        if (outcome is InvoiceMutationOutcome.Success) {
+                            salesInvoiceDao.updateInvoice(outcome.updatedInvoice)
+                        }
+                        current to outcome
+                    }
+                }
+                when (res) {
+                    is InvoiceMutationOutcome.Rejected -> {
+                        if (liveInvoice.isSettled) {
+                            com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), liveInvoice.id)
+                        }
+                        _toastEvents.emit(res.message)
+                    }
+                    is InvoiceMutationOutcome.Success -> {
+                        val updated = res.updatedInvoice
+                        val methodLabel = when (paymentMethod) {
+                            "DEPOSIT" -> if (bankAccountInfo.isNotBlank()) bankAccountInfo else "واریزی به حساب"
+                            "THIRD_PARTY" -> if (bankAccountInfo.isNotBlank()) bankAccountInfo else "واریز شخص ثالث"
+                            "COMBINED" -> if (bankAccountInfo.isNotBlank()) "ترکیبی ($bankAccountInfo)" else "پرداخت ترکیبی"
+                            "CASH" -> "نقدی"
+                            else -> if (bankAccountInfo.isNotBlank()) bankAccountInfo else "کارتخوان"
+                        }
+                        if (res.settledNow) {
+                            com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), updated.id)
+                            _toastEvents.emit("پرداخت به مبلغ ${PersianFormatters.formatCurrency(res.appliedAmount)} تومان ثبت شد و فاکتور شماره ${updated.invoiceNumber} به طور کامل تسویه گردید.")
+                        } else {
+                            if (updated.hasDueReminder && updated.dueDateShamsi.isNotBlank()) {
+                                com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(getApplication(), updated)
+                            }
+                            _toastEvents.emit("مبلغ ${PersianFormatters.formatCurrency(res.appliedAmount)} تومان ($methodLabel) به واریزی‌های فاکتور افزوده شد.")
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Error adding payment to invoice id=${invoice.id}: ${e::class.java.simpleName}", e)
+                _toastEvents.emit("خطا در ثبت واریزی جدید؛ تغییری ذخیره نشد.")
+            }
+        }
+    }
+
+    fun addSellerBankAccount(bankName: String, accountOwner: String, accountNumber: String) {
+        val app = getApplication<Application>()
+        val newAccount = com.example.data.preferences.SellerBankAccount(
+            bankName = bankName.trim(),
+            accountOwner = accountOwner.trim(),
+            accountNumber = accountNumber.trim()
+        )
+        val updated = com.example.data.preferences.SellerProfilePreferences.getBankAccounts(app).toMutableList().apply { add(newAccount) }
+        com.example.data.preferences.SellerProfilePreferences.saveBankAccounts(app, updated)
+        _uiState.update { it.copy(sellerBankAccounts = updated) }
+        viewModelScope.launch {
+            _toastEvents.emit("حساب بانکی «$bankName» اضافه شد")
+        }
+    }
+
+    fun removeSellerBankAccount(accountId: String) {
+        val app = getApplication<Application>()
+        val updated = com.example.data.preferences.SellerProfilePreferences.getBankAccounts(app).filter { it.id != accountId }
+        com.example.data.preferences.SellerProfilePreferences.saveBankAccounts(app, updated)
+        _uiState.update { it.copy(sellerBankAccounts = updated) }
+        viewModelScope.launch {
+            _toastEvents.emit("حساب بانکی حذف شد")
+        }
+    }
+
+    fun updateSalesInvoiceDueDate(invoice: com.example.data.db.SalesInvoiceEntity, newDueDateShamsi: String, newDueTimestamp: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val updated = financialMutex.withLock {
+                    db.withTransaction {
+                        val liveInvoice = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
+                        if (liveInvoice.isVoided) {
+                            throw InvoiceValidationAbortException("⛔ امکان تغییر سررسید فاکتور باطل‌شده وجود ندارد.")
+                        }
+                        val next = liveInvoice.copy(
+                            dueDateShamsi = newDueDateShamsi,
+                            dueTimestamp = newDueTimestamp
+                        )
+                        salesInvoiceDao.updateInvoice(next)
+                        next
+                    }
+                }
+                if (updated.hasDueReminder && !updated.isSettled) {
+                    com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(
+                        getApplication(),
+                        updated
+                    )
+                } else {
+                    com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(
+                        getApplication(),
+                        updated.id
+                    )
+                }
+                _toastEvents.emit("تاریخ سررسید فاکتور به $newDueDateShamsi تغییر یافت")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                _toastEvents.emit(e.userMessage)
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Error updating invoice due date id=${invoice.id}: ${e::class.java.simpleName}", e)
+                _toastEvents.emit("خطا در تغییر سررسید فاکتور.")
+            }
+        }
+    }
+
+    fun toggleSalesInvoiceReminder(invoice: com.example.data.db.SalesInvoiceEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val updated = financialMutex.withLock {
+                    db.withTransaction {
+                        val liveInvoice = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
+                        if (liveInvoice.isVoided) {
+                            throw InvoiceValidationAbortException("⛔ امکان فعال‌سازی یادآور برای فاکتور باطل‌شده وجود ندارد.")
+                        }
+                        val newReminder = !liveInvoice.hasDueReminder
+                        salesInvoiceDao.updateDueReminder(liveInvoice.id, newReminder)
+                        liveInvoice.copy(hasDueReminder = newReminder)
+                    }
+                }
+                if (updated.hasDueReminder && !updated.isSettled) {
+                    com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(
+                        getApplication(),
+                        updated
+                    )
+                    _toastEvents.emit("یادآور سررسید فعال شد (۱ روز قبل و روز سررسید)")
+                } else {
+                    com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), updated.id)
+                    _toastEvents.emit("یادآور سررسید غیرفعال شد")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), invoice.id)
+                _toastEvents.emit(e.userMessage)
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Error toggling invoice reminder id=${invoice.id}: ${e::class.java.simpleName}", e)
+                _toastEvents.emit("خطا در تغییر وضعیت یادآور فاکتور.")
+            }
+        }
+    }
+
+    fun deleteSalesInvoice(invoice: com.example.data.db.SalesInvoiceEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val deletedId = financialMutex.withLock {
+                    db.withTransaction {
+                        val liveInvoice = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
+                        val allCredits = customerCreditDao.getAllCreditsList()
+                        val blockReason = InvoicePaymentLogic.getVoidedInvoiceDeleteBlockReason(
+                            invoice = liveInvoice,
+                            allCredits = allCredits
+                        )
+                        if (blockReason != null) {
+                            throw InvoiceValidationAbortException("⛔ $blockReason")
+                        }
+                        salesInvoiceDao.deleteInvoice(liveInvoice)
+                        liveInvoice.id
+                    }
+                }
+                com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), deletedId)
+                _toastEvents.emit("فاکتور حذف شد")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                _toastEvents.emit(e.userMessage)
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Error deleting invoice id=${invoice.id}: ${e::class.java.simpleName}", e)
+                _toastEvents.emit("خطا در حذف فاکتور؛ تغییری ذخیره نشد.")
+            }
+        }
+    }
+
+    /**
+     * ابطال فاکتور، انتقال اقلام مرجوعی به انبار مرجوعی، صدور خودکار فاکتور جایگزین تمیز برای اقلام باقی‌مانده
+     * و تعیین تکلیف مالی (ثبت اعتبار خرید یا استرداد وجه)
+     */
+    fun voidAndReturnSalesInvoice(
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        returnedItems: List<com.example.data.model.InvoiceGoldItem>,
+        voidReason: String,
+        refundReceipt: com.example.data.model.RefundReceipt?,
+        scenario: com.example.ui.components.ReturnDispositionScenario = com.example.ui.components.ReturnDispositionScenario.REFUND_MONEY,
+        creditNotes: String = "",
+        onReplacementInvoiceCreated: ((com.example.data.db.SalesInvoiceEntity) -> Unit)? = null
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                // اعتبارسنجی اولیه ورودی‌ها قبل از ورود به تراکنش دیتابیس
+                if (refundReceipt != null) {
+                    com.example.data.util.InvoicePaymentLogic.validateNonNegative(
+                        refundReceipt.refundAmount,
+                        "مبلغ استرداد"
+                    )
+                }
+                returnedItems.forEachIndexed { idx, item ->
+                    if (!item.grossWeight.isFinite() || item.grossWeight < 0.0 ||
+                        !item.stoneDeduction.isFinite() || item.stoneDeduction < 0.0 ||
+                        !item.netWeight.isFinite() || item.netWeight < 0.0
+                    ) {
+                        throw IllegalArgumentException("وزن قلم مرجوعی شماره ${idx + 1} نامعتبر است.")
+                    }
+                    com.example.data.util.InvoicePaymentLogic.validateNonNegative(
+                        item.pricePerGram,
+                        "نرخ گرم قلم مرجوعی شماره ${idx + 1}"
+                    )
+                    com.example.data.util.InvoicePaymentLogic.validateNonNegative(
+                        item.finalPrice,
+                        "مبلغ قلم مرجوعی شماره ${idx + 1}"
+                    )
+                }
+
+                var committedLiveInvoiceId = 0L
+                var committedReplacementInvoice: com.example.data.db.SalesInvoiceEntity? = null
+                var committedToastMessage = ""
+
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val liveInvoice = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
+                        if (liveInvoice.isVoided) {
+                            throw InvoiceValidationAbortException("این فاکتور قبلاً ابطال و تعیین تکلیف شده است.")
+                        }
+                        if (liveInvoice.invoiceType.equals("BUY", ignoreCase = true)) {
+                            throw InvoiceValidationAbortException("⛔ عملیات ابطال و مرجوعی فقط برای فاکتورهای فروش مجاز است؛ برای حذف فاکتور خرید از گزینه «حذف فاکتور» استفاده کنید.")
+                        }
+
+                        val invoiceSnap = com.example.data.util.InvoicePaymentLogic.computeInvoiceBalanceSnapshot(liveInvoice)
+                        val validatedFinalPrice = invoiceSnap.finalPrice
+                        val effectivePaidOnInvoice = invoiceSnap.paidAmount
+                        val isFullySettledInvoice = invoiceSnap.isSettled
+
+                        val nowTs = System.currentTimeMillis()
+                        val currentDateShamsi = com.example.ui.components.PersianFormatters.getCurrentShamsiDate()
+
+                        val originalParsedItems = com.example.data.model.InvoiceGoldItem.listFromJsonStrict(liveInvoice.itemsJson)
+                        val remainingItems = if (originalParsedItems.isNotEmpty() && returnedItems.isNotEmpty()) {
+                            com.example.data.model.InvoiceGoldItem.computeRemainingItemsAfterReturn(originalParsedItems, returnedItems)
+                        } else {
+                            emptyList()
+                        }
+                        val isFullReturn = originalParsedItems.isEmpty() || remainingItems.isEmpty()
+                        val repFinalPriceRaw = if (isFullReturn) 0L else {
+                            com.example.data.util.InvoicePaymentLogic.validateNonNegative(
+                                remainingItems.sumOf { it.finalPrice },
+                                "مبلغ اقلام باقی‌مانده"
+                            )
+                        }
+                        val returnedTotalAmount = if (isFullReturn) {
+                            validatedFinalPrice
+                        } else {
+                            (validatedFinalPrice - repFinalPriceRaw).coerceAtLeast(0L).let { diff ->
+                                if (diff > 0L) diff else returnedItems.sumOf { it.finalPrice }
+                            }
+                        }
+                        val netRefundableOrCreditable = if (isFullySettledInvoice) {
+                            returnedTotalAmount
+                        } else {
+                            (effectivePaidOnInvoice - repFinalPriceRaw).coerceAtLeast(0L)
+                        }
+                        val debtOffsetAmount = if (isFullySettledInvoice) {
+                            0L
+                        } else {
+                            (returnedTotalAmount - netRefundableOrCreditable).coerceAtLeast(0L)
+                        }
+                        val isPureDebtOffset = !isFullySettledInvoice && netRefundableOrCreditable <= com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE
+
+                        val returnedNetWeight = MoneyMath.sumWeights(
+                            returnedItems.map {
+                                if (it.netWeight > 0.0) it.netWeight else MoneyMath.subtractWeights(it.grossWeight, it.stoneDeduction)
+                            }
+                        )
+                        val returnedWeightedPricePerGram = if (returnedNetWeight > 0.0) {
+                            val weightedSumBd = returnedItems.fold(BigDecimal.ZERO) { acc, it ->
+                                val w = if (it.netWeight > 0.0) it.netWeight else MoneyMath.subtractWeights(it.grossWeight, it.stoneDeduction)
+                                acc.add(MoneyMath.bd(it.pricePerGram).multiply(MoneyMath.bdStrict(w, "وزن قلم مرجوعی"), MoneyMath.MATH_CONTEXT))
+                            }
+                            MoneyMath.toToman(weightedSumBd.divide(MoneyMath.bdStrict(returnedNetWeight, "جمع وزن مرجوعی"), MoneyMath.DIVISION_SCALE, MoneyMath.ROUNDING_MODE))
+                        } else {
+                            returnedItems.firstOrNull()?.pricePerGram ?: liveInvoice.pricePerGram
+                        }
+
+                        val returnedJson = com.example.data.model.InvoiceGoldItem.listToJson(returnedItems)
+
+                        val effectiveReceipt: com.example.data.model.RefundReceipt? = when {
+                            isPureDebtOffset -> {
+                                val offsetNotes = buildString {
+                                    if (voidReason.isNotBlank()) append(voidReason.trim())
+                                    if (isNotEmpty()) append(" | ")
+                                    append("تهاتر با مانده بدهی فاکتور (${com.example.ui.components.PersianFormatters.formatCurrency(debtOffsetAmount)} تومان)")
+                                }
+                                com.example.data.model.RefundReceipt(
+                                    invoiceNumber = liveInvoice.invoiceNumber,
+                                    customerName = liveInvoice.customerName,
+                                    customerPhone = liveInvoice.customerPhone,
+                                    refundAmount = 0L,
+                                    refundMethod = com.example.data.model.RefundReceipt.METHOD_DEBT_OFFSET,
+                                    dateShamsi = currentDateShamsi,
+                                    timestamp = nowTs,
+                                    returnedItems = returnedItems,
+                                    notes = offsetNotes,
+                                    creditRefundAmount = 0L,
+                                    debtOffsetAmount = debtOffsetAmount
+                                )
+                            }
+                            scenario == com.example.ui.components.ReturnDispositionScenario.REGISTER_STORE_CREDIT -> {
+                                val creditAmountToRegister = if (isFullySettledInvoice) {
+                                    returnedTotalAmount
+                                } else {
+                                    netRefundableOrCreditable
+                                }
+                                val combinedNotes = buildString {
+                                    if (voidReason.isNotBlank()) append(voidReason.trim())
+                                    if (debtOffsetAmount > com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE) {
+                                        if (isNotEmpty()) append(" | ")
+                                        append("کسر بدهی فاکتور: ${com.example.ui.components.PersianFormatters.formatCurrency(debtOffsetAmount)} تومان")
+                                    }
+                                    if (creditNotes.isNotBlank()) {
+                                        if (isNotEmpty()) append(" | ")
+                                        append(creditNotes.trim())
+                                    }
+                                }
+                                com.example.data.model.RefundReceipt(
+                                    invoiceNumber = liveInvoice.invoiceNumber,
+                                    customerName = liveInvoice.customerName,
+                                    customerPhone = liveInvoice.customerPhone,
+                                    refundAmount = creditAmountToRegister,
+                                    refundMethod = com.example.data.model.RefundReceipt.METHOD_STORE_CREDIT,
+                                    dateShamsi = currentDateShamsi,
+                                    timestamp = nowTs,
+                                    returnedItems = returnedItems,
+                                    notes = combinedNotes,
+                                    creditRefundAmount = creditAmountToRegister,
+                                    debtOffsetAmount = debtOffsetAmount
+                                )
+                            }
+                            else -> {
+                                if (refundReceipt != null && refundReceipt.refundAmount > netRefundableOrCreditable + com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE) {
+                                    throw IllegalArgumentException(
+                                        "مبلغ استرداد (${com.example.ui.components.PersianFormatters.formatCurrency(refundReceipt.refundAmount)} ت) نمی‌تواند بیشتر از مبلغ قابل استرداد (${com.example.ui.components.PersianFormatters.formatCurrency(netRefundableOrCreditable)} ت) باشد."
+                                    )
+                                }
+                                val cleanRefundCash = (refundReceipt?.refundAmount ?: netRefundableOrCreditable).coerceIn(0L, netRefundableOrCreditable)
+                                val baseReceipt = refundReceipt?.copy(refundAmount = cleanRefundCash)
+                                    ?: com.example.data.model.RefundReceipt(
+                                        invoiceNumber = liveInvoice.invoiceNumber,
+                                        customerName = liveInvoice.customerName,
+                                        customerPhone = liveInvoice.customerPhone,
+                                        refundAmount = cleanRefundCash,
+                                        refundMethod = if (cleanRefundCash <= com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE) {
+                                            com.example.data.model.RefundReceipt.METHOD_DEBT_OFFSET
+                                        } else {
+                                            "CASH"
+                                        },
+                                        dateShamsi = currentDateShamsi,
+                                        timestamp = nowTs,
+                                        returnedItems = returnedItems,
+                                        notes = voidReason.trim()
+                                    )
+                                baseReceipt.copy(debtOffsetAmount = debtOffsetAmount)
+                            }
+                        }
+
+                        var savedReplacementInvoice: com.example.data.db.SalesInvoiceEntity? = null
+                        var replacementNumber = ""
+                        if (!isFullReturn) {
+                            val existingNumbers = salesInvoiceDao.getAllInvoicesList().map { it.invoiceNumber }.toSet()
+                            replacementNumber = "INV-${nowTs % 100000}-${(1000..9999).random()}"
+                            while (replacementNumber == liveInvoice.invoiceNumber || replacementNumber in existingNumbers) {
+                                replacementNumber = "INV-${nowTs % 100000}-${(1000..9999).random()}"
+                            }
+
+                            val indexedRemaining = remainingItems.mapIndexed { idx, itm ->
+                                itm.copy(
+                                    id = "${itm.id.substringBefore("_rep_").ifBlank { "item" }}_rep_$idx",
+                                    rowIndex = idx
+                                )
+                            }
+                            val repFinalPrice = indexedRemaining.sumOf { it.finalPrice }
+                            val repGrossWeight = MoneyMath.sumWeights(indexedRemaining.map { it.grossWeight })
+                            val repStoneDeduction = MoneyMath.sumWeights(indexedRemaining.map { it.stoneDeduction })
+                            val repNetGoldWeight = MoneyMath.sumWeights(indexedRemaining.map { it.netWeight })
+                            val repWageAmount = indexedRemaining.sumOf { it.wageAmount }
+                            val repProfitAmount = indexedRemaining.sumOf { it.profitAmount }
+                            val repTaxAmount = indexedRemaining.sumOf { it.taxAmount }
+                            val repAccessoriesPrice = indexedRemaining.sumOf { it.accessoriesPrice }
+                            val repDiscountAmount = indexedRemaining.sumOf { it.discountAmount }
+                            val repTitle = when {
+                                indexedRemaining.size > 1 -> {
+                                    val names = indexedRemaining.take(2).joinToString(" + ") { it.title }
+                                    val suffix = if (indexedRemaining.size > 2) " و..." else ""
+                                    "${indexedRemaining.size} قلم طلا ($names$suffix)"
+                                }
+                                indexedRemaining.size == 1 -> indexedRemaining.first().title.trim().ifBlank { "مصنوع طلا" }
+                                else -> liveInvoice.itemTitle
+                            }
+                            val repGoldType = if (indexedRemaining.all { it.goldType == indexedRemaining[0].goldType }) {
+                                indexedRemaining[0].goldType.name
+                            } else {
+                                "MULTI"
+                            }
+                            val repLeadItem = indexedRemaining.first()
+                            val settledBackToCustomer = when {
+                                isPureDebtOffset -> 0L
+                                scenario == com.example.ui.components.ReturnDispositionScenario.REFUND_MONEY ->
+                                    (effectiveReceipt?.refundAmount ?: 0L).coerceIn(0L, netRefundableOrCreditable)
+                                scenario == com.example.ui.components.ReturnDispositionScenario.REGISTER_STORE_CREDIT ->
+                                    netRefundableOrCreditable.coerceAtLeast(0L)
+                                else -> 0L
+                            }
+                            val netPaidRemaining = (effectivePaidOnInvoice - settledBackToCustomer).coerceAtLeast(0L)
+                            val (repSettlement, repInstallmentsJson, repNextDueShamsi) =
+                                com.example.data.util.InvoicePaymentLogic.resolvePartialReturnReplacementSettlement(
+                                    repFinalPrice = repFinalPrice,
+                                    isFullySettledOriginal = isFullySettledInvoice,
+                                    netPaidRemaining = netPaidRemaining,
+                                    originalInstallmentsJson = liveInvoice.installmentsJson
+                                )
+                            val repPaidAmount = repSettlement.paidAmount
+                            val repRemainingAmount = repSettlement.remainingAmount
+                            val repIsSettled = repSettlement.isSettled
+
+                            val repAppliedCredit = com.example.data.util.CustomerCreditCalculator.resolveCreditOnActivePartialReturn(
+                                inv = liveInvoice.copy(paidAmount = effectivePaidOnInvoice),
+                                activePaid = repPaidAmount,
+                                receipt = effectiveReceipt
+                            )
+                            val repPaymentMethod = when {
+                                repIsSettled && repAppliedCredit >= repPaidAmount - com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE && repPaidAmount > com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE -> "STORE_CREDIT"
+                                repAppliedCredit <= com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE && liveInvoice.paymentMethod == "STORE_CREDIT" -> "CASH"
+                                else -> liveInvoice.paymentMethod
+                            }
+                            val repNotes = buildString {
+                                append("فاکتور جایگزین اقلام سالم باقی‌مانده از فاکتور مرجوعی ${liveInvoice.invoiceNumber}")
+                                if (liveInvoice.notes.isNotBlank()) {
+                                    append(" | ")
+                                    append(liveInvoice.notes.trim())
+                                }
+                            }
+
+                            // انتقال مرجع شماره فاکتور فروخته‌شده روی اقلام سالمِ باقی‌مانده در انبار بدون کسر مجدد موجودی
+                            val allInvSnapshot = inventoryDao.getAllInventoryList()
+                            for (invEntity in allInvSnapshot) {
+                                if (
+                                    invEntity.soldInvoiceNumber.trim().equals(liveInvoice.invoiceNumber.trim(), ignoreCase = true) &&
+                                    !invEntity.status.equals(com.example.data.db.GoldItemEntity.STATUS_RETURNED, ignoreCase = true) &&
+                                    indexedRemaining.any { it.containsAnyBatchMatch(invEntity) }
+                                ) {
+                                    inventoryDao.updateItem(
+                                        invEntity.copy(soldInvoiceNumber = replacementNumber)
+                                    )
+                                }
+                            }
+
+                            val effectiveRepDueDate = if (!repIsSettled) {
+                                repNextDueShamsi.ifBlank { liveInvoice.dueDateShamsi }
+                            } else ""
+                            val effectiveRepDueTs = if (!repIsSettled) {
+                                com.example.data.model.InvoiceInstallment.listFromJsonStrict(repInstallmentsJson)
+                                    .firstOrNull { !it.isPaid }?.dueTimestamp
+                                    ?: liveInvoice.dueTimestamp
+                            } else 0L
+
+                            val replacementEntity = com.example.data.db.SalesInvoiceEntity(
+                                invoiceNumber = replacementNumber,
+                                dateShamsi = currentDateShamsi,
+                                timestamp = nowTs,
+                                customerName = liveInvoice.customerName,
+                                customerId = liveInvoice.customerId,
+                                customerPhone = liveInvoice.customerPhone,
+                                itemTitle = repTitle,
+                                goldType = repGoldType,
+                                carat = repLeadItem.carat.let { if (it > 0) it else liveInvoice.carat },
+                                grossWeight = repGrossWeight,
+                                stoneDeductionWeight = repStoneDeduction,
+                                netGoldWeight = repNetGoldWeight,
+                                pricePerGram = repLeadItem.pricePerGram.let { if (it > 0L) it else liveInvoice.pricePerGram },
+                                mesghalPrice = repLeadItem.mesghalPrice.let { if (it > 0L) it else liveInvoice.mesghalPrice },
+                                wagePercent = indexedRemaining.firstOrNull { it.wagePercent > 0.0 }?.wagePercent ?: repLeadItem.wagePercent,
+                                wageAmount = repWageAmount,
+                                profitPercent = indexedRemaining.firstOrNull { it.profitPercent > 0.0 }?.profitPercent ?: repLeadItem.profitPercent,
+                                profitAmount = repProfitAmount,
+                                taxPercent = indexedRemaining.firstOrNull { it.taxPercent > 0.0 }?.taxPercent ?: repLeadItem.taxPercent,
+                                taxAmount = repTaxAmount,
+                                accessoriesPrice = repAccessoriesPrice,
+                                discountAmount = repDiscountAmount,
+                                finalPrice = repFinalPrice,
+                                notes = repNotes,
+                                paymentMethod = repPaymentMethod,
+                                installmentPrepaymentMethod = liveInvoice.installmentPrepaymentMethod,
+                                paidAmount = repPaidAmount,
+                                remainingAmount = repRemainingAmount,
+                                isSettled = repIsSettled,
+                                dueDateShamsi = effectiveRepDueDate,
+                                dueTimestamp = effectiveRepDueTs,
+                                hasDueReminder = !repIsSettled && liveInvoice.hasDueReminder && effectiveRepDueDate.isNotBlank(),
+                                bankAccountInfo = liveInvoice.bankAccountInfo,
+                                itemsJson = com.example.data.model.InvoiceGoldItem.listToJson(indexedRemaining),
+                                installmentsJson = repInstallmentsJson,
+                                invoiceType = liveInvoice.invoiceType,
+                                appliedCreditId = if (repAppliedCredit > 0L) liveInvoice.appliedCreditId else 0L,
+                                appliedCreditAmount = repAppliedCredit,
+                                appliedCreditDetailsJson = if (repAppliedCredit > 0L) liveInvoice.appliedCreditDetailsJson else "",
+                                creditRefundToCustomerAmount = liveInvoice.creditRefundToCustomerAmount,
+                                creditRefundToCustomerMethod = liveInvoice.creditRefundToCustomerMethod,
+                                creditRefundToCustomerInfo = liveInvoice.creditRefundToCustomerInfo,
+                                replacesInvoiceNumber = liveInvoice.invoiceNumber
+                            )
+                            val insertedRepId = salesInvoiceDao.insertInvoice(replacementEntity)
+                            savedReplacementInvoice = replacementEntity.copy(id = insertedRepId)
+                        }
+
+                        // بروزرسانی سوابق خرید مشتری و تشخیص شناسه یکتای مشتری (customerId)
+                        val cleanPhone = PersianFormatters.normalizeToEnglishDigits(liveInvoice.customerPhone).trim()
+                        val cleanName = liveInvoice.customerName.trim()
+                        var resolvedCustomerId = liveInvoice.customerId
+                        if (resolvedCustomerId > 0L || cleanPhone.isNotBlank() || cleanName.isNotBlank()) {
+                            val matchedCust = (if (resolvedCustomerId > 0L) customerDao.getCustomerById(resolvedCustomerId) else null)
+                                ?: run {
+                                    val allCustomers = customerDao.getAllCustomersList()
+                                    if (cleanPhone.isNotBlank()) {
+                                        allCustomers.firstOrNull { PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == cleanPhone }
+                                    } else {
+                                        allCustomers.firstOrNull { it.name.trim().equals(cleanName, ignoreCase = true) }
+                                    }
+                                }
+                            if (matchedCust != null) {
+                                val newCount = if (isFullReturn) (matchedCust.totalPurchasesCount - 1).coerceAtLeast(0) else matchedCust.totalPurchasesCount
+                                val newAmt = (matchedCust.totalPurchasesAmount - returnedTotalAmount).coerceAtLeast(0L)
+                                customerDao.updateCustomer(
+                                    matchedCust.copy(
+                                        totalPurchasesCount = newCount,
+                                        totalPurchasesAmount = newAmt
+                                    )
+                                )
+                                resolvedCustomerId = matchedCust.id
+                            } else if (cleanPhone.isNotBlank() && cleanPhone.any { it.isDigit() } && !isPureDebtOffset && scenario == com.example.ui.components.ReturnDispositionScenario.REGISTER_STORE_CREDIT) {
+                                resolvedCustomerId = customerDao.insertCustomer(
+                                    com.example.data.db.CustomerEntity(
+                                        name = cleanName.ifBlank { "مشتری محترم" },
+                                        phone = cleanPhone,
+                                        totalPurchasesCount = 0,
+                                        totalPurchasesAmount = 0L
+                                    )
+                                )
+                            }
+                        }
+
+                        if (savedReplacementInvoice != null && savedReplacementInvoice.customerId != resolvedCustomerId && resolvedCustomerId > 0L) {
+                            val syncedReplacement = savedReplacementInvoice.copy(customerId = resolvedCustomerId)
+                            salesInvoiceDao.updateInvoice(syncedReplacement)
+                            savedReplacementInvoice = syncedReplacement
+                        }
+
+                        val updated = liveInvoice.copy(
+                            customerId = if (liveInvoice.customerId > 0L) liveInvoice.customerId else resolvedCustomerId,
+                            isVoided = true,
+                            isSettled = true,
+                            remainingAmount = 0L,
+                            hasDueReminder = false,
+                            voidReason = voidReason,
+                            voidTimestamp = nowTs,
+                            returnedItemsJson = returnedJson,
+                            refundReceiptJson = effectiveReceipt?.toJson() ?: "",
+                            replacedByInvoiceNumber = replacementNumber
+                        )
+                        salesInvoiceDao.updateInvoice(updated)
+
+                        if (!isPureDebtOffset && scenario == com.example.ui.components.ReturnDispositionScenario.REGISTER_STORE_CREDIT) {
+                            if (isFullySettledInvoice) {
+                                val finalNotes = creditNotes.trim().ifBlank { voidReason.trim() }
+                                customerCreditDao.insertCredit(
+                                    com.example.data.db.CustomerCreditEntity(
+                                        customerId = resolvedCustomerId,
+                                        customerName = cleanName.ifBlank { "مشتری محترم" },
+                                        customerPhone = cleanPhone,
+                                        sourceInvoiceId = liveInvoice.id,
+                                        sourceInvoiceNumber = liveInvoice.invoiceNumber,
+                                        sourceDateShamsi = liveInvoice.dateShamsi,
+                                        sourceTimestamp = liveInvoice.timestamp,
+                                        returnedItemsJson = returnedJson,
+                                        originalAmount = returnedTotalAmount,
+                                        originalNetWeight = returnedNetWeight,
+                                        originalPricePerGram = returnedWeightedPricePerGram,
+                                        notes = finalNotes,
+                                        status = com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE,
+                                        creditKind = com.example.data.db.CustomerCreditEntity.KIND_GOLD_WEIGHT,
+                                        originType = com.example.data.db.CustomerCreditEntity.ORIGIN_VOID_RETURN,
+                                        createdAt = nowTs
+                                    )
+                                )
+                            } else {
+                                val fixedCreditToman = netRefundableOrCreditable
+                                val fixedCreditNotes = buildString {
+                                    append("مازاد خالص پس از تسویه بدهی فاکتور ${liveInvoice.invoiceNumber}")
+                                    if (debtOffsetAmount > com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE) {
+                                        append(" (کسر بدهی: ${com.example.ui.components.PersianFormatters.formatCurrency(debtOffsetAmount)} ت)")
+                                    }
+                                    val extra = creditNotes.trim().ifBlank { voidReason.trim() }
+                                    if (extra.isNotBlank()) {
+                                        append(" | ")
+                                        append(extra)
+                                    }
+                                }
+                                customerCreditDao.insertCredit(
+                                    com.example.data.db.CustomerCreditEntity(
+                                        customerId = resolvedCustomerId,
+                                        customerName = cleanName.ifBlank { "مشتری محترم" },
+                                        customerPhone = cleanPhone,
+                                        sourceInvoiceId = liveInvoice.id,
+                                        sourceInvoiceNumber = liveInvoice.invoiceNumber,
+                                        sourceDateShamsi = liveInvoice.dateShamsi,
+                                        sourceTimestamp = liveInvoice.timestamp,
+                                        returnedItemsJson = "",
+                                        originalAmount = fixedCreditToman,
+                                        usedAmount = 0L,
+                                        originalNetWeight = 0.0,
+                                        originalPricePerGram = 0L,
+                                        notes = fixedCreditNotes,
+                                        status = com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE,
+                                        creditKind = com.example.data.db.CustomerCreditEntity.KIND_FIXED_TOMAN,
+                                        originType = com.example.data.db.CustomerCreditEntity.ORIGIN_VOID_RETURN,
+                                        createdAt = nowTs
+                                    )
+                                )
+                            }
+                        }
+
+                        // انتقال اقلام مرجوعی به انبار به عنوان پارت جدید با بارکد مرجوعی و همان parentId
+                        val allInvBeforeReturn = inventoryDao.getAllInventoryList()
+                        val allExistingBarcodes = allInvBeforeReturn
+                            .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
+                            .toMutableSet()
+
+                        for (item in returnedItems) {
+                            val itemSerials = item.resolvedSerialList()
+                            val totalItemCount = item.count.coerceAtLeast(1)
+                            val returnChunks: List<Pair<com.example.data.db.GoldItemEntity?, List<String>>> = if (itemSerials.size > 1) {
+                                val grouped = linkedMapOf<Long, Pair<com.example.data.db.GoldItemEntity, MutableList<String>>>()
+                                val fallbackList = mutableListOf<String>()
+                                for (ser in itemSerials) {
+                                    val ex = resolveInventoryItemByBarcodeOrSerial(ser)
+                                    if (ex != null) {
+                                        val entry = grouped.getOrPut(ex.id) { ex to mutableListOf() }
+                                        entry.second.add(ser)
+                                    } else {
+                                        fallbackList.add(ser)
+                                    }
+                                }
+                                buildList {
+                                    grouped.values.forEach { (ent, list) -> add(ent to list.toList()) }
+                                    if (fallbackList.isNotEmpty()) add(null to fallbackList.toList())
+                                }
+                            } else {
+                                val cleanBarcode = itemSerials.firstOrNull() ?: item.barcode.trim().ifBlank { item.id.trim() }
+                                val existing = if (cleanBarcode.isNotBlank()) resolveInventoryItemByBarcodeOrSerial(cleanBarcode) else null
+                                listOf(existing to listOf(cleanBarcode))
+                            }
+
+                            for ((existing, chunkSerials) in returnChunks) {
+                                val chunkCount = if (itemSerials.size > 1) chunkSerials.size.coerceAtLeast(1) else totalItemCount
+                                val chunkRatio = chunkCount.toDouble() / totalItemCount.toDouble()
+                                val targetParentId = if (existing != null) {
+                                    if (existing.parentId > 0L) existing.parentId else existing.id
+                                } else 0L
+
+                                val leadBarcode = chunkSerials.firstOrNull().orEmpty().trim()
+                                val baseBarcode = if (leadBarcode.isNotBlank()) {
+                                    leadBarcode
+                                } else if (existing != null && existing.barcode.isNotBlank()) {
+                                    existing.barcode.trim()
+                                } else {
+                                    "RET-${(System.currentTimeMillis() % 1000000)}"
+                                }
+
+                                var returnBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(
+                                    if (baseBarcode.endsWith("-RET", ignoreCase = true)) {
+                                        "${baseBarcode}-${(System.currentTimeMillis() % 1000)}"
+                                    } else {
+                                        "$baseBarcode-RET"
+                                    }
+                                )
+                                var retAttempt = 1
+                                while (allExistingBarcodes.contains(returnBarcode)) {
+                                    returnBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken("$baseBarcode-RET$retAttempt")
+                                    retAttempt++
+                                }
+
+                                val serialNoteSuffix = if (chunkSerials.size > 1) " | سریال‌های مرجوعی: ${chunkSerials.joinToString("، ")}" else ""
+                                val returnNote = "پارت مرجوعی از فاکتور ${liveInvoice.invoiceNumber} (مشتری: ${liveInvoice.customerName}) - علت: $voidReason - تاریخ: $currentDateShamsi$serialNoteSuffix"
+
+                                val retCategory = existing?.goldType ?: item.goldType.name
+                                val retTitle = existing?.title ?: item.title
+                                val isPackagedRet = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(retCategory, retTitle, returnBarcode)
+                                val retSerialList = if (isPackagedRet) {
+                                    com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(
+                                        baseBarcode = returnBarcode,
+                                        quantity = chunkCount,
+                                        blockedBarcodes = allExistingBarcodes
+                                    )
+                                } else emptyList()
+                                val retSerials = if (retSerialList.isNotEmpty()) {
+                                    com.example.data.util.GoldBarcodeUtil.serializeSerialList(retSerialList)
+                                } else ""
+
+                                allExistingBarcodes.add(returnBarcode)
+                                allExistingBarcodes.addAll(retSerialList)
+
+                                val inheritedActive = if (targetParentId > 0L) {
+                                    val fam = allInvBeforeReturn.filter { (if (it.parentId > 0L) it.parentId else it.id) == targetParentId }
+                                    if (fam.isNotEmpty()) fam.any { it.isActive } else (existing?.isActive ?: true)
+                                } else {
+                                    existing?.isActive ?: true
+                                }
+
+                                val newReturnedBatch = com.example.data.db.GoldItemEntity(
+                                    parentId = targetParentId,
+                                    barcode = returnBarcode,
+                                    title = retTitle,
+                                    goldType = retCategory,
+                                    weight = item.grossWeight * chunkRatio,
+                                    carat = if (existing != null && existing.carat > 0) existing.carat else item.carat,
+                                    stoneWeight = item.stoneDeduction * chunkRatio,
+                                    netWeight = item.netWeight * chunkRatio,
+                                    wagePercent = existing?.wagePercent ?: item.wagePercent,
+                                    wageAmount = MoneyMath.prorateToman(existing?.wageAmount ?: item.wageAmount, chunkCount, totalItemCount),
+                                    profitPercent = existing?.profitPercent ?: item.profitPercent,
+                                    purchasePricePerGram = if (existing != null && existing.purchasePricePerGram > 0L) existing.purchasePricePerGram else item.pricePerGram,
+                                    status = com.example.data.db.GoldItemEntity.STATUS_RETURNED,
+                                    location = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
+                                    quantity = chunkCount,
+                                    notes = if (existing?.notes?.isNotBlank() == true) "${existing.notes} | $returnNote" else returnNote,
+                                    imageUri = existing?.imageUri ?: "",
+                                    accessories = existing?.accessories ?: "",
+                                    createdAt = System.currentTimeMillis(),
+                                    isActive = inheritedActive,
+                                    serialBarcodes = retSerials
+                                )
+                                inventoryDao.insertItem(newReturnedBatch)
+                            }
+                        }
+
+                        // ذخیره مشخصات حساب بانکی خریدار داخل همان تراکنش
+                        if (refundReceipt != null) {
+                            val hasCard = refundReceipt.customerCardNumber.isNotBlank()
+                            val hasShaba = refundReceipt.customerShebaNumber.isNotBlank()
+                            val hasAccount = refundReceipt.customerAccountNumber.isNotBlank()
+                            if (hasCard || hasShaba || hasAccount) {
+                                val newAcc = com.example.data.model.CustomerBankAccount(
+                                    bankName = refundReceipt.customerBankName,
+                                    cardNumber = refundReceipt.customerCardNumber,
+                                    accountNumber = refundReceipt.customerAccountNumber,
+                                    shabaNumber = refundReceipt.customerShebaNumber,
+                                    ownerName = refundReceipt.customerName
+                                )
+                                saveCustomerBankAccountInTx(
+                                    customerPhone = liveInvoice.customerPhone,
+                                    customerName = liveInvoice.customerName,
+                                    account = newAcc,
+                                    customerId = resolvedCustomerId
+                                )
+                            }
+                        }
+
+                        committedLiveInvoiceId = liveInvoice.id
+                        committedReplacementInvoice = savedReplacementInvoice
+                        committedToastMessage = buildString {
+                            if (isPureDebtOffset) {
+                                append("فاکتور شماره ${liveInvoice.invoiceNumber} ابطال، اقلام مرجوعی به انبار منتقل و مبلغ مرجوعی از بدهی فاکتور کسر شد")
+                            } else if (scenario == com.example.ui.components.ReturnDispositionScenario.REGISTER_STORE_CREDIT) {
+                                if (isFullySettledInvoice) {
+                                    append("فاکتور شماره ${liveInvoice.invoiceNumber} ابطال، اقلام مرجوعی به انبار منتقل و اعتبار خرید در پرونده مشتری ثبت شد")
+                                } else {
+                                    append("فاکتور شماره ${liveInvoice.invoiceNumber} ابطال، بدهی تسویه و مازاد (${com.example.ui.components.PersianFormatters.formatCurrency(netRefundableOrCreditable)} ت) به عنوان اعتبار ثابت تومانی ثبت شد")
+                                }
+                            } else {
+                                append("فاکتور شماره ${liveInvoice.invoiceNumber} ابطال و اقلام مرجوعی به انبار منتقل شدند")
+                            }
+                            if (replacementNumber.isNotBlank()) {
+                                append(" • فاکتور جایگزین اقلام باقی‌مانده با شماره $replacementNumber صادر شد")
+                            }
+                        }
+                    }
+                }
+
+                // عملیات جانبی هشدار و پیام‌ها صرفاً پس از تایید قطعی تراکنش دیتابیس
+                if (committedLiveInvoiceId > 0L) {
+                    com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(getApplication(), committedLiveInvoiceId)
+                }
+                committedReplacementInvoice?.let { rep ->
+                    if (!rep.isSettled && rep.dueDateShamsi.isNotBlank() && rep.hasDueReminder) {
+                        com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(
+                            getApplication(),
+                            rep
+                        )
+                    }
+                }
+                _toastEvents.emit(committedToastMessage)
+                committedReplacementInvoice?.let { rep ->
+                    withContext(Dispatchers.Main) {
+                        onReplacementInvoiceCreated?.invoke(rep)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                _toastEvents.emit(e.userMessage)
+            } catch (e: IllegalArgumentException) {
+                _toastEvents.emit("⛔ ${e.message ?: "مقادیر ورودی برای ابطال/مرجوعی نامعتبر است."}")
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "voidAndReturnSalesInvoice failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت ابطال/مرجوعی فاکتور؛ هیچ تغییری در پایگاه‌داده ذخیره نشد.")
+            }
+        }
+    }
+
+    /**
+     * آماده‌سازی فاکتور جدید با اقلام مشخص و اطلاعات مشتری
+     */
+    fun setupNewInvoiceWithItems(
+        items: List<com.example.data.model.InvoiceGoldItem>,
+        customerName: String,
+        customerPhone: String,
+        suppressAutoCredit: Boolean = false
+    ) {
+        val indexedItems = items.mapIndexed { idx, itm ->
+            itm.copy(
+                id = java.util.UUID.randomUUID().toString(),
+                rowIndex = idx
+            )
+        }
+        _uiState.update { current ->
+            current.copy(
+                invoiceGoldItems = indexedItems,
+                invoiceCustomerNameInput = customerName,
+                invoiceCustomerPhoneInput = customerPhone,
+                suppressAutoCreditForPartialReturn = suppressAutoCredit,
+                isIssueInvoiceSheetOpen = true
+            )
+        }
+    }
+
+    fun insertCustomer(customer: com.example.data.db.CustomerEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone).trim()
+                if (cleanPhone.isBlank() || cleanPhone.none { it.isDigit() }) {
+                    _toastEvents.emit("⛔ درج شماره موبایل برای ذخیره مشتری الزامی است.")
+                    return@launch
+                }
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val duplicate = customerDao.getAllCustomersList().any {
+                            PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == cleanPhone
+                        }
+                        if (duplicate) {
+                            throw InvoiceValidationAbortException("⛔ مشتری دیگری با این شماره همراه قبلاً ثبت شده است.")
+                        }
+                        customerDao.insertCustomer(
+                            customer.copy(
+                                name = customer.name.trim().ifBlank { "مشتری محترم" },
+                                phone = cleanPhone
+                            )
+                        )
+                    }
+                }
+                _toastEvents.emit("مشتری جدید افزوده شد")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                _toastEvents.emit(e.userMessage)
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "insertCustomer failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت مشتری جدید.")
+            }
+        }
+    }
+
+    fun updateCustomer(customer: com.example.data.db.CustomerEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone).trim()
+                if (cleanPhone.isBlank() || cleanPhone.none { it.isDigit() }) {
+                    _toastEvents.emit("⛔ شماره موبایل مشتری نمی‌تواند خالی باشد.")
+                    return@launch
+                }
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val duplicate = customerDao.getAllCustomersList().any {
+                            it.id != customer.id && PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == cleanPhone
+                        }
+                        if (duplicate) {
+                            throw InvoiceValidationAbortException("⛔ این شماره همراه متعلق به مشتری دیگری است.")
+                        }
+                        // اتصال دائمی فاکتورها و اعتبارهای قدیمی (بدون customerId) به شناسه این مشتری پیش از تغییر شماره تماس
+                        val existingBeforeEdit = if (customer.id > 0L) customerDao.getCustomerById(customer.id) else null
+                        if (existingBeforeEdit != null) {
+                            salesInvoiceDao.getAllInvoicesList()
+                                .filter { inv ->
+                                    inv.customerId == 0L &&
+                                        com.example.data.util.CustomerCreditCalculator.invoiceBelongsToCustomer(inv, existingBeforeEdit)
+                                }
+                                .forEach { legacyInv ->
+                                    salesInvoiceDao.updateInvoice(legacyInv.copy(customerId = existingBeforeEdit.id))
+                                }
+                            customerCreditDao.getAllCreditsList()
+                                .filter { cr ->
+                                    cr.customerId == 0L &&
+                                        com.example.data.util.CustomerCreditCalculator.creditBelongsToCustomer(cr, existingBeforeEdit)
+                                }
+                                .forEach { legacyCr ->
+                                    customerCreditDao.updateCredit(legacyCr.copy(customerId = existingBeforeEdit.id))
+                                }
+                        }
+                        customerDao.updateCustomer(
+                            customer.copy(
+                                name = customer.name.trim().ifBlank { customer.name },
+                                phone = cleanPhone
+                            )
+                        )
+                    }
+                }
+                _toastEvents.emit("مشخصات مشتری بروزرسانی شد")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                _toastEvents.emit(e.userMessage)
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateCustomer failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در بروزرسانی مشخصات مشتری.")
+            }
+        }
+    }
+
+    fun deleteCustomer(customer: com.example.data.db.CustomerEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val allInvoices = salesInvoiceDao.getAllInvoicesList()
+                        val unsettledCount = allInvoices.count { inv ->
+                            !inv.isVoided && !inv.isSettled && inv.remainingAmount > com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE &&
+                                com.example.data.util.CustomerCreditCalculator.invoiceBelongsToCustomer(inv, customer)
+                        }
+                        val allCredits = customerCreditDao.getAllCreditsList()
+                        val activeCreditsCount = allCredits.count { credit ->
+                            com.example.data.util.CustomerCreditCalculator.isCreditCurrentlyActive(credit) &&
+                                com.example.data.util.CustomerCreditCalculator.creditBelongsToCustomer(credit, customer)
+                        }
+                        if (unsettledCount > 0 || activeCreditsCount > 0) {
+                            val reasons = buildList {
+                                if (unsettledCount > 0) {
+                                    add("${PersianFormatters.toPersianDigits(unsettledCount.toString())} فاکتور تسویه‌نشده")
+                                }
+                                if (activeCreditsCount > 0) {
+                                    add("${PersianFormatters.toPersianDigits(activeCreditsCount.toString())} اعتبار خرید / بیعانه فعال")
+                                }
+                            }.joinToString(" و ")
+                            throw InvoiceValidationAbortException(
+                                "⛔ امکان حذف مشتری وجود ندارد؛ ابتدا $reasons ایشان را تعیین تکلیف یا تسویه کنید."
+                            )
+                        }
+                        customerDao.deleteCustomer(customer)
+                    }
+                }
+                _toastEvents.emit("مشتری حذف شد")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                _toastEvents.emit(e.userMessage)
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "deleteCustomer failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در حذف مشتری.")
+            }
+        }
+    }
+
+    fun updateCustomerCreditNotes(creditId: Long, newNotes: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                var updated = false
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val existing = customerCreditDao.getCreditById(creditId) ?: return@withTransaction
+                        customerCreditDao.updateCredit(existing.copy(notes = newNotes.trim()))
+                        updated = true
+                    }
+                }
+                if (updated) {
+                    _toastEvents.emit("توضیحات اعتبار خرید بروزرسانی شد")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateCustomerCreditNotes failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در بروزرسانی توضیحات اعتبار.")
+            }
+        }
+    }
+
+    fun addManualCustomerCredit(
+        customer: com.example.data.db.CustomerEntity,
+        creditKind: String,
+        originType: String,
+        itemTitle: String = "اعتبار طلایی دستی",
+        goldType: com.example.data.model.GoldType = com.example.data.model.GoldType.GOLD_18K,
+        carat: Int = 750,
+        grossWeight: Double = 0.0,
+        stoneDeduction: Double = 0.0,
+        wagePercent: Double = 0.0,
+        profitPercent: Double = 0.0,
+        taxPercent: Double = 0.0,
+        accessoriesPrice: Long = 0L,
+        discountAmount: Long = 0L,
+        base18kPrice: Long = 0L,
+        fixedTomanAmount: Long = 0L,
+        manualPaymentMethod: String = "",
+        receiptDateShamsi: String = "",
+        paymentTargetInfo: String = "",
+        trackingCode: String = "",
+        notes: String = "",
+        count: Int = 1,
+        coinTypeKey: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val nowTs = System.currentTimeMillis()
+                val shamsiDate = PersianFormatters.getCurrentShamsiDate()
+                val manualRefCode = "MAN-${nowTs % 100000}-${(100..999).random()}"
+                val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone.trim())
+                val cleanName = customer.name.trim().ifBlank { "مشتری محترم" }
+
+                if (creditKind == com.example.data.db.CustomerCreditEntity.KIND_FIXED_TOMAN) {
+                    val cleanAmount = com.example.data.util.InvoicePaymentLogic.validatePositive(
+                        fixedTomanAmount,
+                        "مبلغ بیعانه / وجه دریافتی"
+                    )
+                    val effectiveDateShamsi = receiptDateShamsi.trim().ifBlank { shamsiDate }
+                    val metaParts = mutableListOf<String>()
+                    if (effectiveDateShamsi.isNotBlank()) {
+                        metaParts.add("تاریخ دریافت: ${PersianFormatters.toPersianDigits(effectiveDateShamsi)}")
+                    }
+                    if (paymentTargetInfo.isNotBlank()) {
+                        metaParts.add(PersianFormatters.toPersianDigits(paymentTargetInfo.trim()))
+                    }
+                    if (trackingCode.isNotBlank()) {
+                        metaParts.add("کد رهگیری: ${PersianFormatters.toPersianDigits(trackingCode.trim())}")
+                    }
+                    if (notes.isNotBlank()) {
+                        metaParts.add(notes.trim())
+                    }
+                    val formattedDepositNotes = metaParts.joinToString(" | ")
+                    financialMutex.withLock {
+                        db.withTransaction {
+                            customerCreditDao.insertCredit(
+                                com.example.data.db.CustomerCreditEntity(
+                                    customerId = customer.id,
+                                    customerName = cleanName,
+                                    customerPhone = cleanPhone,
+                                    sourceInvoiceId = 0L,
+                                    sourceInvoiceNumber = manualRefCode,
+                                    sourceDateShamsi = effectiveDateShamsi,
+                                    sourceTimestamp = nowTs,
+                                    returnedItemsJson = "",
+                                    originalAmount = cleanAmount,
+                                    usedAmount = 0L,
+                                    originalNetWeight = 0.0,
+                                    originalPricePerGram = 0L,
+                                    notes = formattedDepositNotes,
+                                    status = com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE,
+                                    creditKind = com.example.data.db.CustomerCreditEntity.KIND_FIXED_TOMAN,
+                                    originType = com.example.data.db.CustomerCreditEntity.ORIGIN_MANUAL_DEPOSIT,
+                                    manualPaymentMethod = manualPaymentMethod,
+                                    createdAt = nowTs
+                                )
+                            )
+                        }
+                    }
+                    _toastEvents.emit("دریافتی جدید به مبلغ ${PersianFormatters.formatCurrency(cleanAmount)} تومان ثبت شد")
+                } else {
+                    if (!grossWeight.isFinite() || grossWeight < 0.0 ||
+                        !stoneDeduction.isFinite() || stoneDeduction < 0.0 ||
+                        !wagePercent.isFinite() || wagePercent < 0.0 ||
+                        !profitPercent.isFinite() || profitPercent < 0.0 ||
+                        !taxPercent.isFinite() || taxPercent < 0.0
+                    ) {
+                        throw IllegalArgumentException("مقادیر وزن یا درصد اعتبار طلایی نامعتبر است.")
+                    }
+                    val cleanAccessories = com.example.data.util.InvoicePaymentLogic.validateNonNegative(accessoriesPrice, "متعلقات")
+                    val cleanDiscount = com.example.data.util.InvoicePaymentLogic.validateNonNegative(discountAmount, "تخفیف")
+                    val cleanBase18k = com.example.data.util.InvoicePaymentLogic.validateNonNegative(base18kPrice, "نرخ مبنای ۱۸ عیار")
+
+                    val builtItem = com.example.data.util.CustomerCreditCalculator.buildManualGoldItem(
+                        title = itemTitle,
+                        goldType = goldType,
+                        carat = carat,
+                        grossWeight = grossWeight,
+                        stoneDeduction = stoneDeduction,
+                        wagePercent = wagePercent,
+                        profitPercent = profitPercent,
+                        taxPercent = taxPercent,
+                        accessoriesPrice = cleanAccessories,
+                        discountAmount = cleanDiscount,
+                        base18kPrice = cleanBase18k,
+                        count = count,
+                        coinTypeKey = coinTypeKey
+                    )
+                    if (!builtItem.netWeight.isFinite() || builtItem.netWeight <= 0.0 || builtItem.finalPrice < 0L) {
+                        _toastEvents.emit("لطفاً وزن خالص و مبلغ معتبر بیشتر از صفر وارد کنید")
+                        return@launch
+                    }
+                    financialMutex.withLock {
+                        db.withTransaction {
+                            customerCreditDao.insertCredit(
+                                com.example.data.db.CustomerCreditEntity(
+                                    customerId = customer.id,
+                                    customerName = cleanName,
+                                    customerPhone = cleanPhone,
+                                    sourceInvoiceId = 0L,
+                                    sourceInvoiceNumber = manualRefCode,
+                                    sourceDateShamsi = shamsiDate,
+                                    sourceTimestamp = nowTs,
+                                    returnedItemsJson = com.example.data.model.InvoiceGoldItem.listToJson(listOf(builtItem)),
+                                    originalAmount = builtItem.finalPrice,
+                                    usedAmount = 0L,
+                                    originalNetWeight = builtItem.netWeight,
+                                    originalPricePerGram = builtItem.pricePerGram,
+                                    notes = notes.trim(),
+                                    status = com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE,
+                                    creditKind = com.example.data.db.CustomerCreditEntity.KIND_GOLD_WEIGHT,
+                                    originType = com.example.data.db.CustomerCreditEntity.ORIGIN_MANUAL_GOLD_CREDIT,
+                                    manualPaymentMethod = "",
+                                    createdAt = nowTs
+                                )
+                            )
+                        }
+                    }
+                    _toastEvents.emit("اعتبار طلایی (${PersianFormatters.formatWeight(builtItem.netWeight)} گرم) در پرونده ثبت شد")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                _toastEvents.emit("⛔ ${e.message ?: "مقادیر ورودی برای ثبت اعتبار نامعتبر است."}")
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "addManualCustomerCredit failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت اعتبار مشتری.")
+            }
+        }
+    }
+
+    fun cancelManualCustomerCredit(creditId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                var cancelled = false
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val existing = customerCreditDao.getCreditById(creditId) ?: return@withTransaction
+                        if (existing.status == com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE &&
+                            existing.originType != com.example.data.db.CustomerCreditEntity.ORIGIN_VOID_RETURN &&
+                            existing.originType != com.example.data.db.CustomerCreditEntity.ORIGIN_GOLD_SURPLUS &&
+                            existing.usedAmount <= com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE
+                        ) {
+                            customerCreditDao.updateCredit(
+                                existing.copy(status = com.example.data.db.CustomerCreditEntity.STATUS_CANCELLED)
+                            )
+                            cancelled = true
+                        }
+                    }
+                }
+                if (cancelled) {
+                    _toastEvents.emit("اعتبار دستی انتخاب‌شده لغو شد")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "cancelManualCustomerCredit failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در لغو اعتبار مشتری.")
+            }
+        }
+    }
+
+    /**
+     * تسویه و بستن مستقیم هر نوع اعتبار خرید یا بیعانه فعال (بدون نیاز به صدور فاکتور جدید)
+     * تا در صورت انصراف مشتری از خرید مجدد یا استرداد وجه/طلا، اعتبار بسته شده و کاربر به بن‌بست نخورد.
+     */
+    fun settleAndCloseCustomerCredit(
+        creditId: Long,
+        settlementMethod: String,
+        settlementNotes: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val existing = customerCreditDao.getCreditById(creditId) ?: return@withTransaction
+                        if (existing.status != com.example.data.db.CustomerCreditEntity.STATUS_ACTIVE) {
+                            throw InvoiceValidationAbortException("این اعتبار قبلاً تعیین تکلیف شده است")
+                        }
+                        val nowTs = System.currentTimeMillis()
+                        val shamsiDate = PersianFormatters.getCurrentShamsiDate()
+                        val cleanMethod = settlementMethod.trim().ifBlank { "MANUAL_CLOSE" }
+                        val methodLabel = com.example.data.util.CustomerCreditCalculator.creditSettlementMethodLabel(cleanMethod)
+                        val isFixed = com.example.data.util.CustomerCreditCalculator.isFixedTomanCredit(existing)
+                        val settledAmount = if (isFixed) {
+                            com.example.data.util.CustomerCreditCalculator.creditRemainingAmount(existing)
+                        } else {
+                            val marketItems = _uiState.value.marketItems
+                            val today18k = resolveCurrent18kMarketPrice()
+                            com.example.data.util.CustomerCreditCalculator.evaluateActiveCreditValue(
+                                credit = existing,
+                                today18kPrice = today18k,
+                                marketItems = marketItems
+                            ).let { if (it > 0L) it else existing.originalAmount }
+                        }
+                        val cleanNote = settlementNotes.trim()
+                        val auditLine = buildString {
+                            append("تسویه و بستن مستقیم اعتبار ($shamsiDate | روش: $methodLabel")
+                            if (settledAmount > com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE) {
+                                append(" | مبلغ مبنا: ${PersianFormatters.formatCurrency(settledAmount)} ت")
+                            }
+                            if (cleanNote.isNotBlank()) {
+                                append(" | شرح: $cleanNote")
+                            }
+                            append(")")
+                        }
+                        val updatedNotes = if (existing.notes.isBlank()) auditLine else "${existing.notes}\n$auditLine"
+
+                        customerCreditDao.updateCredit(
+                            existing.copy(
+                                status = com.example.data.db.CustomerCreditEntity.STATUS_CANCELLED,
+                                consumedTimestamp = nowTs,
+                                consumedDateShamsi = shamsiDate,
+                                revaluedCreditAmount = if (!isFixed && settledAmount > 0L) settledAmount else existing.revaluedCreditAmount,
+                                netDifferenceAmount = settledAmount,
+                                refundToCustomerMethod = cleanMethod,
+                                refundToCustomerInfo = cleanNote,
+                                notes = updatedNotes
+                            )
+                        )
+                    }
+                }
+                _toastEvents.emit("اعتبار مشتری با موفقیت تسویه و بسته شد")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InvoiceValidationAbortException) {
+                _toastEvents.emit(e.userMessage)
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "settleAndCloseCustomerCredit failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در تسویه اعتبار مشتری؛ هیچ تغییری ثبت نشد.")
+            }
+        }
+    }
+
+    fun prepareCustomerForNextInvoice(customerName: String, customerPhone: String) {
+        val currentState = _uiState.value
+        if (currentState.invoiceMode == InvoiceMode.BUY) {
+            viewModelScope.launch {
+                _toastEvents.emit("فقط در حالت فروش طلا (به مشتری) می‌توان از این اعتبار استفاده کرد")
+            }
+            return
+        }
+        val hasItemsReady = currentState.invoiceGoldItems.isNotEmpty()
+        _uiState.update { current ->
+            current.copy(
+                invoiceCustomerNameInput = customerName.trim(),
+                invoiceCustomerPhoneInput = customerPhone.trim(),
+                suppressAutoCreditForPartialReturn = false,
+                isCustomersSheetOpen = false,
+                isIssueInvoiceSheetOpen = hasItemsReady
+            )
+        }
+        viewModelScope.launch {
+            val msg = if (hasItemsReady) {
+                "مشتری «$customerName» برای تسویه با اعتبار خرید انتخاب شد"
+            } else {
+                "مشتری «$customerName» انتخاب شد؛ قطعه جدید را محاسبه و به فاکتور اضافه کنید"
+            }
+            _toastEvents.emit(msg)
+        }
+    }
+
+    fun switchToSellModeAndPrepareCustomerForNextInvoice(customerName: String, customerPhone: String) {
+        val currentState = _uiState.value
+        if (currentState.invoiceMode == InvoiceMode.BUY && currentState.invoiceGoldItems.isNotEmpty()) {
+            viewModelScope.launch {
+                _toastEvents.emit("فقط در حالت فروش طلا (به مشتری) می‌توان از این اعتبار استفاده کرد")
+            }
+            return
+        }
+        if (currentState.invoiceMode != InvoiceMode.SELL) {
+            setInvoiceMode(InvoiceMode.SELL, clearInvoice = false)
+        }
+        prepareCustomerForNextInvoice(customerName, customerPhone)
+    }
+
+    data class BackupDataBundle(
+        val customers: List<com.example.data.db.CustomerEntity>,
+        val invoices: List<com.example.data.db.SalesInvoiceEntity>,
+        val inventory: List<com.example.data.db.GoldItemEntity>,
+        val customerCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList(),
+        val meltBatches: List<com.example.data.db.MeltBatchEntity> = emptyList(),
+        val cheques: List<com.example.data.db.ChequeEntity> = emptyList(),
+        val priceAlerts: List<com.example.data.db.PriceAlertEntity> = emptyList(),
+        val storeSettings: com.example.data.backup.DataBackupManager.StoreBackupSettings? = null
+    )
+
+    /**
+     * استخراج کلیه داده‌های فروشگاه (مشتریان، فاکتورها، انبار، اعتبارات، ذوب و ری‌گیری، چک‌ها، هشدارها و تنظیمات) جهت پشتیبان‌گیری یکپارچه
+     */
+    suspend fun getAllDataForBackup(): BackupDataBundle {
+        return withContext(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val customers = customerDao.getAllCustomersList()
+            val invoices = salesInvoiceDao.getAllInvoicesList()
+            val inventory = inventoryDao.getAllInventoryList()
+            val credits = customerCreditDao.getAllCreditsList()
+            val meltBatches = meltBatchDao.getAllMeltBatchesList()
+            val cheques = chequeDao.getAllChequesList()
+            val priceAlerts = priceAlertDao.getAllAlertsList()
+
+            val profile = SellerProfilePreferences.getProfile(app)
+            val storeSettings = com.example.data.backup.DataBackupManager.StoreBackupSettings(
+                storeName = profile.storeName,
+                storePhone = profile.phone,
+                storeAddress = profile.address,
+                isSellerProfileEnabled = profile.isEnabled,
+                isSellerMode = SellerProfilePreferences.isSellerMode(app),
+                logoBase64 = SellerProfilePreferences.getLogoBase64(app),
+                bankAccounts = SellerProfilePreferences.getBankAccounts(app),
+                posDevices = SellerProfilePreferences.getPosDevices(app),
+                discountPresets = SellerProfilePreferences.getDiscountPresets(app),
+                labelPrintConfig = com.example.data.preferences.LabelPrintPreferences.getConfig(app),
+                inventoryCategories = _uiState.value.inventoryCategories
+            )
+
+            BackupDataBundle(
+                customers = customers,
+                invoices = invoices,
+                inventory = inventory,
+                customerCredits = credits,
+                meltBatches = meltBatches,
+                cheques = cheques,
+                priceAlerts = priceAlerts,
+                storeSettings = storeSettings
+            )
+        }
+    }
+
+    /**
+     * استخراج داده‌های کلیه مشتریان و فاکتورها جهت سازگاری متد قبلی
+     */
+    suspend fun getAllCustomersAndInvoicesForBackup(): Pair<List<com.example.data.db.CustomerEntity>, List<com.example.data.db.SalesInvoiceEntity>> {
+        return withContext(Dispatchers.IO) {
+            val customers = customerDao.getAllCustomersList()
+            val invoices = salesInvoiceDao.getAllInvoicesList()
+            Pair(customers, invoices)
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal var onAfterRestoreCommitForTest: (() -> Unit)? = null
+
+    /**
+     * بازیابی کامل و یکپارچه تمامی داده‌ها از فایل پشتیبان (JSON) همراه با نگاشت دقیق شناسه‌های رابطه‌ای
+     * و بازگردانی هشدارها، چک‌ها، ذوب و تنظیمات فروشگاه در دو حالت ادغام (Merge) یا جایگزینی کامل (Replace)
+     */
+    fun restoreBackup(
+        payload: com.example.data.backup.DataBackupManager.BackupPayload,
+        replaceExisting: Boolean,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+
+            fun normalizePhone(raw: String): String =
+                PersianFormatters.normalizeToEnglishDigits(raw.trim())
+
+            fun remapAppliedCreditDetailsJson(
+                rawJson: String,
+                creditIdMap: Map<Long, Long>,
+                invoiceIdMap: Map<Long, Long>
+            ): String {
+                if (rawJson.isBlank()) return rawJson
+                val obj = try {
+                    org.json.JSONObject(rawJson)
+                } catch (e: Exception) {
+                    throw IllegalArgumentException("ساختار JSON جزئیات اعتبار فاکتور خراب است.", e)
+                }
+                val oldCreditId = obj.optLong("creditId", 0L)
+                if (oldCreditId > 0L) {
+                    obj.put("creditId", creditIdMap[oldCreditId] ?: oldCreditId)
+                }
+                val oldSourceInvId = obj.optLong("sourceInvoiceId", 0L)
+                if (oldSourceInvId > 0L) {
+                    obj.put("sourceInvoiceId", invoiceIdMap[oldSourceInvId] ?: oldSourceInvId)
+                }
+                val goldArr = obj.optJSONArray("goldCreditsApplied")
+                if (goldArr != null) {
+                    for (i in 0 until goldArr.length()) {
+                        val itemObj = try {
+                            goldArr.getJSONObject(i)
+                        } catch (e: Exception) {
+                            throw IllegalArgumentException("ردیف نامعتبر در آرایه اعتبارات طلایی فاکتور.", e)
+                        }
+                        val gCreditId = itemObj.optLong("creditId", 0L)
+                        if (gCreditId > 0L) {
+                            itemObj.put("creditId", creditIdMap[gCreditId] ?: gCreditId)
+                        }
+                    }
+                }
+                return obj.toString()
+            }
+
+            val commitResult = try {
+                // پیش‌اعتبارسنجی کامل ساختار، مقادیر عددی، تراز حسابداری و رشته‌های JSON قبل از لمس دیتابیس یا هشدارها
+                com.example.data.backup.DataBackupManager.validateBackupPayload(
+                    payload = payload,
+                    strictReferentialIntegrity = replaceExisting
+                )
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val invoiceIdsToCancelAlarms = mutableListOf<Long>()
+                        val chequeIdsToCancelAlarms = mutableListOf<Long>()
+                        val chequesToSchedule = mutableListOf<ChequeEntity>()
+
+                        if (replaceExisting) {
+                            salesInvoiceDao.getAllUnsettledInvoicesSync().forEach { oldInv ->
+                                invoiceIdsToCancelAlarms.add(oldInv.id)
+                            }
+                            chequeDao.getAllChequesList().forEach { oldCh ->
+                                chequeIdsToCancelAlarms.add(oldCh.id)
+                            }
+
+                            salesInvoiceDao.deleteAllInvoices()
+                            customerDao.deleteAllCustomers()
+                            inventoryDao.deleteAllInventory()
+                            customerCreditDao.deleteAllCredits()
+                            meltBatchDao.deleteAll()
+                            chequeDao.deleteAllCheques()
+                            priceAlertDao.deleteAllAlerts()
+                        }
+
+                        // ۱. نگاشت و بازیابی مشتریان
+                        val customerIdMap = mutableMapOf<Long, Long>()
+                        val phoneToCustomerId = mutableMapOf<String, Long>()
+                        var restoredCustomersCount = 0
+
+                        if (replaceExisting) {
+                            val validCustomers = payload.customers.filter { c ->
+                                val normP = normalizePhone(c.phone)
+                                normP.isNotBlank() && normP.any { it.isDigit() }
+                            }.distinctBy { normalizePhone(it.phone) }
+                            val cleanCustomers = validCustomers.map { c ->
+                                c.copy(
+                                    id = 0L,
+                                    name = c.name.trim().ifBlank { "مشتری محترم" },
+                                    phone = normalizePhone(c.phone)
+                                )
+                            }
+                            val insertedCustomerIds = if (cleanCustomers.isNotEmpty()) {
+                                customerDao.insertCustomers(cleanCustomers)
+                            } else emptyList()
+                            validCustomers.forEachIndexed { idx, oldC ->
+                                val newId = insertedCustomerIds.getOrNull(idx) ?: 0L
+                                val normP = normalizePhone(oldC.phone)
+                                if (oldC.id > 0L && newId > 0L) customerIdMap[oldC.id] = newId
+                                if (normP.isNotBlank() && newId > 0L) phoneToCustomerId[normP] = newId
+                            }
+                            payload.customers.forEach { oldC ->
+                                val normP = normalizePhone(oldC.phone)
+                                val mapped = phoneToCustomerId[normP]
+                                if (oldC.id > 0L && mapped != null) customerIdMap[oldC.id] = mapped
+                            }
+                            restoredCustomersCount = cleanCustomers.size
+                        } else {
+                            val existingCustomers = customerDao.getAllCustomersList()
+                            val existingByPhone = mutableMapOf<String, com.example.data.db.CustomerEntity>()
+                            val existingLegacyByName = mutableMapOf<String, com.example.data.db.CustomerEntity>()
+                            existingCustomers.forEach { ex ->
+                                val normP = normalizePhone(ex.phone)
+                                if (normP.isNotBlank() && normP.any { it.isDigit() }) {
+                                    existingByPhone[normP] = ex
+                                    phoneToCustomerId[normP] = ex.id
+                                } else if (ex.name.isNotBlank()) {
+                                    existingLegacyByName.putIfAbsent(ex.name.trim().lowercase(), ex)
+                                }
+                            }
+                            for (c in payload.customers) {
+                                val normP = normalizePhone(c.phone)
+                                val hasValidPhone = normP.isNotBlank() && normP.any { it.isDigit() }
+                                if (!hasValidPhone) {
+                                    val legacyMatch = existingLegacyByName[c.name.trim().lowercase()]
+                                    if (legacyMatch != null && c.id > 0L) {
+                                        customerIdMap[c.id] = legacyMatch.id
+                                    }
+                                    continue
+                                }
+                                val match = existingByPhone[normP]
+                                if (match != null) {
+                                    val merged = match.copy(
+                                        name = if (match.name.isBlank()) c.name else match.name,
+                                        totalPurchasesCount = maxOf(match.totalPurchasesCount, c.totalPurchasesCount),
+                                        totalPurchasesAmount = maxOf(match.totalPurchasesAmount, c.totalPurchasesAmount),
+                                        bankAccountsJson = match.bankAccountsJson.ifBlank { c.bankAccountsJson }
+                                    )
+                                    customerDao.updateCustomer(merged)
+                                    existingByPhone[normP] = merged
+                                    if (c.id > 0L) customerIdMap[c.id] = match.id
+                                } else {
+                                    val entityToInsert = c.copy(
+                                        id = 0L,
+                                        name = c.name.trim().ifBlank { "مشتری محترم" },
+                                        phone = normP
+                                    )
+                                    val newId = customerDao.insertCustomer(entityToInsert)
+                                    if (c.id > 0L) customerIdMap[c.id] = newId
+                                    existingByPhone[normP] = entityToInsert.copy(id = newId)
+                                    phoneToCustomerId[normP] = newId
+                                    restoredCustomersCount++
+                                }
+                            }
+                        }
+
+                        // ۲. نگاشت و بازیابی موجودی انبار (همراه با اتصال مجدد parentId و سریال‌ها)
+                        val invIdMap = mutableMapOf<Long, Long>()
+                        val existingInvById = mutableMapOf<Long, com.example.data.db.GoldItemEntity>()
+                        val occupiedTokens = mutableSetOf<String>()
+                        val tokenToExistingItem = mutableMapOf<String, com.example.data.db.GoldItemEntity>()
+                        val newlyInsertedInvPairs = mutableListOf<Pair<com.example.data.db.GoldItemEntity, com.example.data.db.GoldItemEntity>>()
+                        var restoredInventoryCount = 0
+
+                        if (!replaceExisting) {
+                            val existingInv = inventoryDao.getAllInventoryList()
+                            existingInv.forEach { ex ->
+                                existingInvById[ex.id] = ex
+                                val tokens = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(ex)
+                                occupiedTokens.addAll(tokens)
+                                tokens.forEach { t -> tokenToExistingItem.putIfAbsent(t, ex) }
+                            }
+                        }
+
+                        for (item in payload.inventory) {
+                            val normPrimary = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(item.barcode)
+                            if (normPrimary.isBlank()) continue
+                            val candidateTokens = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(item)
+
+                            if (!replaceExisting) {
+                                val conflictToken = candidateTokens.firstOrNull { occupiedTokens.contains(it) }
+                                if (conflictToken != null) {
+                                    val matchedExisting = tokenToExistingItem[conflictToken]
+                                    if (matchedExisting != null && item.id > 0L) {
+                                        invIdMap[item.id] = matchedExisting.id
+                                    }
+                                    continue
+                                }
+                            }
+
+                            val newId = inventoryDao.insertItem(item.copy(id = 0L, parentId = 0L))
+                            val insertedItem = item.copy(id = newId, parentId = 0L)
+                            if (item.id > 0L) invIdMap[item.id] = newId
+                            existingInvById[newId] = insertedItem
+                            occupiedTokens.addAll(candidateTokens)
+                            candidateTokens.forEach { t -> tokenToExistingItem.putIfAbsent(t, insertedItem) }
+                            newlyInsertedInvPairs.add(item to insertedItem)
+                            restoredInventoryCount++
+                        }
+
+                        // بازسازی دقیق parentId برای زیرپارت‌ها (و ارتقای گروه بدون سرپرست در صورت نیاز)
+                        val orphanGroupRoots = mutableMapOf<Long, Long>()
+                        val finalFamilyRootByNewId = mutableMapOf<Long, Long>()
+                        for ((oldItem, inserted) in newlyInsertedInvPairs) {
+                            if (oldItem.parentId > 0L) {
+                                val mappedParentNewId = invIdMap[oldItem.parentId]
+                                if (mappedParentNewId != null) {
+                                    val targetParentEntity = existingInvById[mappedParentNewId]
+                                    val trueRootId = if (targetParentEntity != null && targetParentEntity.parentId > 0L) {
+                                        targetParentEntity.parentId
+                                    } else {
+                                        mappedParentNewId
+                                    }
+                                    if (trueRootId > 0L && trueRootId != inserted.id) {
+                                        val updated = inserted.copy(parentId = trueRootId)
+                                        inventoryDao.updateItem(updated)
+                                        existingInvById[inserted.id] = updated
+                                        finalFamilyRootByNewId[inserted.id] = trueRootId
+                                    } else {
+                                        finalFamilyRootByNewId[inserted.id] = inserted.id
+                                    }
+                                }
+                            } else {
+                                finalFamilyRootByNewId[inserted.id] = inserted.id
+                            }
+                        }
+                        for ((oldItem, inserted) in newlyInsertedInvPairs) {
+                            if (oldItem.parentId > 0L && invIdMap[oldItem.parentId] == null) {
+                                val promotedRootId = orphanGroupRoots[oldItem.parentId]
+                                if (promotedRootId == null) {
+                                    orphanGroupRoots[oldItem.parentId] = inserted.id
+                                    invIdMap[oldItem.parentId] = inserted.id
+                                    finalFamilyRootByNewId[inserted.id] = inserted.id
+                                } else if (promotedRootId != inserted.id) {
+                                    val updated = inserted.copy(parentId = promotedRootId)
+                                    inventoryDao.updateItem(updated)
+                                    existingInvById[inserted.id] = updated
+                                    finalFamilyRootByNewId[inserted.id] = promotedRootId
+                                }
+                            }
+                        }
+
+                        // ۳. نگاشت و بازیابی فاکتورها
+                        val invoiceIdMap = mutableMapOf<Long, Long>()
+                        val invoiceNumberToId = mutableMapOf<String, Long>()
+                        val invoicesNeedingCreditRemap = mutableListOf<com.example.data.db.SalesInvoiceEntity>()
+                        var restoredInvoicesCount = 0
+
+                        if (replaceExisting) {
+                            val cleanInvoices = payload.invoices.map { inv ->
+                                val mappedCustomerId = customerIdMap[inv.customerId]
+                                    ?: phoneToCustomerId[normalizePhone(inv.customerPhone)]
+                                    ?: 0L
+                                inv.copy(id = 0L, customerId = mappedCustomerId)
+                            }
+                            val insertedInvIds = if (cleanInvoices.isNotEmpty()) {
+                                salesInvoiceDao.insertInvoices(cleanInvoices)
+                            } else emptyList()
+                            payload.invoices.forEachIndexed { idx, oldInv ->
+                                val newId = insertedInvIds.getOrNull(idx) ?: 0L
+                                val mappedCustomerId = cleanInvoices.getOrNull(idx)?.customerId ?: 0L
+                                if (oldInv.id > 0L && newId > 0L) invoiceIdMap[oldInv.id] = newId
+                                val num = oldInv.invoiceNumber.trim()
+                                if (num.isNotBlank() && newId > 0L) invoiceNumberToId[num] = newId
+                                if (newId > 0L && (oldInv.appliedCreditId > 0L || oldInv.appliedCreditDetailsJson.isNotBlank())) {
+                                    invoicesNeedingCreditRemap.add(oldInv.copy(id = newId, customerId = mappedCustomerId))
+                                }
+                            }
+                            restoredInvoicesCount = cleanInvoices.size
+                        } else {
+                            val existingInvoices = salesInvoiceDao.getAllInvoicesList()
+                            val existingByNumber = mutableMapOf<String, com.example.data.db.SalesInvoiceEntity>()
+                            existingInvoices.forEach { ex ->
+                                val num = ex.invoiceNumber.trim()
+                                if (num.isNotBlank()) {
+                                    existingByNumber[num] = ex
+                                    invoiceNumberToId[num] = ex.id
+                                }
+                            }
+                            for (inv in payload.invoices) {
+                                val trimmedNum = inv.invoiceNumber.trim()
+                                val match = if (trimmedNum.isNotBlank()) existingByNumber[trimmedNum] else null
+                                val mappedCustomerId = customerIdMap[inv.customerId]
+                                    ?: phoneToCustomerId[normalizePhone(inv.customerPhone)]
+                                    ?: match?.customerId
+                                    ?: 0L
+                                if (match != null) {
+                                    val updated = inv.copy(id = match.id, customerId = mappedCustomerId)
+                                    salesInvoiceDao.updateInvoice(updated)
+                                    if (updated.isVoided || updated.isSettled || !updated.hasDueReminder) {
+                                        invoiceIdsToCancelAlarms.add(match.id)
+                                    }
+                                    if (inv.id > 0L) invoiceIdMap[inv.id] = match.id
+                                    invoiceNumberToId[trimmedNum] = match.id
+                                    if (updated.appliedCreditId > 0L || updated.appliedCreditDetailsJson.isNotBlank()) {
+                                        invoicesNeedingCreditRemap.add(updated)
+                                    }
+                                } else {
+                                    val toInsert = inv.copy(id = 0L, customerId = mappedCustomerId)
+                                    val newId = salesInvoiceDao.insertInvoice(toInsert)
+                                    val inserted = toInsert.copy(id = newId)
+                                    if (inv.id > 0L) invoiceIdMap[inv.id] = newId
+                                    if (trimmedNum.isNotBlank()) {
+                                        existingByNumber[trimmedNum] = inserted
+                                        invoiceNumberToId[trimmedNum] = newId
+                                    }
+                                    if (inserted.appliedCreditId > 0L || inserted.appliedCreditDetailsJson.isNotBlank()) {
+                                        invoicesNeedingCreditRemap.add(inserted)
+                                    }
+                                    restoredInvoicesCount++
+                                }
+                            }
+                        }
+
+                        // ۴. نگاشت و بازیابی اعتبارات خرید مشتریان (با اتصال به شناسه‌های جدید مشتری و فاکتور)
+                        val creditIdMap = mutableMapOf<Long, Long>()
+                        var restoredCreditsCount = 0
+                        if (payload.customerCredits.isNotEmpty()) {
+                            val existingCreditsByKey = if (!replaceExisting) {
+                                customerCreditDao.getAllCreditsList().associateBy {
+                                    "${it.sourceInvoiceNumber.trim()}|${normalizePhone(it.customerPhone)}|${it.originType}|${it.createdAt}|${it.originalAmount.toLong()}"
+                                }.toMutableMap()
+                            } else mutableMapOf()
+
+                            for (cr in payload.customerCredits) {
+                                val dedupKey = "${cr.sourceInvoiceNumber.trim()}|${normalizePhone(cr.customerPhone)}|${cr.originType}|${cr.createdAt}|${cr.originalAmount.toLong()}"
+                                if (!replaceExisting) {
+                                    val existingMatch = existingCreditsByKey[dedupKey]
+                                    if (existingMatch != null) {
+                                        if (cr.id > 0L) creditIdMap[cr.id] = existingMatch.id
+                                        continue
+                                    }
+                                }
+                                val mappedCustomerId = customerIdMap[cr.customerId]
+                                    ?: phoneToCustomerId[normalizePhone(cr.customerPhone)]
+                                    ?: 0L
+                                val mappedSourceInvId = if (cr.sourceInvoiceId > 0L) {
+                                    invoiceIdMap[cr.sourceInvoiceId]
+                                        ?: cr.sourceInvoiceNumber.trim().takeIf { it.isNotBlank() }?.let { invoiceNumberToId[it] }
+                                        ?: 0L
+                                } else 0L
+                                val mappedConsumedInvId = if (cr.consumedInvoiceId > 0L) {
+                                    invoiceIdMap[cr.consumedInvoiceId]
+                                        ?: cr.consumedInvoiceNumber.trim().takeIf { it.isNotBlank() }?.let { invoiceNumberToId[it] }
+                                        ?: 0L
+                                } else 0L
+
+                                val newCredit = cr.copy(
+                                    id = 0L,
+                                    customerId = mappedCustomerId,
+                                    sourceInvoiceId = mappedSourceInvId,
+                                    consumedInvoiceId = mappedConsumedInvId
+                                )
+                                val newCreditId = customerCreditDao.insertCredit(newCredit)
+                                if (cr.id > 0L) creditIdMap[cr.id] = newCreditId
+                                existingCreditsByKey[dedupKey] = newCredit.copy(id = newCreditId)
+                                restoredCreditsCount++
+                            }
+                        }
+
+                        // ۴-ب. به‌روزرسانی ارجاعات اعتبار خرید داخل فاکتورها (appliedCreditId و JSON جزئیات)
+                        for (inv in invoicesNeedingCreditRemap) {
+                            val newAppliedId = if (inv.appliedCreditId > 0L) {
+                                creditIdMap[inv.appliedCreditId] ?: inv.appliedCreditId
+                            } else 0L
+                            val newDetailsJson = remapAppliedCreditDetailsJson(inv.appliedCreditDetailsJson, creditIdMap, invoiceIdMap)
+                            if (newAppliedId != inv.appliedCreditId || newDetailsJson != inv.appliedCreditDetailsJson) {
+                                salesInvoiceDao.updateInvoice(
+                                    inv.copy(
+                                        appliedCreditId = newAppliedId,
+                                        appliedCreditDetailsJson = newDetailsJson
+                                    )
+                                )
+                            }
+                        }
+
+                        // ۵. بازیابی اسناد بوته‌های ذوب و ری‌گیری با نگاشت شناسه‌های انبار
+                        var restoredMeltBatchesCount = 0
+                        if (payload.meltBatches.isNotEmpty()) {
+                            val existingMelt = if (!replaceExisting) meltBatchDao.getAllMeltBatchesList() else emptyList()
+                            val existingMeltBarcodes = existingMelt
+                                .mapNotNull { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it.abshodehBarcode).takeIf { b -> b.isNotBlank() } }
+                                .toMutableSet()
+                            val existingMeltFamilyKeys = existingMelt
+                                .map { "${it.abshodehFamilyId}|${it.sentAt}" }
+                                .toMutableSet()
+
+                            for (mb in payload.meltBatches) {
+                                val mappedRawFamily = if (mb.abshodehFamilyId > 0L) {
+                                    invIdMap[mb.abshodehFamilyId] ?: mb.abshodehFamilyId
+                                } else 0L
+                                val mappedFamilyId = finalFamilyRootByNewId[mappedRawFamily] ?: mappedRawFamily
+                                val normBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(mb.abshodehBarcode)
+                                val familyKey = "$mappedFamilyId|${mb.sentAt}"
+
+                                if (!replaceExisting &&
+                                    ((normBarcode.isNotBlank() && existingMeltBarcodes.contains(normBarcode)) ||
+                                        existingMeltFamilyKeys.contains(familyKey))
+                                ) {
+                                    continue
+                                }
+
+                                val remappedSourceCsv = mb.sourceItemIdsCsv
+                                    .split(",")
+                                    .mapNotNull { it.trim().toLongOrNull() }
+                                    .map { oldSrcId -> invIdMap[oldSrcId] ?: oldSrcId }
+                                    .distinct()
+                                    .joinToString(",")
+
+                                meltBatchDao.insertMeltBatch(
+                                    mb.copy(
+                                        id = 0L,
+                                        abshodehFamilyId = mappedFamilyId,
+                                        sourceItemIdsCsv = remappedSourceCsv
+                                    )
+                                )
+                                if (normBarcode.isNotBlank()) existingMeltBarcodes.add(normBarcode)
+                                existingMeltFamilyKeys.add(familyKey)
+                                restoredMeltBatchesCount++
+                            }
+                        }
+
+                        // ۶. بازیابی چک‌های دریافتی و پرداختی
+                        var restoredChequesCount = 0
+                        if (payload.cheques.isNotEmpty()) {
+                            val existingChequeKeys = if (!replaceExisting) {
+                                chequeDao.getAllChequesList().map { ch ->
+                                    "${ch.type.trim()}|${PersianFormatters.normalizeToEnglishDigits(ch.chequeNumber.trim())}|${PersianFormatters.normalizeToEnglishDigits(ch.dueDateShamsi.trim())}|${ch.amount.toLong()}"
+                                }.toMutableSet()
+                            } else mutableSetOf()
+
+                            for (ch in payload.cheques) {
+                                val key = "${ch.type.trim()}|${PersianFormatters.normalizeToEnglishDigits(ch.chequeNumber.trim())}|${PersianFormatters.normalizeToEnglishDigits(ch.dueDateShamsi.trim())}|${ch.amount.toLong()}"
+                                if (!replaceExisting && existingChequeKeys.contains(key)) continue
+                                val newChId = chequeDao.insertCheque(ch.copy(id = 0L))
+                                val insertedCheque = ch.copy(id = newChId)
+                                if (insertedCheque.hasAlarm && insertedCheque.status == ChequeEntity.STATUS_IN_PROGRESS) {
+                                    chequesToSchedule.add(insertedCheque)
+                                }
+                                existingChequeKeys.add(key)
+                                restoredChequesCount++
+                            }
+                        }
+
+                        // ۷. بازیابی هشدارهای قیمت
+                        var restoredAlertsCount = 0
+                        if (payload.priceAlerts.isNotEmpty()) {
+                            val existingAlertKeys = if (!replaceExisting) {
+                                priceAlertDao.getAllAlertsList().map { al ->
+                                    "${al.symbolKey.trim()}|${al.conditionType}|${al.targetPrice.toLong()}|${al.createdAt}"
+                                }.toMutableSet()
+                            } else mutableSetOf()
+
+                            for (al in payload.priceAlerts) {
+                                val key = "${al.symbolKey.trim()}|${al.conditionType}|${al.targetPrice.toLong()}|${al.createdAt}"
+                                if (!replaceExisting && existingAlertKeys.contains(key)) continue
+                                priceAlertDao.insertAlert(al.copy(id = 0L))
+                                existingAlertKeys.add(key)
+                                restoredAlertsCount++
+                            }
+                        }
+
+                        val hasActiveAlerts = priceAlertDao.getActiveAlerts().isNotEmpty()
+                        val activeUnsettledInvoices = salesInvoiceDao.getAllUnsettledInvoicesSync()
+
+                        RestoreCommitResult(
+                            restoredCustomersCount = restoredCustomersCount,
+                            restoredInvoicesCount = restoredInvoicesCount,
+                            restoredInventoryCount = restoredInventoryCount,
+                            restoredCreditsCount = restoredCreditsCount,
+                            restoredMeltBatchesCount = restoredMeltBatchesCount,
+                            restoredChequesCount = restoredChequesCount,
+                            restoredAlertsCount = restoredAlertsCount,
+                            invoiceIdsToCancelAlarms = invoiceIdsToCancelAlarms.distinct(),
+                            chequeIdsToCancelAlarms = chequeIdsToCancelAlarms.distinct(),
+                            chequesToSchedule = chequesToSchedule,
+                            hasActiveAlerts = hasActiveAlerts,
+                            activeUnsettledInvoices = activeUnsettledInvoices
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                val err = "⛔ ${e.message ?: "ساختار فایل پشتیبان نامعتبر است."}"
+                _toastEvents.emit(err)
+                withContext(Dispatchers.Main) {
+                    onComplete(false, err)
+                }
+                return@launch
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "restoreBackup DB transaction failed: ${e::class.java.simpleName}")
+                val err = "⛔ خطا در بازیابی اطلاعات؛ داده‌های فعلی بدون تغییر باقی ماندند."
+                _toastEvents.emit(err)
+                withContext(Dispatchers.Main) {
+                    onComplete(false, err)
+                }
+                return@launch
+            }
+
+            // عملیات جانبی (هشدارها، چک‌ها، SharedPreferences و وضعیت رابط کاربری) صرفاً پس از موفقیت قطعی تراکنش
+            try {
+                onAfterRestoreCommitForTest?.invoke()
+                if (replaceExisting) {
+                    _uiState.update {
+                        it.copy(
+                            invoiceGoldItems = emptyList(),
+                            scannedBarcode = null,
+                            outOfStockAlertMessage = null
+                        )
+                    }
+                }
+
+                commitResult.invoiceIdsToCancelAlarms.forEach { oldInvId ->
+                    com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(context, oldInvId)
+                }
+                commitResult.chequeIdsToCancelAlarms.forEach { oldChId ->
+                    ChequeReminderManager.cancelChequeAlarms(context, oldChId)
+                }
+                commitResult.chequesToSchedule.forEach { insertedCheque ->
+                    ChequeReminderManager.scheduleChequeAlarms(context, insertedCheque)
+                }
+
+                if (commitResult.hasActiveAlerts) {
+                    com.example.data.alert.PriceAlertManager.scheduleNextCheck(context)
+                    com.example.data.alert.PriceAlertManager.checkAlertsNow(context)
+                } else {
+                    com.example.data.alert.PriceAlertManager.cancelSchedule(context)
+                }
+
+                commitResult.activeUnsettledInvoices.forEach { inv ->
+                    if (!inv.isVoided && !inv.isSettled && inv.hasDueReminder && inv.dueDateShamsi.isNotBlank()) {
+                        com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(context, inv)
+                    }
+                }
+
+                // ۸. بازیابی تنظیمات فروشگاه، لوگو، حساب‌های بانکی، کارتخوان‌ها، تخفیف‌ها، چاپ لیبل و دسته‌بندی‌ها
+                var settingsRestored = false
+                payload.storeSettings?.let { s ->
+                    settingsRestored = true
+                    if (replaceExisting) {
+                        SellerProfilePreferences.saveProfile(
+                            context = context,
+                            storeName = s.storeName,
+                            phone = s.storePhone,
+                            address = s.storeAddress,
+                            isEnabled = s.isSellerProfileEnabled
+                        )
+                        SellerProfilePreferences.setSellerMode(context, s.isSellerMode)
+                        if (s.logoBase64.isNotBlank()) {
+                            SellerProfilePreferences.saveLogoFromBase64(context, s.logoBase64)
+                        } else {
+                            SellerProfilePreferences.removeLogo(context)
+                        }
+                        SellerProfilePreferences.saveBankAccounts(context, s.bankAccounts)
+                        SellerProfilePreferences.savePosDevices(context, s.posDevices)
+                        if (s.discountPresets.isNotEmpty()) {
+                            SellerProfilePreferences.saveDiscountPresets(context, s.discountPresets)
+                        }
+                        s.labelPrintConfig?.let { lp ->
+                            com.example.data.preferences.LabelPrintPreferences.saveConfig(context, lp)
+                        }
+                        if (s.inventoryCategories.isNotEmpty()) {
+                            _uiState.update { it.copy(inventoryCategories = s.inventoryCategories) }
+                            saveInventoryCategories(s.inventoryCategories)
+                        }
+                    } else {
+                        val curProfile = SellerProfilePreferences.getProfile(context)
+                        SellerProfilePreferences.saveProfile(
+                            context = context,
+                            storeName = curProfile.storeName.ifBlank { s.storeName },
+                            phone = curProfile.phone.ifBlank { s.storePhone },
+                            address = curProfile.address.ifBlank { s.storeAddress },
+                            isEnabled = curProfile.isEnabled
+                        )
+                        if (curProfile.logoPath.isNullOrBlank() && s.logoBase64.isNotBlank()) {
+                            SellerProfilePreferences.saveLogoFromBase64(context, s.logoBase64)
+                        }
+
+                        val curBanks = SellerProfilePreferences.getBankAccounts(context)
+                        val bankKeys = curBanks.map {
+                            "${it.bankName.trim()}|${it.effectiveAccountNumber}|${it.effectiveCardNumber}|${it.effectiveShabaNumber}"
+                        }.toSet()
+                        val mergedBanks = curBanks + s.bankAccounts.filter {
+                            "${it.bankName.trim()}|${it.effectiveAccountNumber}|${it.effectiveCardNumber}|${it.effectiveShabaNumber}" !in bankKeys
+                        }
+                        if (mergedBanks.size > curBanks.size) {
+                            SellerProfilePreferences.saveBankAccounts(context, mergedBanks)
+                        }
+
+                        val curPos = SellerProfilePreferences.getPosDevices(context)
+                        val posKeys = curPos.map { "${it.name.trim()}|${it.terminalNumber.trim()}" }.toSet()
+                        val mergedPos = curPos + s.posDevices.filter {
+                            "${it.name.trim()}|${it.terminalNumber.trim()}" !in posKeys
+                        }
+                        if (mergedPos.size > curPos.size) {
+                            SellerProfilePreferences.savePosDevices(context, mergedPos)
+                        }
+
+                        if (s.discountPresets.isNotEmpty()) {
+                            val mergedDiscounts = (SellerProfilePreferences.getDiscountPresets(context) + s.discountPresets)
+                                .filter { it > 0.0 }
+                                .distinct()
+                                .sorted()
+                            SellerProfilePreferences.saveDiscountPresets(context, mergedDiscounts)
+                        }
+
+                        val lpPrefs = context.getSharedPreferences("gold_label_print_prefs", android.content.Context.MODE_PRIVATE)
+                        if (!lpPrefs.contains("label_type") && s.labelPrintConfig != null) {
+                            com.example.data.preferences.LabelPrintPreferences.saveConfig(context, s.labelPrintConfig)
+                        }
+
+                        if (s.inventoryCategories.isNotEmpty()) {
+                            val mergedCats = (_uiState.value.inventoryCategories + s.inventoryCategories)
+                                .map { it.trim() }
+                                .filter { it.isNotBlank() }
+                                .distinct()
+                            _uiState.update { it.copy(inventoryCategories = mergedCats) }
+                            saveInventoryCategories(mergedCats)
+                        }
+                    }
+                    loadAppearanceSettings()
+                }
+
+                val summaryParts = buildList {
+                    if (commitResult.restoredCustomersCount > 0 || replaceExisting) {
+                        add("${PersianFormatters.toPersianDigits(commitResult.restoredCustomersCount.toString())} مشتری")
+                    }
+                    if (commitResult.restoredInvoicesCount > 0 || replaceExisting) {
+                        add("${PersianFormatters.toPersianDigits(commitResult.restoredInvoicesCount.toString())} فاکتور")
+                    }
+                    if (commitResult.restoredInventoryCount > 0 || replaceExisting) {
+                        add("${PersianFormatters.toPersianDigits(commitResult.restoredInventoryCount.toString())} قلم انبار")
+                    }
+                    if (commitResult.restoredCreditsCount > 0) {
+                        add("${PersianFormatters.toPersianDigits(commitResult.restoredCreditsCount.toString())} اعتبار خرید")
+                    }
+                    if (commitResult.restoredMeltBatchesCount > 0) {
+                        add("${PersianFormatters.toPersianDigits(commitResult.restoredMeltBatchesCount.toString())} سند ذوب")
+                    }
+                    if (commitResult.restoredChequesCount > 0) {
+                        add("${PersianFormatters.toPersianDigits(commitResult.restoredChequesCount.toString())} چک")
+                    }
+                    if (commitResult.restoredAlertsCount > 0) {
+                        add("${PersianFormatters.toPersianDigits(commitResult.restoredAlertsCount.toString())} هشدار قیمت")
+                    }
+                    if (settingsRestored) {
+                        add("تنظیمات فروشگاه و لیبل")
+                    }
+                }
+                val msg = if (summaryParts.isNotEmpty()) {
+                    "بازیابی با موفقیت انجام شد: ${summaryParts.joinToString("، ")}"
+                } else {
+                    "فایل پشتیبان با موفقیت بررسی و با اطلاعات فعلی همگام‌سازی شد."
+                }
+                _toastEvents.emit(msg)
+                withContext(Dispatchers.Main) {
+                    onComplete(true, msg)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "restoreBackup post-commit side effects failed: ${e::class.java.simpleName}")
+                val partialErr = "⚠️ اطلاعات دیتابیس با موفقیت بازیابی و ثبت شد، اما در اجرای عملیات جانبی پس از بازیابی (تنظیمات فروشگاه یا زمان‌بندی هشدارها) خطا رخ داد."
+                _toastEvents.emit(partialErr)
+                withContext(Dispatchers.Main) {
+                    onComplete(false, partialErr)
+                }
+            }
+        }
+    }
+
+    fun updateSellerProfile(
+        storeName: String,
+        phone: String,
+        address: String,
+        isEnabled: Boolean,
+        showToast: Boolean = false
+    ) {
+        val app = getApplication<Application>()
+        SellerProfilePreferences.saveProfile(app, storeName, phone, address, isEnabled)
+        val profile = SellerProfilePreferences.getProfile(app)
+        _uiState.update {
+            it.copy(
+                sellerStoreName = profile.storeName,
+                sellerPhone = profile.phone,
+                sellerAddress = profile.address,
+                isSellerProfileEnabled = profile.isEnabled,
+                sellerLogoPath = profile.logoPath
+            )
+        }
+        if (showToast) {
+            viewModelScope.launch {
+                _toastEvents.emit("مشخصات فروشگاه برای فاکتور ذخیره شد")
+            }
+        }
+    }
+
+    fun updateSellerLogo(uri: android.net.Uri) {
+        val app = getApplication<Application>()
+        val path = SellerProfilePreferences.saveLogoFromUri(app, uri)
+        if (path != null) {
+            _uiState.update { it.copy(sellerLogoPath = path) }
+            viewModelScope.launch {
+                _toastEvents.emit("لوگوی فروشگاه با موفقیت ذخیره شد")
+            }
+        } else {
+            viewModelScope.launch {
+                _toastEvents.emit("خطا در بارگذاری تصویر لوگو")
+            }
+        }
+    }
+
+    fun removeSellerLogo() {
+        val app = getApplication<Application>()
+        SellerProfilePreferences.removeLogo(app)
+        _uiState.update { it.copy(sellerLogoPath = null) }
+        viewModelScope.launch {
+            _toastEvents.emit("لوگوی فروشگاه حذف شد")
+        }
+    }
+
+    fun toggleWalletBiometric(enabled: Boolean) {
+        val app = getApplication<Application>()
+        BiometricSecurityManager.setWalletLockEnabled(app, enabled)
+        _uiState.update { it.copy(isWalletBiometricEnabled = enabled) }
+    }
+
+    fun toggleDarkTheme(isDark: Boolean) {
+        val app = getApplication<Application>()
+        AppearancePreferences.setDarkTheme(app, isDark)
+        _uiState.update { it.copy(isDarkTheme = isDark) }
+    }
+
+    fun toggleGlassCards(enabled: Boolean) {
+        val app = getApplication<Application>()
+        AppearancePreferences.setGlassCards(app, enabled)
+        _uiState.update { it.copy(isGlassCardsEnabled = enabled) }
+    }
+
+    fun toggleShowMarketItemIllustrations(show: Boolean) {
+        val app = getApplication<Application>()
+        AppearancePreferences.setShowMarketItemIllustrations(app, show)
+        _uiState.update { it.copy(isShowMarketItemIllustrations = show) }
+    }
+
+    fun selectWallpaperPreset(presetId: String) {
+        val app = getApplication<Application>()
+        AppearancePreferences.setWallpaperPreset(app, presetId)
+        _uiState.update { it.copy(wallpaperPresetId = presetId) }
+    }
+
+    fun setCustomWallpaper(uri: String?) {
+        val app = getApplication<Application>()
+        AppearancePreferences.setCustomWallpaperUri(app, uri)
+        _uiState.update {
+            it.copy(
+                customWallpaperUri = uri,
+                wallpaperPresetId = if (uri != null) "custom_photo" else "default"
+            )
+        }
+        if (uri != null) {
+            AppearancePreferences.setWallpaperPreset(app, "custom_photo")
+        }
+    }
+
+    fun setYieldCalculatorSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isYieldCalculatorOpen = open) }
+    }
+
+    fun setChequeManagementSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isChequeManagementOpen = open) }
+    }
+
+    fun addCheque(cheque: ChequeEntity) {
+        if (cheque.amount <= 0L) {
+            viewModelScope.launch { _toastEvents.emit("⛔ مبلغ چک باید یک عدد معتبر و بیشتر از صفر باشد.") }
+            return
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val inserted = financialMutex.withLock {
+                    db.withTransaction {
+                        val id = chequeDao.insertCheque(cheque)
+                        cheque.copy(id = id)
+                    }
+                }
+                if (inserted.hasAlarm && inserted.status == ChequeEntity.STATUS_IN_PROGRESS) {
+                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), inserted)
+                }
+                _toastEvents.emit("چک با موفقیت ثبت شد")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "addCheque failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ثبت چک؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    fun updateCheque(cheque: ChequeEntity) {
+        if (cheque.amount <= 0L) {
+            viewModelScope.launch { _toastEvents.emit("⛔ مبلغ چک باید یک عدد معتبر و بیشتر از صفر باشد.") }
+            return
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        chequeDao.updateCheque(cheque)
+                    }
+                }
+                if (cheque.hasAlarm && cheque.status == ChequeEntity.STATUS_IN_PROGRESS) {
+                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), cheque)
+                } else {
+                    ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
+                }
+                _toastEvents.emit("تغییرات چک ذخیره شد")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateCheque failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در ویرایش چک؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    fun deleteCheque(cheque: ChequeEntity) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        chequeDao.deleteCheque(cheque)
+                    }
+                }
+                ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
+                _toastEvents.emit("چک حذف شد")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "deleteCheque failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در حذف چک؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    fun updateChequeStatus(cheque: ChequeEntity, newStatus: String) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        chequeDao.updateChequeStatus(cheque.id, newStatus)
+                    }
+                }
+                if (newStatus != ChequeEntity.STATUS_IN_PROGRESS) {
+                    ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
+                } else if (cheque.hasAlarm) {
+                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), cheque.copy(status = newStatus))
+                }
+                _toastEvents.emit("وضعیت چک به «$newStatus» تغییر یافت")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateChequeStatus failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در تغییر وضعیت چک؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    fun toggleChequeAlarm(cheque: ChequeEntity, enabled: Boolean) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        chequeDao.updateChequeAlarm(cheque.id, enabled)
+                    }
+                }
+                val updated = cheque.copy(hasAlarm = enabled)
+                if (enabled && updated.status == ChequeEntity.STATUS_IN_PROGRESS) {
+                    ChequeReminderManager.scheduleChequeAlarms(getApplication(), updated)
+                } else {
+                    ChequeReminderManager.cancelChequeAlarms(getApplication(), cheque.id)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "toggleChequeAlarm failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در تغییر یادآور چک؛ تغییرات لغو شد.")
+            }
+        }
+    }
+
+    fun setPredictionSheetOpen(open: Boolean, symbol: String? = null) {
+        _uiState.update {
+            it.copy(
+                isPredictionSheetOpen = open,
+                selectedPredictionSymbol = symbol ?: it.selectedPredictionSymbol
+            )
+        }
+    }
+
+    fun setAlertsSheetOpen(open: Boolean, preSelectedSymbolKey: String? = null) {
+        _uiState.update {
+            it.copy(
+                isAlertsSheetOpen = open,
+                preSelectedAlertSymbolKey = preSelectedSymbolKey
+            )
+        }
+    }
+
+    fun setChatSheetOpen(open: Boolean) {
+        _uiState.update {
+            it.copy(isChatSheetOpen = open)
+        }
+    }
+
+    fun setNewsSheetOpen(open: Boolean) {
+        _uiState.update {
+            it.copy(isNewsSheetOpen = open)
+        }
+    }
+
+    fun setEconomicCalendarSheetOpen(open: Boolean) {
+        if (open) {
+            preloadEconomicCalendar()
+        }
+        _uiState.update {
+            it.copy(isEconomicCalendarOpen = open)
+        }
+    }
+
+    fun setLearningIdeasOpen(open: Boolean) {
+        _uiState.update {
+            it.copy(isLearningIdeasOpen = open)
+        }
+    }
+
+    fun setHelpGuideOpen(open: Boolean) {
+        _uiState.update {
+            it.copy(isHelpGuideOpen = open)
+        }
+    }
+
+    fun setContactUsOpen(open: Boolean) {
+        _uiState.update {
+            it.copy(isContactUsOpen = open)
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update {
+            it.copy(isUpdateAvailable = false)
+        }
+    }
+
+    private fun checkRatingPrompt() {
+        viewModelScope.launch {
+            val shouldShow = AppRatingPreferences.checkShouldShowRatingPrompt(getApplication())
+            if (shouldShow) {
+                // Short delay so it appears smoothly after the UI is loaded
+                delay(2000)
+                _uiState.update {
+                    it.copy(showRatingDialog = true)
+                }
+            }
+        }
+    }
+
+    fun dismissRatingDialog() {
+        AppRatingPreferences.markRatingPromptShown(getApplication())
+        _uiState.update {
+            it.copy(showRatingDialog = false)
+        }
+    }
+
+    fun openRatingDialogManual() {
+        _uiState.update {
+            it.copy(showRatingDialog = true)
+        }
+    }
+
+    fun confirmRateInBazaar() {
+        AppRatingPreferences.markUserRated(getApplication())
+        _uiState.update {
+            it.copy(showRatingDialog = false)
+        }
+    }
+
+    private fun checkForAppUpdate() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val url = URL("http://ntrading.ir/gold/update.txt")
+                val connection = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    requestMethod = "GET"
+                    useCaches = false
+                }
+                val responseCode = connection.responseCode
+                if (responseCode in 200..299) {
+                    val rawText = connection.inputStream.bufferedReader().use { it.readText() }.trim()
+                    // Extract clean numeric string (including decimal point)
+                    val cleanText = rawText.replace(Regex("[^0-9.]"), "")
+                    val remoteVersionDouble = cleanText.toDoubleOrNull()
+                    if (remoteVersionDouble != null && remoteVersionDouble > currentVersionDouble) {
+                        _uiState.update {
+                            it.copy(
+                                isUpdateAvailable = true,
+                                remoteVersionText = rawText
+                            )
+                        }
+                    }
+                }
+                connection.disconnect()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("GoldCalculatorViewModel", "App update check failed: ${e::class.java.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * بررسی و دریافت تبلیغات فعال از سرور
+     * در صورت وجود تبلیغ، پاپ‌آپ از بالا ظاهر شده و پس از نمایش، بازدید در سرور ثبت می‌گردد.
+     */
+    fun fetchAdvertise() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ad = AdvertiseApiClient.fetchAdvertise()
+                if (ad != null && (ad.imageUrl.isNotBlank() || ad.title.isNotBlank())) {
+                    _uiState.update {
+                        it.copy(
+                            activeAdvertise = ad,
+                            isAdvertiseVisible = true
+                        )
+                    }
+                    // ثبت بازدید در سرور جهت شمارش معتبر و ابطال توکن یک‌بارمصرف
+                    if (ad.viewToken.isNotBlank()) {
+                        AdvertiseApiClient.registerView(ad.id, ad.viewToken)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("GoldCalculatorViewModel", "Advertise fetch failed: ${e::class.java.simpleName}")
+            }
+        }
+    }
+
+    fun dismissAdvertise() {
+        _uiState.update { it.copy(isAdvertiseVisible = false) }
+    }
+
+    // Price Alert Actions
+    fun addPriceAlert(
+        symbolKey: String,
+        symbolTitle: String,
+        targetPrice: Double,
+        conditionType: String,
+        validityDurationHours: Int,
+        note: String
+    ) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val expiresAt = if (validityDurationHours > 0) now + (validityDurationHours * 3600 * 1000L) else 0L
+            val alert = PriceAlertEntity(
+                symbolKey = symbolKey,
+                symbolTitle = symbolTitle,
+                targetPrice = targetPrice,
+                conditionType = conditionType,
+                validityDurationHours = validityDurationHours,
+                createdAt = now,
+                expiresAt = expiresAt,
+                isEnabled = true,
+                isTriggered = false,
+                note = note
+            )
+            priceAlertDao.insertAlert(alert)
+            _toastEvents.emit("هشدار نوسان قیمت برای $symbolTitle با موفقیت فعال شد")
+            // Schedule background checks for both foreground & closed app states
+            PriceAlertManager.scheduleNextCheck(getApplication(), PriceAlertManager.CHECK_INTERVAL_MS)
+            PriceAlertManager.triggerImmediateCheck(getApplication())
+            val currentMap = _uiState.value.marketItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
+            PriceAlertManager.checkAlertsNow(getApplication(), currentMap)
+        }
+    }
+
+    fun togglePriceAlert(id: Long, enabled: Boolean) {
+        viewModelScope.launch {
+            priceAlertDao.setAlertEnabled(id, enabled)
+            if (enabled) {
+                PriceAlertManager.scheduleNextCheck(getApplication(), PriceAlertManager.CHECK_INTERVAL_MS)
+                PriceAlertManager.triggerImmediateCheck(getApplication())
+                val currentMap = _uiState.value.marketItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
+                PriceAlertManager.checkAlertsNow(getApplication(), currentMap)
+                _toastEvents.emit("هشدار قیمت فعال شد")
+            } else {
+                if (priceAlertDao.getActiveAlerts().isEmpty()) {
+                    PriceAlertManager.cancelSchedule(getApplication())
+                }
+                _toastEvents.emit("هشدار قیمت غیرفعال شد")
+            }
+        }
+    }
+
+    fun deletePriceAlert(alert: PriceAlertEntity) {
+        viewModelScope.launch {
+            priceAlertDao.deleteAlert(alert)
+            if (priceAlertDao.getActiveAlerts().isEmpty()) {
+                PriceAlertManager.cancelSchedule(getApplication())
+            }
+            _toastEvents.emit("هشدار با موفقیت حذف شد")
+        }
+    }
+
+    /**
+     * فرمول دقیق و رسمی بازار طلا
+     */
+    fun calculateNow() {
+        // موقع محاسبه ابتدا , تبدیل به . شود و فقط عدد و . مجاز باشد
+        val cleanWeight = PersianFormatters.sanitizeDecimalInput(_uiState.value.weightInput)
+        val cleanWage = PersianFormatters.sanitizeDecimalInput(_uiState.value.wagePercentInput)
+        val cleanProfit = PersianFormatters.sanitizeDecimalInput(_uiState.value.profitPercentInput)
+        val cleanTax = PersianFormatters.sanitizeDecimalInput(_uiState.value.taxPercentInput)
+        val cleanWageFixed = PersianFormatters.sanitizeDecimalInput(_uiState.value.wageFixedInput)
+        val cleanCarat = PersianFormatters.sanitizeDecimalInput(_uiState.value.caratInput)
+
+        if (cleanWeight != _uiState.value.weightInput ||
+            cleanWage != _uiState.value.wagePercentInput ||
+            cleanProfit != _uiState.value.profitPercentInput ||
+            cleanTax != _uiState.value.taxPercentInput ||
+            cleanWageFixed != _uiState.value.wageFixedInput ||
+            cleanCarat != _uiState.value.caratInput
+        ) {
+            _uiState.update {
+                it.copy(
+                    weightInput = cleanWeight,
+                    wagePercentInput = cleanWage,
+                    profitPercentInput = cleanProfit,
+                    taxPercentInput = cleanTax,
+                    wageFixedInput = cleanWageFixed,
+                    caratInput = cleanCarat
+                )
+            }
+        }
+
+        val price = PersianFormatters.parseToman(_uiState.value.goldPriceInput)
+        val weightOrCountBd = MoneyMath.parseDecimal(cleanWeight)
+        val weightOrCount = weightOrCountBd.toDouble()
+        val carat = _uiState.value.carat
+        val wagePercentBd = MoneyMath.parseDecimal(cleanWage)
+        val profitPercentBd = MoneyMath.parseDecimal(cleanProfit)
+        val taxPercentBd = MoneyMath.parseDecimal(cleanTax)
+        val wageFixed = PersianFormatters.parseToman(cleanWageFixed)
+        val currentGoldType = _uiState.value.goldType
+        val currentCoinType = _uiState.value.selectedCoinType
+
+        val isCoin = currentGoldType == GoldType.COIN
+        val isParsian = isCoin && currentCoinType == CoinType.PARSIAN
+        val isStandardCoin = isCoin && !isParsian
+        val isNoWage = currentGoldType == GoldType.GOLD_NO_WAGE
+        val isMelted = currentGoldType == GoldType.GOLD_MELTED
+        val isIngot = currentGoldType == GoldType.GOLD_INGOT
+        val isBuy = _uiState.value.invoiceMode == InvoiceMode.BUY
+
+        val count = PersianFormatters.normalizeToEnglishDigits(_uiState.value.quantityInput)
+            .filter { it.isDigit() }
+            .toIntOrNull()
+            ?.coerceAtLeast(1) ?: 1
+
+        val isSeller = _uiState.value.isSellerMode
+        val stoneDeductionBd = if (isSeller && !isCoin && !isMelted && !isIngot) {
+            MoneyMath.parseDecimal(_uiState.value.stoneDeductionInput).max(BigDecimal.ZERO)
+        } else BigDecimal.ZERO
+        val stoneDeduction = stoneDeductionBd.toDouble()
+        val effectiveWeightBd = if (isStandardCoin) {
+            MoneyMath.bd(count)
+        } else if (isSeller && !isCoin && !isMelted && !isIngot && stoneDeductionBd > BigDecimal.ZERO) {
+            weightOrCountBd.subtract(stoneDeductionBd).max(BigDecimal.ZERO)
+        } else {
+            weightOrCountBd.max(BigDecimal.ZERO)
+        }
+
+        val accessoriesPrice = if (isSeller && !isCoin && !isMelted && !isIngot) PersianFormatters.parseToman(_uiState.value.accessoriesPriceInput) else 0L
+        val discountAmount = if (isSeller && !isBuy) PersianFormatters.parseToman(_uiState.value.discountAmountInput) else 0L
+
+        val pricing = MoneyMath.calculateGoldPricing(
+            goldType = currentGoldType,
+            coinType = currentCoinType,
+            isBuyMode = isBuy,
+            pricePerGramOrCoin = MoneyMath.bd(price),
+            effectiveWeight = effectiveWeightBd,
+            coinCount = count,
+            carat = carat,
+            wagePercent = wagePercentBd,
+            wageFixed = MoneyMath.bd(wageFixed),
+            profitPercent = profitPercentBd,
+            taxPercent = taxPercentBd,
+            accessoriesPrice = accessoriesPrice,
+            discountAmount = discountAmount
+        )
+
+        val calcResult = GoldCalculationResult(
+            finalSellPrice = pricing.finalSellPrice,
+            finalBuyPrice = pricing.finalBuyPrice,
+            rawGoldValue = pricing.rawGoldValue,
+            wageAmount = pricing.wageAmount,
+            profitAmount = pricing.profitAmount,
+            taxAmount = pricing.taxAmount,
+            rawGoldPricePerGram = price,
+            weight = effectiveWeightBd.toDouble(),
+            wagePercent = pricing.effectiveWagePercent,
+            profitPercent = profitPercentBd.toDouble(),
+            taxPercent = pricing.effectiveTaxPercent,
+            grossWeight = if (isStandardCoin) count.toDouble() else weightOrCount,
+            stoneDeductionWeight = stoneDeduction,
+            accessoriesPrice = accessoriesPrice,
+            discountAmount = discountAmount
+        )
+
+        _uiState.update { it.copy(result = calcResult) }
+        saveGoldSpecsToDb(immediate = false)
+    }
+
+    fun saveCurrentCalculationToHistory(forceSave: Boolean = false) {
+        viewModelScope.launch {
+            val res = _uiState.value.result ?: return@launch
+            val price = PersianFormatters.parseToman(_uiState.value.goldPriceInput)
+            val weightOrCount = PersianFormatters.parseAmount(_uiState.value.weightInput)
+            val carat = _uiState.value.carat
+            val wagePercent = PersianFormatters.parseAmount(_uiState.value.wagePercentInput)
+            val profitPercent = PersianFormatters.parseAmount(_uiState.value.profitPercentInput)
+            val taxPercent = PersianFormatters.parseAmount(_uiState.value.taxPercentInput)
+            val wageFixed = PersianFormatters.parseToman(_uiState.value.wageFixedInput)
+
+            val currentGoldType = _uiState.value.goldType
+            val currentCoinType = _uiState.value.selectedCoinType
+            val typeTitle = if (currentGoldType == GoldType.COIN) "${currentGoldType.title} (${currentCoinType.title})" else currentGoldType.title
+            val unit = if (currentGoldType == GoldType.COIN && currentCoinType != CoinType.PARSIAN) "عدد" else "گرم"
+            val effectiveWeightOrCount = if (currentGoldType == GoldType.COIN && currentCoinType != CoinType.PARSIAN) {
+                _uiState.value.quantityInput.toIntOrNull()?.toDouble() ?: 1.0
+            } else {
+                weightOrCount
+            }
+
+            val entity = CalculationEntity(
+                goldType = typeTitle,
+                goldPricePerGram = price,
+                weight = effectiveWeightOrCount,
+                carat = carat,
+                wagePercent = wagePercent,
+                profitPercent = profitPercent,
+                taxPercent = taxPercent,
+                finalSellPrice = res.finalSellPrice,
+                finalBuyPrice = res.finalBuyPrice,
+                profitAmount = res.profitAmount,
+                wageAmount = res.wageAmount,
+                rawGoldValue = res.rawGoldValue,
+                taxAmount = res.taxAmount,
+                timestamp = System.currentTimeMillis(),
+                note = "$typeTitle - ${if (currentGoldType == GoldType.COIN && currentCoinType != CoinType.PARSIAN) effectiveWeightOrCount.toInt() else effectiveWeightOrCount} $unit",
+                wageFixed = wageFixed,
+                goldTypeKey = currentGoldType.name,
+                coinTypeKey = currentCoinType.name
+            )
+
+            if (!forceSave) {
+                val existingList = withContext(Dispatchers.IO) {
+                    calculationDao.getAllHistoryList()
+                }
+                val isDuplicate = existingList.any { existing ->
+                    val existingWageFixed = if (existing.wageFixed > 0L) {
+                        existing.wageFixed
+                    } else if (existing.wagePercent == 0.0 && existing.wageAmount > 0L) {
+                        existing.wageAmount
+                    } else {
+                        0L
+                    }
+                    val entityWageFixed = if (entity.wageFixed > 0L) {
+                        entity.wageFixed
+                    } else if (entity.wagePercent == 0.0 && entity.wageAmount > 0L) {
+                        entity.wageAmount
+                    } else {
+                        0L
+                    }
+
+                    val sameType = existing.goldType == entity.goldType ||
+                        (existing.goldTypeKey.isNotBlank() && existing.goldTypeKey == entity.goldTypeKey &&
+                         (entity.goldTypeKey != GoldType.COIN.name || existing.coinTypeKey == entity.coinTypeKey))
+
+                    sameType &&
+                    kotlin.math.abs(existing.weight - entity.weight) < 0.0001 &&
+                    existing.goldPricePerGram == entity.goldPricePerGram &&
+                    existing.carat == entity.carat &&
+                    kotlin.math.abs(existing.wagePercent - entity.wagePercent) < 0.01 &&
+                    existingWageFixed == entityWageFixed &&
+                    kotlin.math.abs(existing.profitPercent - entity.profitPercent) < 0.01 &&
+                    kotlin.math.abs(existing.taxPercent - entity.taxPercent) < 0.01 &&
+                    existing.finalSellPrice == entity.finalSellPrice
+                }
+
+                if (isDuplicate) {
+                    _uiState.update {
+                        it.copy(
+                            showDuplicateAssetConfirmDialog = true,
+                            pendingAssetToSave = entity
+                        )
+                    }
+                    return@launch
+                }
+            }
+
+            withContext(Dispatchers.IO) {
+                calculationDao.insertCalculation(entity)
+            }
+            _uiState.update {
+                it.copy(
+                    showDuplicateAssetConfirmDialog = false,
+                    pendingAssetToSave = null
+                )
+            }
+            _toastEvents.emit("فاکتور با تمام جزئیات به دارایی‌های من اضافه شد")
+        }
+    }
+
+    fun confirmSaveDuplicateAsset() {
+        val pending = _uiState.value.pendingAssetToSave ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                calculationDao.insertCalculation(pending)
+            }
+            _uiState.update {
+                it.copy(
+                    showDuplicateAssetConfirmDialog = false,
+                    pendingAssetToSave = null
+                )
+            }
+            _toastEvents.emit("فاکتور مجدداً به دارایی‌های من اضافه شد")
+        }
+    }
+
+    fun dismissDuplicateAssetDialog() {
+        _uiState.update {
+            it.copy(
+                showDuplicateAssetConfirmDialog = false,
+                pendingAssetToSave = null
+            )
+        }
+    }
+
+    fun insertManualAsset(entity: CalculationEntity) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                calculationDao.insertCalculation(entity)
+            }
+            _toastEvents.emit("دارایی جدید «${entity.goldType}» با موفقیت به کیف پول اضافه شد")
+        }
+    }
+
+    fun deleteHistoryItem(item: CalculationEntity) {
+        viewModelScope.launch {
+            calculationDao.deleteCalculation(item)
+            _toastEvents.emit("فاکتور از دارایی‌ها حذف شد")
+        }
+    }
+
+    fun loadHistoryItem(item: CalculationEntity) {
+        // ۱. بازیابی نوع طلا
+        val recoveredGoldType = when {
+            item.goldTypeKey.isNotBlank() -> {
+                try { GoldType.valueOf(item.goldTypeKey) } catch (e: Exception) { null }
+            }
+            else -> null
+        } ?: when {
+            item.goldType.contains("سکه") -> GoldType.COIN
+            item.goldType.contains("بدون اجرت") -> GoldType.GOLD_NO_WAGE
+            item.goldType.contains("آبشده") -> GoldType.GOLD_MELTED
+            item.goldType.contains("شمش") -> GoldType.GOLD_INGOT
+            item.goldType.contains("۲۴") || item.goldType.contains("24") -> GoldType.GOLD_24K
+            else -> GoldType.GOLD_18K
+        }
+
+        // ۲. بازیابی نوع سکه
+        val recoveredCoinType = CoinType.resolve(
+            coinTypeKey = item.coinTypeKey,
+            goldTypeKey = item.goldTypeKey,
+            title = item.goldType,
+            carat = item.carat
+        ) ?: CoinType.EMAMI
+
+        // ۳. بازیابی اجرت ثابت
+        val recoveredWageFixed = if (item.wageFixed > 0L) {
+            item.wageFixed
+        } else if (item.wagePercent == 0.0 && item.wageAmount > 0L) {
+            item.wageAmount
+        } else {
+            0L
+        }
+
+        val formattedWeight = if (item.weight % 1.0 == 0.0) {
+            item.weight.toLong().toString()
+        } else {
+            item.weight.toString()
+        }
+
+        val isRecoveredParsian = recoveredGoldType == GoldType.COIN && recoveredCoinType == CoinType.PARSIAN
+        val isRecoveredStandardCoin = recoveredGoldType == GoldType.COIN && !isRecoveredParsian
+        val recoveredCoinCountStr = item.weight.toInt().coerceAtLeast(1).toString()
+        val recoveredMesghalStr = if (!isRecoveredStandardCoin && item.goldPricePerGram > 0L) {
+            val mesghalExact = MoneyMath.gramToMesghalPrice(item.goldPricePerGram)
+            (((mesghalExact + 500L) / 1000L) * 1000L).toString()
+        } else ""
+        _uiState.update {
+            it.copy(
+                goldType = recoveredGoldType,
+                selectedCoinType = recoveredCoinType,
+                goldPriceInput = item.goldPricePerGram.toString(),
+                mesghalPriceInput = if (it.isSellerMode && !isRecoveredStandardCoin && recoveredMesghalStr.isNotEmpty()) recoveredMesghalStr else it.mesghalPriceInput,
+                weightInput = if (isRecoveredStandardCoin) "1" else formattedWeight,
+                ingotUnitWeightInput = if (recoveredGoldType == GoldType.GOLD_INGOT) formattedWeight else it.ingotUnitWeightInput,
+                parsianUnitWeightInput = if (isRecoveredParsian) formattedWeight else it.parsianUnitWeightInput,
+                quantityInput = when {
+                    isRecoveredStandardCoin -> recoveredCoinCountStr
+                    recoveredGoldType == GoldType.GOLD_INGOT || isRecoveredParsian -> "1"
+                    else -> it.quantityInput
+                },
+                carat = item.carat,
+                caratInput = item.carat.toString(),
+                wagePercentInput = if (item.wagePercent % 1.0 == 0.0) item.wagePercent.toLong().toString() else item.wagePercent.toString(),
+                wageFixedInput = if (recoveredWageFixed > 0L) recoveredWageFixed.toString() else "0",
+                profitPercentInput = if (item.profitPercent % 1.0 == 0.0) item.profitPercent.toLong().toString() else item.profitPercent.toString(),
+                taxPercentInput = if (item.taxPercent % 1.0 == 0.0) item.taxPercent.toLong().toString() else item.taxPercent.toString(),
+                isHistoryOpen = false
+            )
+        }
+        calculateNow()
+    }
+
+    fun saveBankSettings(state: BankCalculatorEntity) {
+        viewModelScope.launch {
+            bankCalculatorDao.saveSettings(state)
+        }
+    }
+
+    fun saveYieldSettings(state: YieldCalculatorEntity) {
+        viewModelScope.launch {
+            yieldCalculatorDao.saveSettings(state)
+        }
+    }
+
+    /**
+     * پشتیبان‌گیری تمام دارایی‌های محلی در سرور زرافزار
+     */
+    fun backupAssetsToCloud(
+        user: ZarAfzarUser,
+        onResult: (ZarAfzarBackupResult) -> Unit
+    ) {
+        viewModelScope.launch {
+            val currentAssets = withContext(Dispatchers.IO) {
+                calculationDao.getAllHistoryList()
+            }
+            val result = ZarAfzarAssetsApiClient.backupAllAssets(user, currentAssets)
+            if (result.isSuccess) {
+                _toastEvents.emit("پشتیبان‌گیری با موفقیت انجام شد (${PersianFormatters.toPersianDigits(result.backedUpCount)} قلم در سرور ثبت شد)")
+            } else {
+                _toastEvents.emit(result.errorMessage ?: "خطا در پشتیبان‌گیری در سرور")
+            }
+            onResult(result)
+        }
+    }
+
+    /**
+     * استعلام دارایی‌های پشتیبان‌گیری شده از سرور زرافزار
+     */
+    fun fetchAssetsFromCloud(
+        user: ZarAfzarUser,
+        onResult: (ZarAfzarRestoreResult) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = ZarAfzarAssetsApiClient.getAssets(user)
+            if (result.isSuccess) {
+                val list = result.getOrNull() ?: emptyList()
+                onResult(ZarAfzarRestoreResult(isSuccess = true, assets = list))
+            } else {
+                val err = result.exceptionOrNull()?.message ?: "خطا در دریافت اطلاعات از سرور"
+                onResult(ZarAfzarRestoreResult(isSuccess = false, errorMessage = err))
+            }
+        }
+    }
+
+    private fun validateWalletRestoreEntities(entities: List<CalculationEntity>): String? {
+        if (entities.isEmpty()) {
+            return "⛔ فهرست دارایی‌های پشتیبان خالی است؛ اطلاعات فعلی دست‌نخورده باقی ماند."
+        }
+        val hasInvalidNumber = entities.any { item ->
+            item.goldPricePerGram < 0L ||
+                !item.weight.isFinite() || item.weight < 0.0 ||
+                !item.wagePercent.isFinite() || item.wagePercent < 0.0 ||
+                !item.profitPercent.isFinite() || item.profitPercent < 0.0 ||
+                !item.taxPercent.isFinite() || item.taxPercent < 0.0 ||
+                item.finalSellPrice < 0L ||
+                item.finalBuyPrice < 0L ||
+                item.profitAmount < 0L ||
+                item.wageAmount < 0L ||
+                item.rawGoldValue < 0L ||
+                item.taxAmount < 0L ||
+                item.wageFixed < 0L ||
+                item.carat !in 0..1000
+        }
+        if (hasInvalidNumber) {
+            return "⛔ مقادیر عددی نامعتبر در فایل پشتیبان دارایی‌ها یافت شد؛ عملیات بازیابی متوقف شد."
+        }
+        return null
+    }
+
+    private fun normalizeWalletRestoreEntities(
+        entities: List<CalculationEntity>,
+        replaceAll: Boolean
+    ): List<CalculationEntity> {
+        val seenIds = mutableSetOf<Long>()
+        return entities.map { entity ->
+            val safeId = if (replaceAll && entity.id > 0L && seenIds.add(entity.id)) {
+                entity.id
+            } else {
+                0L
+            }
+            entity.copy(id = safeId)
+        }
+    }
+
+    /**
+     * بازیابی و درج لیست دارایی‌ها (از فایل یا سرور) در دیتابیس محلی به‌صورت تراکنش اتمیک
+     */
+    fun restoreEntities(
+        entities: List<CalculationEntity>,
+        replaceAll: Boolean,
+        onComplete: (Int) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val validationError = validateWalletRestoreEntities(entities)
+            if (validationError != null) {
+                _toastEvents.emit(validationError)
+                return@launch
+            }
+            val normalizedEntities = normalizeWalletRestoreEntities(entities, replaceAll)
+            try {
+                withContext(Dispatchers.IO) {
+                    financialMutex.withLock {
+                        db.withTransaction {
+                            if (replaceAll) {
+                                calculationDao.clearAll()
+                            }
+                            calculationDao.insertCalculations(normalizedEntities)
+                        }
+                    }
+                }
+                _toastEvents.emit("${PersianFormatters.toPersianDigits(normalizedEntities.size)} دارایی با موفقیت در کیف پول بازیابی شد")
+                onComplete(normalizedEntities.size)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "restoreEntities failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در بازیابی دارایی‌ها؛ اطلاعات قبلی کیف پول بدون تغییر باقی ماند.")
+            }
+        }
+    }
+
+    /**
+     * بازیابی و درج دارایی‌های سرور در دیتابیس محلی به‌صورت تراکنش اتمیک
+     */
+    fun restoreAssetsFromCloud(
+        assets: List<ZarAfzarRemoteAsset>,
+        replaceAll: Boolean,
+        onComplete: (Int) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            if (assets.isEmpty()) {
+                _toastEvents.emit("⛔ هیچ دارایی‌ای از سرور برای بازیابی دریافت نشد؛ اطلاعات فعلی حفظ شد.")
+                return@launch
+            }
+            val entities = try {
+                assets.map { ZarAfzarAssetsApiClient.convertRemoteToEntity(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "convertRemoteToEntity failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ ساختار داده‌های دریافتی از سرور معتبر نیست؛ بازیابی متوقف شد.")
+                return@launch
+            }
+            val validationError = validateWalletRestoreEntities(entities)
+            if (validationError != null) {
+                _toastEvents.emit(validationError)
+                return@launch
+            }
+            val normalizedEntities = normalizeWalletRestoreEntities(entities, replaceAll)
+            try {
+                withContext(Dispatchers.IO) {
+                    financialMutex.withLock {
+                        db.withTransaction {
+                            if (replaceAll) {
+                                calculationDao.clearAll()
+                            }
+                            calculationDao.insertCalculations(normalizedEntities)
+                        }
+                    }
+                }
+                _toastEvents.emit("${PersianFormatters.toPersianDigits(normalizedEntities.size)} دارایی با موفقیت در کیف پول بازیابی شد")
+                onComplete(normalizedEntities.size)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "restoreAssetsFromCloud failed: ${e::class.java.simpleName}")
+                _toastEvents.emit("⛔ خطا در بازیابی دارایی‌های ابری؛ اطلاعات قبلی کیف پول بدون تغییر باقی ماند.")
+            }
+        }
+    }
+
+    data class InventoryReportData(
+        val allItems: List<com.example.data.db.GoldItemEntity>,
+        val filteredItems: List<com.example.data.db.GoldItemEntity>,
+        val bestSellingTitles: List<Pair<String, Int>>,
+        val worstSellingItems: List<com.example.data.db.GoldItemEntity>,
+        val totalAvailableWeight: Double,
+        val totalAvailableCount: Int,
+        val totalSoldCount: Int,
+        val availableYears: List<Int> = emptyList(),
+        val includeInactive: Boolean = false,
+        val inactiveCount: Int = 0,
+        val inactiveWeight: Double = 0.0,
+        val returnedCount: Int = 0,
+        val returnedWeight: Double = 0.0,
+        val inRepairOrMeltingCount: Int = 0,
+        val inRepairOrMeltingWeight: Double = 0.0
+    )
+
+    suspend fun getInventoryReportData(
+        dateFilter: Triple<Int, Int, Int>?,
+        applyFilter: Boolean = false,
+        includeInactive: Boolean = false
+    ): InventoryReportData {
+        val allItems = withContext(Dispatchers.IO) {
+            inventoryDao.getAllInventoryList()
+        }
+        val allInvoices = withContext(Dispatchers.IO) {
+            salesInvoiceDao.getAllInvoicesList()
+        }
+
+        val computed = com.example.data.util.InventoryReportUtil.buildInventoryReport(
+            allItems = allItems,
+            allInvoices = allInvoices,
+            dateFilter = dateFilter,
+            applyFilter = applyFilter,
+            includeInactive = includeInactive
+        )
+
+        return InventoryReportData(
+            allItems = computed.allItems,
+            filteredItems = computed.filteredItems,
+            bestSellingTitles = computed.bestSellingTitles,
+            worstSellingItems = computed.worstSellingItems,
+            totalAvailableWeight = computed.totalAvailableWeight,
+            totalAvailableCount = computed.totalAvailableCount,
+            totalSoldCount = computed.totalSoldCount,
+            availableYears = computed.availableYears,
+            includeInactive = computed.includeInactive,
+            inactiveCount = computed.inactiveCount,
+            inactiveWeight = computed.inactiveWeight,
+            returnedCount = computed.returnedCount,
+            returnedWeight = computed.returnedWeight,
+            inRepairOrMeltingCount = computed.inRepairOrMeltingCount,
+            inRepairOrMeltingWeight = computed.inRepairOrMeltingWeight
+        )
+    }
+}

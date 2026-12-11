@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">زرنگر</string>
+    <string name="widget_title">تابلو جامع طلا و نمادها زرنگر</string>
+    <string name="widget_description">نمایش لحظه‌ای قیمت طلا، سکه، ارزها و دسته‌بندی نمادهای بازار</string>
+    <string name="widget_gold_small_title">ویجت طلای ۱۸ عیار و مثقال</string>
+    <string name="widget_dollar_small_title">ویجت نرخ زنده دلار و تتر</string>
+    <string name="widget_euro_small_title">ویجت نرخ زنده یورو و درهم</string>
+    <string name="db_downgrade_title">نسخه قدیمی‌تر برنامه نصب شده است</string>
+    <string name="db_downgrade_description">اطلاعات مالی شما در این دستگاه با نسخه جدیدتر دیتابیس (نسخه %1$d) ذخیره شده است. برای جلوگیری از حذف یا آسیب به فاکتورها و سوابق، نسخه فعلی (نسخه %2$d) اجازه تغییر اطلاعات را ندارد.</string>
+    <string name="db_downgrade_hint">لطفاً نسخه جدیدتر برنامه زرنگر را نصب و اجرا کنید. تمام اطلاعات شما بدون تغییر حفظ شده‌اند.</string>
+    <string name="db_downgrade_exit_button">بستن برنامه</string>
+</resources>

@@ -1,0 +1,1660 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 34,
+    "identityHash": "45035180cd49122dab32d166a02b8840",
+    "entities": [
+      {
+        "tableName": "calculation_history",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `goldType` TEXT NOT NULL, `goldPricePerGram` INTEGER NOT NULL, `weight` REAL NOT NULL, `carat` INTEGER NOT NULL, `wagePercent` REAL NOT NULL, `profitPercent` REAL NOT NULL, `taxPercent` REAL NOT NULL, `finalSellPrice` INTEGER NOT NULL, `finalBuyPrice` INTEGER NOT NULL, `profitAmount` INTEGER NOT NULL, `wageAmount` INTEGER NOT NULL, `rawGoldValue` INTEGER NOT NULL, `taxAmount` INTEGER NOT NULL, `timestamp` INTEGER NOT NULL, `note` TEXT NOT NULL, `wageFixed` INTEGER NOT NULL, `goldTypeKey` TEXT NOT NULL, `coinTypeKey` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "goldType",
+            "columnName": "goldType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "goldPricePerGram",
+            "columnName": "goldPricePerGram",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "weight",
+            "columnName": "weight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "carat",
+            "columnName": "carat",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wagePercent",
+            "columnName": "wagePercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "profitPercent",
+            "columnName": "profitPercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "taxPercent",
+            "columnName": "taxPercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "finalSellPrice",
+            "columnName": "finalSellPrice",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "finalBuyPrice",
+            "columnName": "finalBuyPrice",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "profitAmount",
+            "columnName": "profitAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wageAmount",
+            "columnName": "wageAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawGoldValue",
+            "columnName": "rawGoldValue",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "taxAmount",
+            "columnName": "taxAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "timestamp",
+            "columnName": "timestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "note",
+            "columnName": "note",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wageFixed",
+            "columnName": "wageFixed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "goldTypeKey",
+            "columnName": "goldTypeKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "coinTypeKey",
+            "columnName": "coinTypeKey",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "bank_calculator_settings",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER NOT NULL, `selectedTab` INTEGER NOT NULL, `loanAmount` TEXT NOT NULL, `loanRate` TEXT NOT NULL, `loanTermMonths` TEXT NOT NULL, `depositAmount` TEXT NOT NULL, `depositRate` TEXT NOT NULL, `depositDaysInMonth` INTEGER NOT NULL, `rateDepositAmount` TEXT NOT NULL, `rateInterestReceived` TEXT NOT NULL, `rateDaysInMonth` INTEGER NOT NULL, `lastUpdated` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "selectedTab",
+            "columnName": "selectedTab",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "loanAmount",
+            "columnName": "loanAmount",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "loanRate",
+            "columnName": "loanRate",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "loanTermMonths",
+            "columnName": "loanTermMonths",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "depositAmount",
+            "columnName": "depositAmount",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "depositRate",
+            "columnName": "depositRate",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "depositDaysInMonth",
+            "columnName": "depositDaysInMonth",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rateDepositAmount",
+            "columnName": "rateDepositAmount",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rateInterestReceived",
+            "columnName": "rateInterestReceived",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rateDaysInMonth",
+            "columnName": "rateDaysInMonth",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastUpdated",
+            "columnName": "lastUpdated",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "price_alerts",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `symbolKey` TEXT NOT NULL, `symbolTitle` TEXT NOT NULL, `targetPrice` REAL NOT NULL, `conditionType` TEXT NOT NULL, `validityDurationHours` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `expiresAt` INTEGER NOT NULL, `isEnabled` INTEGER NOT NULL, `isTriggered` INTEGER NOT NULL, `triggeredAt` INTEGER, `lastTriggeredPrice` REAL, `note` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "symbolKey",
+            "columnName": "symbolKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "symbolTitle",
+            "columnName": "symbolTitle",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetPrice",
+            "columnName": "targetPrice",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "conditionType",
+            "columnName": "conditionType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "validityDurationHours",
+            "columnName": "validityDurationHours",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expiresAt",
+            "columnName": "expiresAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isEnabled",
+            "columnName": "isEnabled",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isTriggered",
+            "columnName": "isTriggered",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "triggeredAt",
+            "columnName": "triggeredAt",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "lastTriggeredPrice",
+            "columnName": "lastTriggeredPrice",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "note",
+            "columnName": "note",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "market_prices",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`symbolKey` TEXT NOT NULL, `title` TEXT NOT NULL, `price` REAL NOT NULL, `priceFormatted` TEXT NOT NULL, `changePercent` REAL NOT NULL, `sparklinePoints` TEXT NOT NULL, `currency` TEXT NOT NULL, `lastUpdatedTimestamp` INTEGER NOT NULL, `sourceTimestamp` INTEGER NOT NULL, `fetchTimestamp` INTEGER NOT NULL, PRIMARY KEY(`symbolKey`))",
+        "fields": [
+          {
+            "fieldPath": "symbolKey",
+            "columnName": "symbolKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "title",
+            "columnName": "title",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "price",
+            "columnName": "price",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "priceFormatted",
+            "columnName": "priceFormatted",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "changePercent",
+            "columnName": "changePercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sparklinePoints",
+            "columnName": "sparklinePoints",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "currency",
+            "columnName": "currency",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastUpdatedTimestamp",
+            "columnName": "lastUpdatedTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceTimestamp",
+            "columnName": "sourceTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fetchTimestamp",
+            "columnName": "fetchTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "symbolKey"
+          ]
+        }
+      },
+      {
+        "tableName": "yield_calculator_settings",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER NOT NULL, `selectedSymbolKey` TEXT NOT NULL, `purchaseYear` TEXT NOT NULL, `purchaseMonth` TEXT NOT NULL, `purchaseDay` TEXT NOT NULL, `selectedPreset` TEXT, `quantity` TEXT NOT NULL, `lastUpdated` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "selectedSymbolKey",
+            "columnName": "selectedSymbolKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "purchaseYear",
+            "columnName": "purchaseYear",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "purchaseMonth",
+            "columnName": "purchaseMonth",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "purchaseDay",
+            "columnName": "purchaseDay",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "selectedPreset",
+            "columnName": "selectedPreset",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "quantity",
+            "columnName": "quantity",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastUpdated",
+            "columnName": "lastUpdated",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "gold_specs_settings",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER NOT NULL, `goldType` TEXT NOT NULL, `selectedCoinType` TEXT NOT NULL, `goldPriceInput` TEXT NOT NULL, `weightInput` TEXT NOT NULL, `carat` INTEGER NOT NULL, `caratInput` TEXT NOT NULL, `wagePercentInput` TEXT NOT NULL, `profitPercentInput` TEXT NOT NULL, `taxPercentInput` TEXT NOT NULL, `wageFixedInput` TEXT NOT NULL, `lastUpdated` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "goldType",
+            "columnName": "goldType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "selectedCoinType",
+            "columnName": "selectedCoinType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "goldPriceInput",
+            "columnName": "goldPriceInput",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "weightInput",
+            "columnName": "weightInput",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "carat",
+            "columnName": "carat",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "caratInput",
+            "columnName": "caratInput",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wagePercentInput",
+            "columnName": "wagePercentInput",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "profitPercentInput",
+            "columnName": "profitPercentInput",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "taxPercentInput",
+            "columnName": "taxPercentInput",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wageFixedInput",
+            "columnName": "wageFixedInput",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastUpdated",
+            "columnName": "lastUpdated",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "customers",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `phone` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `totalPurchasesCount` INTEGER NOT NULL, `totalPurchasesAmount` INTEGER NOT NULL, `bankAccountsJson` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "name",
+            "columnName": "name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "phone",
+            "columnName": "phone",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalPurchasesCount",
+            "columnName": "totalPurchasesCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalPurchasesAmount",
+            "columnName": "totalPurchasesAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "bankAccountsJson",
+            "columnName": "bankAccountsJson",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "sales_invoices",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `invoiceNumber` TEXT NOT NULL, `dateShamsi` TEXT NOT NULL, `timestamp` INTEGER NOT NULL, `customerId` INTEGER NOT NULL, `customerName` TEXT NOT NULL, `customerPhone` TEXT NOT NULL, `itemTitle` TEXT NOT NULL, `goldType` TEXT NOT NULL, `carat` INTEGER NOT NULL, `grossWeight` REAL NOT NULL, `stoneDeductionWeight` REAL NOT NULL, `netGoldWeight` REAL NOT NULL, `pricePerGram` INTEGER NOT NULL, `mesghalPrice` INTEGER NOT NULL, `wagePercent` REAL NOT NULL, `wageAmount` INTEGER NOT NULL, `profitPercent` REAL NOT NULL, `profitAmount` INTEGER NOT NULL, `taxPercent` REAL NOT NULL, `taxAmount` INTEGER NOT NULL, `accessoriesPrice` INTEGER NOT NULL, `discountAmount` INTEGER NOT NULL, `finalPrice` INTEGER NOT NULL, `notes` TEXT NOT NULL, `paymentMethod` TEXT NOT NULL, `installmentPrepaymentMethod` TEXT NOT NULL, `paidAmount` INTEGER NOT NULL, `remainingAmount` INTEGER NOT NULL, `isSettled` INTEGER NOT NULL, `dueDateShamsi` TEXT NOT NULL, `dueTimestamp` INTEGER NOT NULL, `hasDueReminder` INTEGER NOT NULL, `bankAccountInfo` TEXT NOT NULL, `itemsJson` TEXT NOT NULL, `installmentsJson` TEXT NOT NULL, `invoiceType` TEXT NOT NULL, `isVoided` INTEGER NOT NULL, `voidReason` TEXT NOT NULL, `voidTimestamp` INTEGER NOT NULL, `returnedItemsJson` TEXT NOT NULL, `refundReceiptJson` TEXT NOT NULL, `appliedCreditId` INTEGER NOT NULL, `appliedCreditAmount` INTEGER NOT NULL, `appliedCreditDetailsJson` TEXT NOT NULL, `creditRefundToCustomerAmount` INTEGER NOT NULL, `creditRefundToCustomerMethod` TEXT NOT NULL, `creditRefundToCustomerInfo` TEXT NOT NULL, `replacedByInvoiceNumber` TEXT NOT NULL, `replacesInvoiceNumber` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "invoiceNumber",
+            "columnName": "invoiceNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dateShamsi",
+            "columnName": "dateShamsi",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "timestamp",
+            "columnName": "timestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerId",
+            "columnName": "customerId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerName",
+            "columnName": "customerName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerPhone",
+            "columnName": "customerPhone",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "itemTitle",
+            "columnName": "itemTitle",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "goldType",
+            "columnName": "goldType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "carat",
+            "columnName": "carat",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "grossWeight",
+            "columnName": "grossWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "stoneDeductionWeight",
+            "columnName": "stoneDeductionWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "netGoldWeight",
+            "columnName": "netGoldWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pricePerGram",
+            "columnName": "pricePerGram",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mesghalPrice",
+            "columnName": "mesghalPrice",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wagePercent",
+            "columnName": "wagePercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wageAmount",
+            "columnName": "wageAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "profitPercent",
+            "columnName": "profitPercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "profitAmount",
+            "columnName": "profitAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "taxPercent",
+            "columnName": "taxPercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "taxAmount",
+            "columnName": "taxAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "accessoriesPrice",
+            "columnName": "accessoriesPrice",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "discountAmount",
+            "columnName": "discountAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "finalPrice",
+            "columnName": "finalPrice",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "notes",
+            "columnName": "notes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "paymentMethod",
+            "columnName": "paymentMethod",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "installmentPrepaymentMethod",
+            "columnName": "installmentPrepaymentMethod",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "paidAmount",
+            "columnName": "paidAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "remainingAmount",
+            "columnName": "remainingAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isSettled",
+            "columnName": "isSettled",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dueDateShamsi",
+            "columnName": "dueDateShamsi",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dueTimestamp",
+            "columnName": "dueTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hasDueReminder",
+            "columnName": "hasDueReminder",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "bankAccountInfo",
+            "columnName": "bankAccountInfo",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "itemsJson",
+            "columnName": "itemsJson",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "installmentsJson",
+            "columnName": "installmentsJson",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "invoiceType",
+            "columnName": "invoiceType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isVoided",
+            "columnName": "isVoided",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "voidReason",
+            "columnName": "voidReason",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "voidTimestamp",
+            "columnName": "voidTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "returnedItemsJson",
+            "columnName": "returnedItemsJson",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "refundReceiptJson",
+            "columnName": "refundReceiptJson",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "appliedCreditId",
+            "columnName": "appliedCreditId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "appliedCreditAmount",
+            "columnName": "appliedCreditAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "appliedCreditDetailsJson",
+            "columnName": "appliedCreditDetailsJson",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "creditRefundToCustomerAmount",
+            "columnName": "creditRefundToCustomerAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "creditRefundToCustomerMethod",
+            "columnName": "creditRefundToCustomerMethod",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "creditRefundToCustomerInfo",
+            "columnName": "creditRefundToCustomerInfo",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "replacedByInvoiceNumber",
+            "columnName": "replacedByInvoiceNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "replacesInvoiceNumber",
+            "columnName": "replacesInvoiceNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "inventory",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `parentId` INTEGER NOT NULL, `barcode` TEXT NOT NULL, `title` TEXT NOT NULL, `goldType` TEXT NOT NULL, `weight` REAL NOT NULL, `carat` INTEGER NOT NULL, `stoneWeight` REAL NOT NULL, `netWeight` REAL NOT NULL, `wagePercent` REAL NOT NULL, `wageAmount` INTEGER NOT NULL, `purchasePricePerGram` INTEGER NOT NULL, `status` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `soldTimestamp` INTEGER NOT NULL, `soldInvoiceNumber` TEXT NOT NULL, `notes` TEXT NOT NULL, `imageUri` TEXT NOT NULL, `profitPercent` REAL NOT NULL, `quantity` INTEGER NOT NULL, `accessories` TEXT NOT NULL, `location` TEXT NOT NULL, `meltingFee` INTEGER NOT NULL, `burnedExpense` INTEGER NOT NULL, `assayNumber` TEXT NOT NULL, `isActive` INTEGER NOT NULL, `serialBarcodes` TEXT NOT NULL, `soldSerialBarcodes` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "parentId",
+            "columnName": "parentId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "barcode",
+            "columnName": "barcode",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "title",
+            "columnName": "title",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "goldType",
+            "columnName": "goldType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "weight",
+            "columnName": "weight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "carat",
+            "columnName": "carat",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "stoneWeight",
+            "columnName": "stoneWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "netWeight",
+            "columnName": "netWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wagePercent",
+            "columnName": "wagePercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wageAmount",
+            "columnName": "wageAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "purchasePricePerGram",
+            "columnName": "purchasePricePerGram",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "soldTimestamp",
+            "columnName": "soldTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "soldInvoiceNumber",
+            "columnName": "soldInvoiceNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "notes",
+            "columnName": "notes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "imageUri",
+            "columnName": "imageUri",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "profitPercent",
+            "columnName": "profitPercent",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "quantity",
+            "columnName": "quantity",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "accessories",
+            "columnName": "accessories",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "location",
+            "columnName": "location",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "meltingFee",
+            "columnName": "meltingFee",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "burnedExpense",
+            "columnName": "burnedExpense",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assayNumber",
+            "columnName": "assayNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isActive",
+            "columnName": "isActive",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "serialBarcodes",
+            "columnName": "serialBarcodes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "soldSerialBarcodes",
+            "columnName": "soldSerialBarcodes",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_inventory_barcode",
+            "unique": true,
+            "columnNames": [
+              "barcode"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_inventory_barcode` ON `${TABLE_NAME}` (`barcode`)"
+          },
+          {
+            "name": "index_inventory_status",
+            "unique": false,
+            "columnNames": [
+              "status"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_inventory_status` ON `${TABLE_NAME}` (`status`)"
+          },
+          {
+            "name": "index_inventory_location",
+            "unique": false,
+            "columnNames": [
+              "location"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_inventory_location` ON `${TABLE_NAME}` (`location`)"
+          }
+        ]
+      },
+      {
+        "tableName": "cheques",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `type` TEXT NOT NULL, `chequeNumber` TEXT NOT NULL, `bankName` TEXT NOT NULL, `accountHolder` TEXT NOT NULL, `amount` INTEGER NOT NULL, `issueDateShamsi` TEXT NOT NULL, `dueDateShamsi` TEXT NOT NULL, `dueTimestamp` INTEGER NOT NULL, `status` TEXT NOT NULL, `hasAlarm` INTEGER NOT NULL, `alarmDaysBefore` INTEGER NOT NULL, `description` TEXT NOT NULL, `registeredDateShamsi` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "type",
+            "columnName": "type",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "chequeNumber",
+            "columnName": "chequeNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "bankName",
+            "columnName": "bankName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "accountHolder",
+            "columnName": "accountHolder",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "amount",
+            "columnName": "amount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "issueDateShamsi",
+            "columnName": "issueDateShamsi",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dueDateShamsi",
+            "columnName": "dueDateShamsi",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dueTimestamp",
+            "columnName": "dueTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hasAlarm",
+            "columnName": "hasAlarm",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "alarmDaysBefore",
+            "columnName": "alarmDaysBefore",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "description",
+            "columnName": "description",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "registeredDateShamsi",
+            "columnName": "registeredDateShamsi",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "melt_batches",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `abshodehFamilyId` INTEGER NOT NULL, `abshodehBarcode` TEXT NOT NULL, `title` TEXT NOT NULL, `status` TEXT NOT NULL, `sourceItemIdsCsv` TEXT NOT NULL, `sourceBarcodesSummary` TEXT NOT NULL, `sourceItemCount` INTEGER NOT NULL, `inputGrossWeight` REAL NOT NULL, `inputStoneWeight` REAL NOT NULL, `inputNetWeight` REAL NOT NULL, `inputWeight750Eq` REAL NOT NULL, `weightedAvgPurchasePricePerGram` INTEGER NOT NULL, `totalRawPurchaseValue` INTEGER NOT NULL, `lostPurchaseWageTotal` INTEGER NOT NULL, `lostAccessoriesTotal` INTEGER NOT NULL, `lostStoneValueTotal` INTEGER NOT NULL, `meltingFeeTotal` INTEGER NOT NULL, `totalCostBasis` INTEGER NOT NULL, `outputNetWeight` REAL NOT NULL, `outputCarat` INTEGER NOT NULL, `outputWeight750Eq` REAL NOT NULL, `weightDiff750Eq` REAL NOT NULL, `ingotCount` INTEGER NOT NULL, `ingotWeightsSummary` TEXT NOT NULL, `assayNumber` TEXT NOT NULL, `marketGoldPrice18kUsed` INTEGER NOT NULL, `outputMarketValueTotal` INTEGER NOT NULL, `weightChangeValueToman` INTEGER NOT NULL, `totalValueDropToman` INTEGER NOT NULL, `netMeltProfitOrLoss` INTEGER NOT NULL, `sentAt` INTEGER NOT NULL, `completedAt` INTEGER NOT NULL, `notes` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "abshodehFamilyId",
+            "columnName": "abshodehFamilyId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "abshodehBarcode",
+            "columnName": "abshodehBarcode",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "title",
+            "columnName": "title",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceItemIdsCsv",
+            "columnName": "sourceItemIdsCsv",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceBarcodesSummary",
+            "columnName": "sourceBarcodesSummary",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceItemCount",
+            "columnName": "sourceItemCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inputGrossWeight",
+            "columnName": "inputGrossWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inputStoneWeight",
+            "columnName": "inputStoneWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inputNetWeight",
+            "columnName": "inputNetWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inputWeight750Eq",
+            "columnName": "inputWeight750Eq",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "weightedAvgPurchasePricePerGram",
+            "columnName": "weightedAvgPurchasePricePerGram",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalRawPurchaseValue",
+            "columnName": "totalRawPurchaseValue",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lostPurchaseWageTotal",
+            "columnName": "lostPurchaseWageTotal",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lostAccessoriesTotal",
+            "columnName": "lostAccessoriesTotal",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lostStoneValueTotal",
+            "columnName": "lostStoneValueTotal",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "meltingFeeTotal",
+            "columnName": "meltingFeeTotal",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalCostBasis",
+            "columnName": "totalCostBasis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "outputNetWeight",
+            "columnName": "outputNetWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "outputCarat",
+            "columnName": "outputCarat",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "outputWeight750Eq",
+            "columnName": "outputWeight750Eq",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "weightDiff750Eq",
+            "columnName": "weightDiff750Eq",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ingotCount",
+            "columnName": "ingotCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ingotWeightsSummary",
+            "columnName": "ingotWeightsSummary",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assayNumber",
+            "columnName": "assayNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "marketGoldPrice18kUsed",
+            "columnName": "marketGoldPrice18kUsed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "outputMarketValueTotal",
+            "columnName": "outputMarketValueTotal",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "weightChangeValueToman",
+            "columnName": "weightChangeValueToman",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalValueDropToman",
+            "columnName": "totalValueDropToman",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "netMeltProfitOrLoss",
+            "columnName": "netMeltProfitOrLoss",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sentAt",
+            "columnName": "sentAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completedAt",
+            "columnName": "completedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "notes",
+            "columnName": "notes",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_melt_batches_abshodehFamilyId",
+            "unique": false,
+            "columnNames": [
+              "abshodehFamilyId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_melt_batches_abshodehFamilyId` ON `${TABLE_NAME}` (`abshodehFamilyId`)"
+          },
+          {
+            "name": "index_melt_batches_status",
+            "unique": false,
+            "columnNames": [
+              "status"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_melt_batches_status` ON `${TABLE_NAME}` (`status`)"
+          }
+        ]
+      },
+      {
+        "tableName": "customer_credits",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `customerId` INTEGER NOT NULL, `customerName` TEXT NOT NULL, `customerPhone` TEXT NOT NULL, `sourceInvoiceId` INTEGER NOT NULL, `sourceInvoiceNumber` TEXT NOT NULL, `sourceDateShamsi` TEXT NOT NULL, `sourceTimestamp` INTEGER NOT NULL, `returnedItemsJson` TEXT NOT NULL, `originalAmount` INTEGER NOT NULL, `usedAmount` INTEGER NOT NULL, `originalNetWeight` REAL NOT NULL, `originalPricePerGram` INTEGER NOT NULL, `notes` TEXT NOT NULL, `status` TEXT NOT NULL, `consumedInvoiceId` INTEGER NOT NULL, `consumedInvoiceNumber` TEXT NOT NULL, `consumedTimestamp` INTEGER NOT NULL, `consumedDateShamsi` TEXT NOT NULL, `todayGoldPrice18kUsed` INTEGER NOT NULL, `revaluedCreditAmount` INTEGER NOT NULL, `newInvoiceFinalPrice` INTEGER NOT NULL, `settlementDirection` TEXT NOT NULL, `netDifferenceAmount` INTEGER NOT NULL, `refundToCustomerMethod` TEXT NOT NULL, `refundToCustomerInfo` TEXT NOT NULL, `creditKind` TEXT NOT NULL, `originType` TEXT NOT NULL, `manualPaymentMethod` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerId",
+            "columnName": "customerId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerName",
+            "columnName": "customerName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerPhone",
+            "columnName": "customerPhone",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceInvoiceId",
+            "columnName": "sourceInvoiceId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceInvoiceNumber",
+            "columnName": "sourceInvoiceNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceDateShamsi",
+            "columnName": "sourceDateShamsi",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceTimestamp",
+            "columnName": "sourceTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "returnedItemsJson",
+            "columnName": "returnedItemsJson",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalAmount",
+            "columnName": "originalAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "usedAmount",
+            "columnName": "usedAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalNetWeight",
+            "columnName": "originalNetWeight",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalPricePerGram",
+            "columnName": "originalPricePerGram",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "notes",
+            "columnName": "notes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "consumedInvoiceId",
+            "columnName": "consumedInvoiceId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "consumedInvoiceNumber",
+            "columnName": "consumedInvoiceNumber",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "consumedTimestamp",
+            "columnName": "consumedTimestamp",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "consumedDateShamsi",
+            "columnName": "consumedDateShamsi",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "todayGoldPrice18kUsed",
+            "columnName": "todayGoldPrice18kUsed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "revaluedCreditAmount",
+            "columnName": "revaluedCreditAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "newInvoiceFinalPrice",
+            "columnName": "newInvoiceFinalPrice",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "settlementDirection",
+            "columnName": "settlementDirection",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "netDifferenceAmount",
+            "columnName": "netDifferenceAmount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "refundToCustomerMethod",
+            "columnName": "refundToCustomerMethod",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "refundToCustomerInfo",
+            "columnName": "refundToCustomerInfo",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "creditKind",
+            "columnName": "creditKind",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originType",
+            "columnName": "originType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "manualPaymentMethod",
+            "columnName": "manualPaymentMethod",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_customer_credits_status",
+            "unique": false,
+            "columnNames": [
+              "status"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_customer_credits_status` ON `${TABLE_NAME}` (`status`)"
+          },
+          {
+            "name": "index_customer_credits_customerPhone",
+            "unique": false,
+            "columnNames": [
+              "customerPhone"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_customer_credits_customerPhone` ON `${TABLE_NAME}` (`customerPhone`)"
+          },
+          {
+            "name": "index_customer_credits_sourceInvoiceId",
+            "unique": false,
+            "columnNames": [
+              "sourceInvoiceId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_customer_credits_sourceInvoiceId` ON `${TABLE_NAME}` (`sourceInvoiceId`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '45035180cd49122dab32d166a02b8840')"
+    ]
+  }
+}

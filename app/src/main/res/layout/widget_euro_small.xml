@@ -1,0 +1,242 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg_modern"
+    android:orientation="vertical"
+    android:paddingLeft="5dp"
+    android:paddingTop="2.5dp"
+    android:paddingRight="5dp"
+    android:paddingBottom="2.5dp">
+
+    <!-- Card 1 (Top): یورو آزاد -->
+    <LinearLayout
+        android:id="@+id/cell_eur"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:layout_marginBottom="2dp"
+        android:background="@drawable/widget_card_glass_compact"
+        android:gravity="center_vertical"
+        android:orientation="vertical"
+        android:paddingLeft="6dp"
+        android:paddingTop="1.5dp"
+        android:paddingRight="6dp"
+        android:paddingBottom="1.5dp">
+
+        <!-- Sub-Row 1: Change Badge (Left) and Title (Right) -->
+        <RelativeLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <!-- Left: Change Badge (11sp bold) -->
+            <TextView
+                android:id="@+id/tv_change_eur"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentLeft="true"
+                android:layout_alignParentStart="true"
+                android:layout_centerVertical="true"
+                android:background="@drawable/widget_badge_neutral"
+                android:gravity="center"
+                android:paddingLeft="4.5dp"
+                android:paddingTop="0dp"
+                android:paddingRight="4.5dp"
+                android:paddingBottom="0dp"
+                android:singleLine="true"
+                android:text="۰.۰٪"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:includeFontPadding="false" />
+
+            <!-- Right: Title (12sp bold) -->
+            <TextView
+                android:id="@+id/tv_title_eur"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentRight="true"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:singleLine="true"
+                android:text="یورو آزاد"
+                android:textColor="#F8FAFC"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:includeFontPadding="false" />
+        </RelativeLayout>
+
+        <!-- Sub-Row 2: Left: Time / Refresh Status, Right: Price + Toman -->
+        <RelativeLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="0.5dp">
+
+            <!-- Left: Time or Refreshing text opposite the price -->
+            <TextView
+                android:id="@+id/tv_status_eur"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentLeft="true"
+                android:layout_alignParentStart="true"
+                android:layout_centerVertical="true"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:text="--:--"
+                android:textColor="#94A3B8"
+                android:textSize="9sp"
+                android:includeFontPadding="false" />
+
+            <!-- Right: Price (16sp bold) + Toman (9sp) -->
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentRight="true"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <!-- Toman (Left of price) -->
+                <TextView
+                    android:id="@+id/tv_unit_eur"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginRight="3.5dp"
+                    android:layout_marginEnd="3.5dp"
+                    android:text="تومان"
+                    android:textColor="#94A3B8"
+                    android:textSize="9sp"
+                    android:includeFontPadding="false" />
+
+                <!-- Price (Right, 16sp bold) -->
+                <TextView
+                    android:id="@+id/tv_price_eur"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:singleLine="true"
+                    android:text="--"
+                    android:textColor="#38BDF8"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:paddingBottom="1.5dp" />
+            </LinearLayout>
+        </RelativeLayout>
+    </LinearLayout>
+
+    <!-- Card 2 (Bottom): درهم امارات -->
+    <LinearLayout
+        android:id="@+id/cell_aed"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_card_glass_compact"
+        android:gravity="center_vertical"
+        android:orientation="vertical"
+        android:paddingLeft="6dp"
+        android:paddingTop="1.5dp"
+        android:paddingRight="6dp"
+        android:paddingBottom="1.5dp">
+
+        <!-- Sub-Row 1: Change Badge (Left) and Title (Right) -->
+        <RelativeLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <!-- Left: Change Badge (11sp bold) -->
+            <TextView
+                android:id="@+id/tv_change_aed"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentLeft="true"
+                android:layout_alignParentStart="true"
+                android:layout_centerVertical="true"
+                android:background="@drawable/widget_badge_neutral"
+                android:gravity="center"
+                android:paddingLeft="4.5dp"
+                android:paddingTop="0dp"
+                android:paddingRight="4.5dp"
+                android:paddingBottom="0dp"
+                android:singleLine="true"
+                android:text="۰.۰٪"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:includeFontPadding="false" />
+
+            <!-- Right: Title (12sp bold) -->
+            <TextView
+                android:id="@+id/tv_title_aed"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentRight="true"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:singleLine="true"
+                android:text="درهم امارات"
+                android:textColor="#F8FAFC"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:includeFontPadding="false" />
+        </RelativeLayout>
+
+        <!-- Sub-Row 2: Left: Time / Refresh Status, Right: Price + Toman -->
+        <RelativeLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="0.5dp">
+
+            <!-- Left: Time or Refreshing text opposite the price -->
+            <TextView
+                android:id="@+id/tv_status_aed"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentLeft="true"
+                android:layout_alignParentStart="true"
+                android:layout_centerVertical="true"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:text="--:--"
+                android:textColor="#94A3B8"
+                android:textSize="9sp"
+                android:includeFontPadding="false" />
+
+            <!-- Right: Price (16sp bold) + Toman (9sp) -->
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_alignParentRight="true"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <!-- Toman (Left of price) -->
+                <TextView
+                    android:id="@+id/tv_unit_aed"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginRight="3.5dp"
+                    android:layout_marginEnd="3.5dp"
+                    android:text="تومان"
+                    android:textColor="#94A3B8"
+                    android:textSize="9sp"
+                    android:includeFontPadding="false" />
+
+                <!-- Price (Right, 16sp bold) -->
+                <TextView
+                    android:id="@+id/tv_price_aed"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:singleLine="true"
+                    android:text="--"
+                    android:textColor="#FCD34D"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:paddingBottom="1.5dp" />
+            </LinearLayout>
+        </RelativeLayout>
+    </LinearLayout>
+
+</LinearLayout>
