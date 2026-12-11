@@ -155,13 +155,13 @@ object WalletFileBackupHelper {
             for (i in 0 until itemsArray.length()) {
                 val obj = itemsArray.getJSONObject(i)
                 val goldType = obj.optString("goldType", "طلای ۱۸ عیار")
-                val goldPricePerGram = MoneyMath.jsonToToman(obj, "goldPricePerGram", 0L, strict = true)
-                val weight = MoneyMath.jsonToFiniteDouble(obj, "weight", 1.0, strict = true)
+                val goldPricePerGram = MoneyMath.jsonToToman(obj, "goldPricePerGram", 0L, strict = true, required = true)
+                val weight = MoneyMath.jsonToFiniteDouble(obj, "weight", 1.0, strict = true, required = true)
                 val carat = obj.optInt("carat", 750)
                 val wagePercent = MoneyMath.jsonToFiniteDouble(obj, "wagePercent", 0.0, strict = true)
                 val profitPercent = MoneyMath.jsonToFiniteDouble(obj, "profitPercent", 0.0, strict = true)
                 val taxPercent = MoneyMath.jsonToFiniteDouble(obj, "taxPercent", 0.0, strict = true)
-                val finalSellPrice = MoneyMath.jsonToToman(obj, "finalSellPrice", 0L, strict = true)
+                val finalSellPrice = MoneyMath.jsonToToman(obj, "finalSellPrice", 0L, strict = true, required = true)
                 val finalBuyPrice = MoneyMath.jsonToToman(obj, "finalBuyPrice", finalSellPrice, strict = true)
                 val profitAmount = MoneyMath.jsonToToman(obj, "profitAmount", 0L, strict = true)
                 val wageAmount = MoneyMath.jsonToToman(obj, "wageAmount", 0L, strict = true)
@@ -172,6 +172,9 @@ object WalletFileBackupHelper {
                 val wageFixed = MoneyMath.jsonToToman(obj, "wageFixed", 0L, strict = true)
                 val goldTypeKey = obj.optString("goldTypeKey", "")
                 val coinTypeKey = obj.optString("coinTypeKey", "")
+                if (goldPricePerGram < 0L || !weight.isFinite() || weight < 0.0 || finalSellPrice < 0L || finalBuyPrice < 0L) {
+                    throw IllegalArgumentException("مقادیر مالی دارایی کیف پول نمی‌توانند منفی باشند.")
+                }
 
                 resultList.add(
                     CalculationEntity(

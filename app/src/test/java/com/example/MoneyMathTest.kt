@@ -245,4 +245,54 @@ class MoneyMathTest {
         assertTrue(threwJson)
         assertEquals(2.5, MoneyMath.jsonToFiniteDouble(badWeightJson, "w", defaultValue = 2.5, strict = false), 0.0)
     }
+
+    @Test
+    fun `jsonToToman and jsonToFiniteDouble distinguish required vs optional fields and reject empty strings in strict mode`() {
+        fun assertThrowsIae(label: String, block: () -> Unit) {
+            var threw = false
+            try {
+                block()
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Expected IllegalArgumentException for: $label", threw)
+        }
+
+        val missingJson = JSONObject()
+        val nullJson = JSONObject().put("amount", JSONObject.NULL).put("weight", JSONObject.NULL)
+        val emptyStrJson = JSONObject().put("amount", "   ").put("weight", "")
+
+        // Required fields MUST throw on missing, null, and empty string
+        assertThrowsIae("required missing toman") { MoneyMath.jsonToToman(missingJson, "amount", 0L, strict = true, required = true) }
+        assertThrowsIae("required null toman") { MoneyMath.jsonToToman(nullJson, "amount", 0L, strict = true, required = true) }
+        assertThrowsIae("required empty string toman") { MoneyMath.jsonToToman(emptyStrJson, "amount", 0L, strict = true, required = true) }
+        assertThrowsIae("required missing double") { MoneyMath.jsonToFiniteDouble(missingJson, "weight", 0.0, strict = true, required = true) }
+        assertThrowsIae("required null double") { MoneyMath.jsonToFiniteDouble(nullJson, "weight", 0.0, strict = true, required = true) }
+        assertThrowsIae("required empty string double") { MoneyMath.jsonToFiniteDouble(emptyStrJson, "weight", 0.0, strict = true, required = true) }
+
+        // Optional strict fields return defaultValue when key is absent or null, but reject explicit empty strings
+        assertEquals(77L, MoneyMath.jsonToToman(missingJson, "amount", 77L, strict = true, required = false))
+        assertEquals(77L, MoneyMath.jsonToToman(nullJson, "amount", 77L, strict = true, required = false))
+        assertEquals(1.5, MoneyMath.jsonToFiniteDouble(missingJson, "weight", 1.5, strict = true, required = false), 0.0)
+        assertEquals(1.5, MoneyMath.jsonToFiniteDouble(nullJson, "weight", 1.5, strict = true, required = false), 0.0)
+        assertThrowsIae("optional strict empty string toman") { MoneyMath.jsonToToman(emptyStrJson, "amount", 0L, strict = true, required = false) }
+        assertThrowsIae("optional strict empty string double") { MoneyMath.jsonToFiniteDouble(emptyStrJson, "weight", 0.0, strict = true, required = false) }
+
+        // Financial model strict parsers must reject missing mandatory amounts
+        assertThrowsIae("InvoiceInstallment missing amount") {
+            com.example.data.model.InvoiceInstallment.listFromJsonStrict("""[{"id":"i1","installmentNumber":1}]""")
+        }
+        assertThrowsIae("InvoiceGoldItem missing finalPrice") {
+            com.example.data.model.InvoiceGoldItem.listFromJsonStrict("""[{"title":"انگشتر","netWeight":2.5}]""")
+        }
+        assertThrowsIae("RefundReceipt missing refundAmount") {
+            com.example.data.model.RefundReceipt.fromJsonStrict("""{"refundMethod":"CASH"}""")
+        }
+        assertThrowsIae("Backup invoice missing finalPrice") {
+            val res = com.example.data.backup.DataBackupManager.parseBackupJson(
+                """{"version":4,"invoices":[{"invoiceNumber":"INV-1","paidAmount":0,"remainingAmount":0,"isSettled":true}]}"""
+            )
+            if (res.isFailure) throw res.exceptionOrNull()!!
+        }
+    }
 }

@@ -204,7 +204,7 @@ data class InvoiceGoldItem(
             val taxAmt = MoneyMath.jsonToToman(json, "taxAmount", 0L, strict = strict)
             val accPrice = MoneyMath.jsonToToman(json, "accessoriesPrice", 0L, strict = strict)
             val discAmt = MoneyMath.jsonToToman(json, "discountAmount", 0L, strict = strict)
-            val finPrice = MoneyMath.jsonToToman(json, "finalPrice", 0L, strict = strict)
+            val finPrice = MoneyMath.jsonToToman(json, "finalPrice", 0L, strict = strict, required = strict)
             val countVal = json.optInt("count", 1)
             if (strict) {
                 if (grossW < -0.01 || stoneW < -0.01 || netW < -0.01) {

@@ -721,4 +721,231 @@ class FinancialTransactionTest {
         // DB commit was genuinely saved
         assertEquals(listOf("COMMITTED-AFTER-POST-ERR"), db.salesInvoiceDao().getAllInvoicesList().map { it.invoiceNumber })
     }
+
+    @Test
+    fun `saveAndIssueInvoice and validateBackupPayload reject unsettled INSTALLMENT invoice without unpaid installments while allowing non-installment debt`() = runBlocking {
+        val cust = sampleCustomer(id = 10L)
+        val validInstallmentInv = sampleInvoice(id = 100L, number = "V-INST-1", customerId = 10L)
+        val basePayload = DataBackupManager.BackupPayload(
+            version = 4,
+            createdAtShamsi = "1405/08/01",
+            timestamp = 1L,
+            customers = listOf(cust),
+            invoices = listOf(validInstallmentInv)
+        )
+
+        // Backup: unsettled INSTALLMENT with "" or "[]" or all-paid must be REJECTED
+        listOf(
+            "",
+            "[]",
+            InvoiceInstallment.listToJson(
+                listOf(InvoiceInstallment(id = "only-paid", installmentNumber = 1, amount = 8_000_000L, isPaid = true))
+            )
+        ).forEach { badJson ->
+            var threw = false
+            try {
+                DataBackupManager.validateBackupPayload(
+                    basePayload.copy(invoices = listOf(validInstallmentInv.copy(installmentsJson = badJson)))
+                )
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Expected validateBackupPayload rejection for INSTALLMENT installmentsJson=$badJson", threw)
+        }
+
+        // Backup: non-installment debt invoice (COMBINED) with empty installmentsJson must PASS
+        DataBackupManager.validateBackupPayload(
+            basePayload.copy(
+                invoices = listOf(validInstallmentInv.copy(paymentMethod = "COMBINED", installmentsJson = ""))
+            )
+        )
+
+        // saveAndIssueInvoice: unsettled INSTALLMENT with empty installmentsJson must fail cleanly and NOT write DB
+        val viewModel = GoldCalculatorViewModel(app)
+        viewModel.setupNewInvoiceWithItems(
+            items = listOf(
+                InvoiceGoldItem(
+                    title = "انگشتر تست",
+                    goldType = GoldType.GOLD_18K,
+                    carat = 750,
+                    grossWeight = 2.0,
+                    stoneDeduction = 0.0,
+                    netWeight = 2.0,
+                    pricePerGram = 5_000_000L,
+                    mesghalPrice = 21_659_000L,
+                    finalPrice = 10_000_000L,
+                    count = 1
+                )
+            ),
+            customerName = "مشتری اقساطی",
+            customerPhone = "09123334455"
+        )
+
+        val errLatch = CountDownLatch(1)
+        val errorTriggered = AtomicBoolean(false)
+        viewModel.saveAndIssueInvoice(
+            customerName = "مشتری اقساطی",
+            customerPhone = "09123334455",
+            itemTitle = "انگشتر تست",
+            paymentMethod = "INSTALLMENT",
+            paidAmount = 2_000_000L,
+            remainingAmount = 8_000_000L,
+            isSettled = false,
+            installmentsJson = "",
+            onComplete = { errLatch.countDown() },
+            onError = {
+                errorTriggered.set(true)
+                errLatch.countDown()
+            }
+        )
+        assertTrue(awaitLatchWithMainLooper(errLatch))
+        assertTrue("Expected saveAndIssueInvoice to reject unsettled INSTALLMENT with blank installmentsJson", errorTriggered.get())
+        assertTrue("No invoice should be persisted on rejected issuance", db.salesInvoiceDao().getAllInvoicesList().isEmpty())
+    }
+
+    @Test
+    fun `restoreBackup rejects unmapped credit and melt references without falling back to unrelated local IDs in merge and replace modes`() = runBlocking {
+        // Seed local DB with an unrelated customer, unrelated credit (id=1), and unrelated inventory item (id=1)
+        val localCustId = db.customerDao().insertCustomer(sampleCustomer(id = 0L, phone = "09120001111"))
+        val localInvId = db.salesInvoiceDao().insertInvoice(
+            sampleInvoice(id = 0L, number = "LOCAL-1", customerId = localCustId, isSettled = true, paidAmount = 10_000_000L, remainingAmount = 0L, installments = emptyList())
+        )
+        val localCreditId = db.customerCreditDao().insertCredit(
+            com.example.data.db.CustomerCreditEntity(
+                id = 0L,
+                customerId = localCustId,
+                customerName = "مشتری محلی",
+                customerPhone = "09120001111",
+                sourceInvoiceId = localInvId,
+                sourceInvoiceNumber = "LOCAL-1",
+                originalAmount = 5_000_000L,
+                creditKind = com.example.data.db.CustomerCreditEntity.KIND_FIXED_TOMAN
+            )
+        )
+        val localItemId = db.inventoryDao().insertItem(
+            GoldItemEntity(
+                id = 0L,
+                barcode = "LOCAL-ITEM-1",
+                title = "قلم محلی غیرمرتبط",
+                weight = 3.0,
+                netWeight = 3.0
+            )
+        )
+
+        val viewModel = GoldCalculatorViewModel(app)
+
+        // Case A (Merge mode): Backup invoice references appliedCreditId == localCreditId,
+        // WITHOUT that credit being present in the backup -> must NOT silently attach to localCreditId; must roll back!
+        val badMergeCreditPayload = DataBackupManager.BackupPayload(
+            version = 4,
+            createdAtShamsi = "1405/08/15",
+            timestamp = 100L,
+            customers = listOf(sampleCustomer(id = 77L, phone = "09129998877")),
+            invoices = listOf(
+                sampleInvoice(
+                    id = 88L,
+                    number = "MERGE-BAD-CREDIT",
+                    customerId = 77L,
+                    isSettled = true,
+                    paidAmount = 10_000_000L,
+                    remainingAmount = 0L,
+                    installments = emptyList()
+                ).copy(
+                    appliedCreditId = localCreditId,
+                    appliedCreditAmount = 2_000_000L,
+                    appliedCreditDetailsJson = """{"creditId":$localCreditId,"tomanAmountDeducted":2000000}"""
+                )
+            )
+        )
+        val latchA = CountDownLatch(1)
+        val okA = AtomicBoolean(true)
+        viewModel.restoreBackup(badMergeCreditPayload, replaceExisting = false) { ok, _ ->
+            okA.set(ok)
+            latchA.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(latchA))
+        assertFalse("Merge restore must reject unmapped appliedCreditId instead of falling back to local ID", okA.get())
+        assertEquals(
+            "Local DB invoices must remain unchanged after rollback",
+            listOf("LOCAL-1"),
+            db.salesInvoiceDao().getAllInvoicesList().map { it.invoiceNumber }
+        )
+        assertEquals(
+            "Unrelated customer from rolled-back merge must not remain in DB",
+            1,
+            db.customerDao().getAllCustomersList().size
+        )
+
+        // Case B (Merge mode): Backup MeltBatch references abshodehFamilyId == localItemId (unrelated local item!)
+        val badMergeMeltPayload = DataBackupManager.BackupPayload(
+            version = 4,
+            createdAtShamsi = "1405/08/16",
+            timestamp = 200L,
+            customers = emptyList(),
+            invoices = emptyList(),
+            meltBatches = listOf(
+                com.example.data.db.MeltBatchEntity(
+                    id = 55L,
+                    abshodehFamilyId = localItemId,
+                    abshodehBarcode = "MISSING-ABSHODEH",
+                    title = "بوته نامعتبر",
+                    sourceItemIdsCsv = "$localItemId"
+                )
+            )
+        )
+        val latchB = CountDownLatch(1)
+        val okB = AtomicBoolean(true)
+        viewModel.restoreBackup(badMergeMeltPayload, replaceExisting = false) { ok, _ ->
+            okB.set(ok)
+            latchB.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(latchB))
+        assertFalse("Merge restore must reject unmapped meltBatch inventory IDs instead of falling back to local ID", okB.get())
+        assertTrue(db.meltBatchDao().getAllMeltBatchesList().isEmpty())
+
+        // Case C (Replace mode): Backup invoice attaches a credit belonging to a DIFFERENT customer -> caught by final pre-commit check and rolled back!
+        val crossCustomerCreditPayload = DataBackupManager.BackupPayload(
+            version = 4,
+            createdAtShamsi = "1405/08/17",
+            timestamp = 300L,
+            customers = listOf(
+                sampleCustomer(id = 10L, phone = "09121110001"),
+                sampleCustomer(id = 20L, phone = "09121110002")
+            ),
+            invoices = listOf(
+                sampleInvoice(
+                    id = 100L,
+                    number = "CROSS-CUST-INV",
+                    customerId = 10L,
+                    isSettled = true,
+                    paidAmount = 10_000_000L,
+                    remainingAmount = 0L,
+                    installments = emptyList()
+                ).copy(
+                    appliedCreditId = 500L,
+                    appliedCreditAmount = 2_000_000L
+                )
+            ),
+            customerCredits = listOf(
+                com.example.data.db.CustomerCreditEntity(
+                    id = 500L,
+                    customerId = 20L, // belongs to customer 20, NOT customer 10!
+                    customerName = "مشتری دیگر",
+                    customerPhone = "09121110002",
+                    originalAmount = 5_000_000L,
+                    creditKind = com.example.data.db.CustomerCreditEntity.KIND_FIXED_TOMAN
+                )
+            )
+        )
+        val latchC = CountDownLatch(1)
+        val okC = AtomicBoolean(true)
+        viewModel.restoreBackup(crossCustomerCreditPayload, replaceExisting = true) { ok, _ ->
+            okC.set(ok)
+            latchC.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(latchC))
+        assertFalse("Replace restore must roll back when appliedCredit belongs to a different customer", okC.get())
+        // Local data must still be completely intact after rollback
+        assertEquals(listOf("LOCAL-1"), db.salesInvoiceDao().getAllInvoicesList().map { it.invoiceNumber })
+    }
 }

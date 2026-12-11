@@ -4111,26 +4111,63 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             val actualRemainingAmount = settlementOutcome.remainingAmount
             actualIsSettled = settlementOutcome.isSettled
 
-            val normalizedInstallmentsJson = if (installmentsJson.isNotBlank()) {
-                val parsedInst = com.example.data.model.InvoiceInstallment.listFromJsonStrict(installmentsJson)
-                parsedInst.forEach { inst ->
-                    InvoicePaymentLogic.validateNonNegative(inst.amount, "مبلغ قسط شماره ${inst.installmentNumber}")
-                }
-                if (parsedInst.isNotEmpty() && !actualIsSettled) {
-                    val reconciled = InvoicePaymentLogic.reconcileUnpaidInstallmentsToRemaining(
-                        installments = parsedInst,
-                        targetRemaining = actualRemainingAmount,
-                        paymentMethodForAutoPaid = installmentPrepaymentMethod,
-                        todayShamsi = shamsiDate,
-                        nowTs = System.currentTimeMillis(),
-                        allowAutoMarkPaid = (actualPaidAmount > 0L)
-                    )
-                    com.example.data.model.InvoiceInstallment.listToJson(reconciled)
+            val normalizedInstallmentsJson = run {
+                val requiresInstallments = !actualIsSettled &&
+                    actualRemainingAmount > 0L &&
+                    InvoicePaymentLogic.isInstallmentPaymentMethod(paymentMethod)
+                if (installmentsJson.isBlank()) {
+                    if (requiresInstallments) {
+                        throw IllegalArgumentException(
+                            "برای صدور فاکتور اقساطی با مانده بدهی (${PersianFormatters.formatCurrency(actualRemainingAmount)} ت)، ثبت حداقل یک قسط پرداخت‌نشده الزامی است."
+                        )
+                    }
+                    ""
                 } else {
-                    installmentsJson.trim()
+                    val parsedInst = com.example.data.model.InvoiceInstallment.listFromJsonStrict(installmentsJson)
+                    val seenIds = mutableSetOf<String>()
+                    val seenNumbers = mutableSetOf<Int>()
+                    parsedInst.forEach { inst ->
+                        val cleanId = inst.id.trim()
+                        if (cleanId.isEmpty() || !seenIds.add(cleanId)) {
+                            throw IllegalArgumentException("شناسه اقساط فاکتور نامعتبر یا تکراری است.")
+                        }
+                        if (inst.installmentNumber <= 0 || !seenNumbers.add(inst.installmentNumber)) {
+                            throw IllegalArgumentException("شماره اقساط فاکتور باید مثبت و یکتا باشد.")
+                        }
+                        InvoicePaymentLogic.validateNonNegative(inst.amount, "مبلغ قسط شماره ${inst.installmentNumber}")
+                    }
+                    val finalJson = if (!actualIsSettled && actualRemainingAmount > 0L) {
+                        if (parsedInst.isEmpty()) {
+                            if (requiresInstallments) {
+                                throw IllegalArgumentException(
+                                    "برنامه اقساط فاکتور اقساطی با مانده بدهی نمی‌تواند خالی باشد."
+                                )
+                            }
+                            ""
+                        } else {
+                            val reconciled = InvoicePaymentLogic.reconcileUnpaidInstallmentsToRemaining(
+                                installments = parsedInst,
+                                targetRemaining = actualRemainingAmount,
+                                paymentMethodForAutoPaid = installmentPrepaymentMethod,
+                                todayShamsi = shamsiDate,
+                                nowTs = System.currentTimeMillis(),
+                                allowAutoMarkPaid = (actualPaidAmount > 0L)
+                            )
+                            com.example.data.model.InvoiceInstallment.listToJson(reconciled)
+                        }
+                    } else {
+                        com.example.data.model.InvoiceInstallment.listToJson(parsedInst)
+                    }
+                    InvoicePaymentLogic.validateInvoiceInstallmentsConsistency(
+                        paymentMethod = paymentMethod,
+                        remainingAmount = actualRemainingAmount,
+                        isSettled = actualIsSettled,
+                        isVoided = false,
+                        installmentsJson = finalJson,
+                        invoiceLabel = invoiceNumber
+                    )
+                    finalJson
                 }
-            } else {
-                ""
             }
 
             val appliedCreditDetailsJsonString = if (hasCreditApplied) {
@@ -5529,7 +5566,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     repFinalPrice = repFinalPrice,
                                     isFullySettledOriginal = isFullySettledInvoice,
                                     netPaidRemaining = netPaidRemaining,
-                                    originalInstallmentsJson = liveInvoice.installmentsJson
+                                    originalInstallmentsJson = liveInvoice.installmentsJson,
+                                    originalPaymentMethod = liveInvoice.paymentMethod
                                 )
                             val repPaidAmount = repSettlement.paidAmount
                             val repRemainingAmount = repSettlement.remainingAmount
@@ -6493,21 +6531,29 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             fun remapAppliedCreditDetailsJson(
                 rawJson: String,
                 creditIdMap: Map<Long, Long>,
-                invoiceIdMap: Map<Long, Long>
+                invoiceIdMap: Map<Long, Long>,
+                invoiceNumberToId: Map<String, Long>,
+                invoiceLabel: String
             ): String {
                 if (rawJson.isBlank()) return rawJson
                 val obj = try {
                     org.json.JSONObject(rawJson)
                 } catch (e: Exception) {
-                    throw IllegalArgumentException("ساختار JSON جزئیات اعتبار فاکتور خراب است.", e)
+                    throw IllegalArgumentException("ساختار JSON جزئیات اعتبار فاکتور $invoiceLabel خراب است.", e)
                 }
                 val oldCreditId = obj.optLong("creditId", 0L)
                 if (oldCreditId > 0L) {
-                    obj.put("creditId", creditIdMap[oldCreditId] ?: oldCreditId)
+                    val mappedCreditId = creditIdMap[oldCreditId]
+                        ?: throw IllegalArgumentException("ارجاع اعتبار خرید (شناسه $oldCreditId) در جزئیات فاکتور $invoiceLabel پس از نگاشت یافت نشد.")
+                    obj.put("creditId", mappedCreditId)
                 }
                 val oldSourceInvId = obj.optLong("sourceInvoiceId", 0L)
                 if (oldSourceInvId > 0L) {
-                    obj.put("sourceInvoiceId", invoiceIdMap[oldSourceInvId] ?: oldSourceInvId)
+                    val srcNum = obj.optString("sourceInvoiceNumber", "").trim()
+                    val mappedSourceInvId = invoiceIdMap[oldSourceInvId]
+                        ?: srcNum.takeIf { it.isNotBlank() }?.let { invoiceNumberToId[it] }
+                        ?: throw IllegalArgumentException("ارجاع فاکتور مبدا (شناسه $oldSourceInvId) در جزئیات اعتبار فاکتور $invoiceLabel پس از نگاشت یافت نشد.")
+                    obj.put("sourceInvoiceId", mappedSourceInvId)
                 }
                 val goldArr = obj.optJSONArray("goldCreditsApplied")
                 if (goldArr != null) {
@@ -6515,11 +6561,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val itemObj = try {
                             goldArr.getJSONObject(i)
                         } catch (e: Exception) {
-                            throw IllegalArgumentException("ردیف نامعتبر در آرایه اعتبارات طلایی فاکتور.", e)
+                            throw IllegalArgumentException("ردیف نامعتبر در آرایه اعتبارات طلایی فاکتور $invoiceLabel.", e)
                         }
                         val gCreditId = itemObj.optLong("creditId", 0L)
                         if (gCreditId > 0L) {
-                            itemObj.put("creditId", creditIdMap[gCreditId] ?: gCreditId)
+                            val mappedGCreditId = creditIdMap[gCreditId]
+                                ?: throw IllegalArgumentException("ارجاع اعتبار طلایی (شناسه $gCreditId) در جزئیات فاکتور $invoiceLabel پس از نگاشت یافت نشد.")
+                            itemObj.put("creditId", mappedGCreditId)
                         }
                     }
                 }
@@ -6726,13 +6774,23 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val invoiceIdMap = mutableMapOf<Long, Long>()
                         val invoiceNumberToId = mutableMapOf<String, Long>()
                         val invoicesNeedingCreditRemap = mutableListOf<com.example.data.db.SalesInvoiceEntity>()
+                        val touchedInvoiceIds = mutableSetOf<Long>()
+                        val touchedCreditIds = mutableSetOf<Long>()
+                        val touchedInventoryIds = newlyInsertedInvPairs.map { it.second.id }.toMutableSet()
+                        val touchedMeltBatchIds = mutableSetOf<Long>()
                         var restoredInvoicesCount = 0
 
                         if (replaceExisting) {
                             val cleanInvoices = payload.invoices.map { inv ->
-                                val mappedCustomerId = customerIdMap[inv.customerId]
-                                    ?: phoneToCustomerId[normalizePhone(inv.customerPhone)]
-                                    ?: 0L
+                                val mappedCustomerId = if (inv.customerId > 0L) {
+                                    customerIdMap[inv.customerId]
+                                        ?: phoneToCustomerId[normalizePhone(inv.customerPhone)]
+                                        ?: throw IllegalArgumentException(
+                                            "ارجاع مشتری (شناسه ${inv.customerId}) در فاکتور ${inv.invoiceNumber} پس از نگاشت یافت نشد."
+                                        )
+                                } else {
+                                    phoneToCustomerId[normalizePhone(inv.customerPhone)] ?: 0L
+                                }
                                 inv.copy(id = 0L, customerId = mappedCustomerId)
                             }
                             val insertedInvIds = if (cleanInvoices.isNotEmpty()) {
@@ -6742,6 +6800,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 val newId = insertedInvIds.getOrNull(idx) ?: 0L
                                 val mappedCustomerId = cleanInvoices.getOrNull(idx)?.customerId ?: 0L
                                 if (oldInv.id > 0L && newId > 0L) invoiceIdMap[oldInv.id] = newId
+                                if (newId > 0L) touchedInvoiceIds.add(newId)
                                 val num = oldInv.invoiceNumber.trim()
                                 if (num.isNotBlank() && newId > 0L) invoiceNumberToId[num] = newId
                                 if (newId > 0L && (oldInv.appliedCreditId > 0L || oldInv.appliedCreditDetailsJson.isNotBlank())) {
@@ -6762,13 +6821,22 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             for (inv in payload.invoices) {
                                 val trimmedNum = inv.invoiceNumber.trim()
                                 val match = if (trimmedNum.isNotBlank()) existingByNumber[trimmedNum] else null
-                                val mappedCustomerId = customerIdMap[inv.customerId]
-                                    ?: phoneToCustomerId[normalizePhone(inv.customerPhone)]
-                                    ?: match?.customerId
-                                    ?: 0L
+                                val mappedCustomerId = if (inv.customerId > 0L) {
+                                    customerIdMap[inv.customerId]
+                                        ?: phoneToCustomerId[normalizePhone(inv.customerPhone)]
+                                        ?: match?.customerId?.takeIf { it > 0L }
+                                        ?: throw IllegalArgumentException(
+                                            "ارجاع مشتری (شناسه ${inv.customerId}) در فاکتور ${inv.invoiceNumber} در حالت ادغام یافت نشد."
+                                        )
+                                } else {
+                                    phoneToCustomerId[normalizePhone(inv.customerPhone)]
+                                        ?: match?.customerId
+                                        ?: 0L
+                                }
                                 if (match != null) {
                                     val updated = inv.copy(id = match.id, customerId = mappedCustomerId)
                                     salesInvoiceDao.updateInvoice(updated)
+                                    touchedInvoiceIds.add(match.id)
                                     if (updated.isVoided || updated.isSettled || !updated.hasDueReminder) {
                                         invoiceIdsToCancelAlarms.add(match.id)
                                     }
@@ -6781,6 +6849,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     val toInsert = inv.copy(id = 0L, customerId = mappedCustomerId)
                                     val newId = salesInvoiceDao.insertInvoice(toInsert)
                                     val inserted = toInsert.copy(id = newId)
+                                    touchedInvoiceIds.add(newId)
                                     if (inv.id > 0L) invoiceIdMap[inv.id] = newId
                                     if (trimmedNum.isNotBlank()) {
                                         existingByNumber[trimmedNum] = inserted
@@ -6794,7 +6863,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             }
                         }
 
-                        // ۴. نگاشت و بازیابی اعتبارات خرید مشتریان (با اتصال به شناسه‌های جدید مشتری و فاکتور)
+                        // ۴. نگاشت و بازیابی اعتبارات خرید مشتریان (با اتصال قطعی و بدون fallback ناایمن به شناسه‌های جدید)
                         val creditIdMap = mutableMapOf<Long, Long>()
                         var restoredCreditsCount = 0
                         if (payload.customerCredits.isNotEmpty()) {
@@ -6813,18 +6882,28 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         continue
                                     }
                                 }
-                                val mappedCustomerId = customerIdMap[cr.customerId]
-                                    ?: phoneToCustomerId[normalizePhone(cr.customerPhone)]
-                                    ?: 0L
+                                val mappedCustomerId = if (cr.customerId > 0L) {
+                                    customerIdMap[cr.customerId]
+                                        ?: phoneToCustomerId[normalizePhone(cr.customerPhone)]
+                                        ?: throw IllegalArgumentException(
+                                            "ارجاع مشتری (شناسه ${cr.customerId}) در اعتبار خرید شماره ${cr.id} پس از نگاشت یافت نشد."
+                                        )
+                                } else {
+                                    phoneToCustomerId[normalizePhone(cr.customerPhone)] ?: 0L
+                                }
                                 val mappedSourceInvId = if (cr.sourceInvoiceId > 0L) {
                                     invoiceIdMap[cr.sourceInvoiceId]
                                         ?: cr.sourceInvoiceNumber.trim().takeIf { it.isNotBlank() }?.let { invoiceNumberToId[it] }
-                                        ?: 0L
+                                        ?: throw IllegalArgumentException(
+                                            "ارجاع فاکتور مبدا (شناسه ${cr.sourceInvoiceId}) در اعتبار خرید پس از نگاشت یافت نشد."
+                                        )
                                 } else 0L
                                 val mappedConsumedInvId = if (cr.consumedInvoiceId > 0L) {
                                     invoiceIdMap[cr.consumedInvoiceId]
                                         ?: cr.consumedInvoiceNumber.trim().takeIf { it.isNotBlank() }?.let { invoiceNumberToId[it] }
-                                        ?: 0L
+                                        ?: throw IllegalArgumentException(
+                                            "ارجاع فاکتور مصرف‌کننده (شناسه ${cr.consumedInvoiceId}) در اعتبار خرید پس از نگاشت یافت نشد."
+                                        )
                                 } else 0L
 
                                 val newCredit = cr.copy(
@@ -6834,18 +6913,28 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     consumedInvoiceId = mappedConsumedInvId
                                 )
                                 val newCreditId = customerCreditDao.insertCredit(newCredit)
+                                touchedCreditIds.add(newCreditId)
                                 if (cr.id > 0L) creditIdMap[cr.id] = newCreditId
                                 existingCreditsByKey[dedupKey] = newCredit.copy(id = newCreditId)
                                 restoredCreditsCount++
                             }
                         }
 
-                        // ۴-ب. به‌روزرسانی ارجاعات اعتبار خرید داخل فاکتورها (appliedCreditId و JSON جزئیات)
+                        // ۴-ب. به‌روزرسانی ارجاعات اعتبار خرید داخل فاکتورها (بدون fallback به شناسه‌های خام قدیمی)
                         for (inv in invoicesNeedingCreditRemap) {
                             val newAppliedId = if (inv.appliedCreditId > 0L) {
-                                creditIdMap[inv.appliedCreditId] ?: inv.appliedCreditId
+                                creditIdMap[inv.appliedCreditId]
+                                    ?: throw IllegalArgumentException(
+                                        "ارجاع اعتبار خرید (شناسه ${inv.appliedCreditId}) برای فاکتور ${inv.invoiceNumber} پس از نگاشت یافت نشد."
+                                    )
                             } else 0L
-                            val newDetailsJson = remapAppliedCreditDetailsJson(inv.appliedCreditDetailsJson, creditIdMap, invoiceIdMap)
+                            val newDetailsJson = remapAppliedCreditDetailsJson(
+                                rawJson = inv.appliedCreditDetailsJson,
+                                creditIdMap = creditIdMap,
+                                invoiceIdMap = invoiceIdMap,
+                                invoiceNumberToId = invoiceNumberToId,
+                                invoiceLabel = inv.invoiceNumber
+                            )
                             if (newAppliedId != inv.appliedCreditId || newDetailsJson != inv.appliedCreditDetailsJson) {
                                 salesInvoiceDao.updateInvoice(
                                     inv.copy(
@@ -6856,7 +6945,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             }
                         }
 
-                        // ۵. بازیابی اسناد بوته‌های ذوب و ری‌گیری با نگاشت شناسه‌های انبار
+                        // ۵. بازیابی اسناد بوته‌های ذوب و ری‌گیری با نگاشت قطعی شناسه‌های انبار
                         var restoredMeltBatchesCount = 0
                         if (payload.meltBatches.isNotEmpty()) {
                             val existingMelt = if (!replaceExisting) meltBatchDao.getAllMeltBatchesList() else emptyList()
@@ -6868,11 +6957,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 .toMutableSet()
 
                             for (mb in payload.meltBatches) {
+                                val normBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(mb.abshodehBarcode)
                                 val mappedRawFamily = if (mb.abshodehFamilyId > 0L) {
-                                    invIdMap[mb.abshodehFamilyId] ?: mb.abshodehFamilyId
+                                    invIdMap[mb.abshodehFamilyId]
+                                        ?: normBarcode.takeIf { it.isNotBlank() }?.let { tokenToExistingItem[it]?.id }
+                                        ?: throw IllegalArgumentException(
+                                            "ارجاع خانواده آبشده (شناسه ${mb.abshodehFamilyId}) در سند ذوب «${mb.title}» پس از نگاشت یافت نشد."
+                                        )
                                 } else 0L
                                 val mappedFamilyId = finalFamilyRootByNewId[mappedRawFamily] ?: mappedRawFamily
-                                val normBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(mb.abshodehBarcode)
                                 val familyKey = "$mappedFamilyId|${mb.sentAt}"
 
                                 if (!replaceExisting &&
@@ -6882,20 +6975,37 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     continue
                                 }
 
-                                val remappedSourceCsv = mb.sourceItemIdsCsv
-                                    .split(",")
-                                    .mapNotNull { it.trim().toLongOrNull() }
-                                    .map { oldSrcId -> invIdMap[oldSrcId] ?: oldSrcId }
-                                    .distinct()
-                                    .joinToString(",")
+                                val remappedSourceIds = mutableListOf<Long>()
+                                if (mb.sourceItemIdsCsv.isNotBlank()) {
+                                    for (rawTok in mb.sourceItemIdsCsv.split(",")) {
+                                        val tok = rawTok.trim()
+                                        if (tok.isEmpty()) continue
+                                        val oldSrcId = tok.toLongOrNull()
+                                            ?: throw IllegalArgumentException(
+                                                "شناسه نامعتبر ($tok) در فهرست اقلام مبدا سند ذوب «${mb.title}»."
+                                            )
+                                        if (oldSrcId <= 0L) {
+                                            throw IllegalArgumentException(
+                                                "شناسه غیرمثبت ($oldSrcId) در فهرست اقلام مبدا سند ذوب «${mb.title}»."
+                                            )
+                                        }
+                                        val mappedSrcId = invIdMap[oldSrcId]
+                                            ?: throw IllegalArgumentException(
+                                                "ارجاع قلم مبدا انبار (شناسه $oldSrcId) در سند ذوب «${mb.title}» پس از نگاشت یافت نشد."
+                                            )
+                                        remappedSourceIds.add(mappedSrcId)
+                                    }
+                                }
+                                val remappedSourceCsv = remappedSourceIds.distinct().joinToString(",")
 
-                                meltBatchDao.insertMeltBatch(
+                                val insertedMeltId = meltBatchDao.insertMeltBatch(
                                     mb.copy(
                                         id = 0L,
                                         abshodehFamilyId = mappedFamilyId,
                                         sourceItemIdsCsv = remappedSourceCsv
                                     )
                                 )
+                                touchedMeltBatchIds.add(insertedMeltId)
                                 if (normBarcode.isNotBlank()) existingMeltBarcodes.add(normBarcode)
                                 existingMeltFamilyKeys.add(familyKey)
                                 restoredMeltBatchesCount++
@@ -6939,6 +7049,95 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 priceAlertDao.insertAlert(al.copy(id = 0L))
                                 existingAlertKeys.add(key)
                                 restoredAlertsCount++
+                            }
+                        }
+
+                        // ۸. اعتبارسنجی نهایی یکپارچگی ارجاعات پس از نگاشت (پیش از Commit تراکنش دیتابیس)
+                        val finalCustomersById = customerDao.getAllCustomersList().associateBy { it.id }
+                        val finalInvoicesById = salesInvoiceDao.getAllInvoicesList().associateBy { it.id }
+                        val finalCreditsById = customerCreditDao.getAllCreditsList().associateBy { it.id }
+                        val finalInventoryById = inventoryDao.getAllInventoryList().associateBy { it.id }
+                        val finalMeltBatchesById = meltBatchDao.getAllMeltBatchesList().associateBy { it.id }
+
+                        for (invId in touchedInvoiceIds) {
+                            val inv = finalInvoicesById[invId]
+                                ?: throw IllegalArgumentException("فاکتور بازیابی‌شده (شناسه $invId) در بررسی نهایی دیتابیس یافت نشد.")
+                            if (inv.customerId > 0L && inv.customerId !in finalCustomersById) {
+                                throw IllegalArgumentException("ارجاع مشتری (شناسه ${inv.customerId}) در فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
+                            }
+                            if (inv.appliedCreditId > 0L) {
+                                val linkedCredit = finalCreditsById[inv.appliedCreditId]
+                                    ?: throw IllegalArgumentException("ارجاع اعتبار خرید (شناسه ${inv.appliedCreditId}) در فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
+                                if (inv.customerId > 0L && linkedCredit.customerId > 0L && linkedCredit.customerId != inv.customerId) {
+                                    throw IllegalArgumentException("تعارض مالکیت مشتری بین فاکتور ${inv.invoiceNumber} و اعتبار خرید متصل به آن.")
+                                }
+                            }
+                            if (inv.appliedCreditDetailsJson.isNotBlank()) {
+                                val detailsObj = org.json.JSONObject(inv.appliedCreditDetailsJson)
+                                val detailCreditId = detailsObj.optLong("creditId", 0L)
+                                if (detailCreditId > 0L) {
+                                    val linkedCredit = finalCreditsById[detailCreditId]
+                                        ?: throw IllegalArgumentException("ارجاع اعتبار ($detailCreditId) در جزئیات فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
+                                    if (inv.customerId > 0L && linkedCredit.customerId > 0L && linkedCredit.customerId != inv.customerId) {
+                                        throw IllegalArgumentException("تعارض مالکیت مشتری در جزئیات اعتبار فاکتور ${inv.invoiceNumber}.")
+                                    }
+                                }
+                                val detailSourceInvId = detailsObj.optLong("sourceInvoiceId", 0L)
+                                if (detailSourceInvId > 0L && detailSourceInvId !in finalInvoicesById) {
+                                    throw IllegalArgumentException("ارجاع فاکتور مبدا ($detailSourceInvId) در جزئیات فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
+                                }
+                                val goldArr = detailsObj.optJSONArray("goldCreditsApplied")
+                                if (goldArr != null) {
+                                    for (gIdx in 0 until goldArr.length()) {
+                                        val gObj = goldArr.getJSONObject(gIdx)
+                                        val gCreditId = gObj.optLong("creditId", 0L)
+                                        if (gCreditId > 0L) {
+                                            val linkedGoldCredit = finalCreditsById[gCreditId]
+                                                ?: throw IllegalArgumentException("ارجاع اعتبار طلایی ($gCreditId) در فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
+                                            if (inv.customerId > 0L && linkedGoldCredit.customerId > 0L && linkedGoldCredit.customerId != inv.customerId) {
+                                                throw IllegalArgumentException("تعارض مالکیت مشتری در آرایه اعتبار طلایی فاکتور ${inv.invoiceNumber}.")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        for (crId in touchedCreditIds) {
+                            val cr = finalCreditsById[crId]
+                                ?: throw IllegalArgumentException("اعتبار خرید بازیابی‌شده (شناسه $crId) در بررسی نهایی دیتابیس یافت نشد.")
+                            if (cr.customerId > 0L && cr.customerId !in finalCustomersById) {
+                                throw IllegalArgumentException("ارجاع مشتری (شناسه ${cr.customerId}) در اعتبار خرید در بررسی نهایی نامعتبر است.")
+                            }
+                            if (cr.sourceInvoiceId > 0L && cr.sourceInvoiceId !in finalInvoicesById) {
+                                throw IllegalArgumentException("ارجاع فاکتور مبدا (شناسه ${cr.sourceInvoiceId}) در اعتبار خرید در بررسی نهایی نامعتبر است.")
+                            }
+                            if (cr.consumedInvoiceId > 0L && cr.consumedInvoiceId !in finalInvoicesById) {
+                                throw IllegalArgumentException("ارجاع فاکتور مصرف‌کننده (شناسه ${cr.consumedInvoiceId}) در اعتبار خرید در بررسی نهایی نامعتبر است.")
+                            }
+                        }
+
+                        for (itemId in touchedInventoryIds) {
+                            val item = finalInventoryById[itemId]
+                                ?: throw IllegalArgumentException("قلم انبار بازیابی‌شده (شناسه $itemId) در بررسی نهایی دیتابیس یافت نشد.")
+                            if (item.parentId > 0L && (item.parentId !in finalInventoryById || item.parentId == item.id)) {
+                                throw IllegalArgumentException("ارجاع سرگروه انبار (parentId=${item.parentId}) برای قلم «${item.title}» نامعتبر است.")
+                            }
+                        }
+
+                        for (mbId in touchedMeltBatchIds) {
+                            val mb = finalMeltBatchesById[mbId]
+                                ?: throw IllegalArgumentException("سند ذوب بازیابی‌شده (شناسه $mbId) در بررسی نهایی دیتابیس یافت نشد.")
+                            if (mb.abshodehFamilyId > 0L && mb.abshodehFamilyId !in finalInventoryById) {
+                                throw IllegalArgumentException("ارجاع خانواده آبشده (شناسه ${mb.abshodehFamilyId}) در سند ذوب «${mb.title}» در بررسی نهایی نامعتبر است.")
+                            }
+                            if (mb.sourceItemIdsCsv.isNotBlank()) {
+                                mb.sourceItemIdsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { tok ->
+                                    val srcId = tok.toLongOrNull()
+                                    if (srcId == null || srcId !in finalInventoryById) {
+                                        throw IllegalArgumentException("ارجاع قلم مبدا انبار ($tok) در سند ذوب «${mb.title}» در بررسی نهایی نامعتبر است.")
+                                    }
+                                }
                             }
                         }
 

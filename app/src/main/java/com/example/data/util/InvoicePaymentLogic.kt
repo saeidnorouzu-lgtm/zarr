@@ -70,6 +70,82 @@ object InvoicePaymentLogic {
     fun validatePositive(value: Long, fieldName: String): Long =
         MoneyMath.requirePositiveToman(value, fieldName)
 
+    fun isInstallmentPaymentMethod(paymentMethod: String): Boolean =
+        paymentMethod.trim().equals("INSTALLMENT", ignoreCase = true)
+
+    /**
+     * اعتبارسنجی یکپارچه ساختار، یکتایی شناسه/شماره و تراز اقساط فاکتور در تمام مسیرهای مالی و بکاپ.
+     * - برای فاکتورهای اقساطی تسویه‌نشده (`paymentMethod == "INSTALLMENT"` و `!isVoided` و `!isSettled` و `remainingAmount > 0`):
+     *   وجود لیست اقساط غیرخالی با حداقل یک قسط پرداخت‌نشده و برابری دقیق جمع اقساط پرداخت‌نشده با مانده بدهی الزامی است.
+     * - برای فاکتورهای غیر اقساطیِ دارای بدهی (مثل COMBINED یا STORE_CREDIT)، خالی بودن `installmentsJson` مجاز است،
+     *   اما اگر اقساطی ثبت شده باشد، ساختار و تراز آن به‌صورت سخت‌گیرانه بررسی می‌شود.
+     */
+    fun validateInvoiceInstallmentsConsistency(
+        paymentMethod: String,
+        remainingAmount: Long,
+        isSettled: Boolean,
+        isVoided: Boolean,
+        installmentsJson: String,
+        invoiceLabel: String = ""
+    ): List<InvoiceInstallment> {
+        val labelSuffix = if (invoiceLabel.isNotBlank()) " $invoiceLabel" else ""
+        val installments = InvoiceInstallment.listFromJsonStrict(installmentsJson)
+        val seenIds = mutableSetOf<String>()
+        val seenNumbers = mutableSetOf<Int>()
+        installments.forEach { inst ->
+            val cleanId = inst.id.trim()
+            if (cleanId.isEmpty()) {
+                throw IllegalArgumentException("شناسه قسط در فاکتور$labelSuffix نامعتبر یا خالی است.")
+            }
+            if (!seenIds.add(cleanId)) {
+                throw IllegalArgumentException("شناسه قسط تکراری در فاکتور$labelSuffix.")
+            }
+            if (inst.installmentNumber <= 0) {
+                throw IllegalArgumentException("شماره قسط در فاکتور$labelSuffix باید عددی مثبت باشد.")
+            }
+            if (!seenNumbers.add(inst.installmentNumber)) {
+                throw IllegalArgumentException("شماره قسط تکراری (${inst.installmentNumber}) در فاکتور$labelSuffix.")
+            }
+            validateNonNegative(inst.amount, "مبلغ قسط شماره ${inst.installmentNumber}")
+        }
+
+        if (isVoided) {
+            return installments
+        }
+
+        if (isSettled || remainingAmount == 0L) {
+            if (installments.any { !it.isPaid }) {
+                throw IllegalArgumentException("فاکتور تسویه‌شده$labelSuffix نباید قسط پرداخت‌نشده داشته باشد.")
+            }
+            return installments
+        }
+
+        val requiresInstallments = isInstallmentPaymentMethod(paymentMethod)
+        if (installments.isEmpty()) {
+            if (requiresInstallments) {
+                throw IllegalArgumentException(
+                    "فاکتور اقساطی$labelSuffix با مانده بدهی (${PersianFormatters.formatCurrency(remainingAmount)} ت) باید حداقل یک قسط پرداخت‌نشده معتبر داشته باشد."
+                )
+            }
+            return emptyList()
+        }
+
+        val unpaid = installments.filter { !it.isPaid }
+        if (unpaid.isEmpty()) {
+            throw IllegalArgumentException(
+                "با وجود مانده بدهی در فاکتور$labelSuffix (${PersianFormatters.formatCurrency(remainingAmount)} ت)، هیچ قسط پرداخت‌نشده‌ای در برنامه اقساط وجود ندارد."
+            )
+        }
+
+        val unpaidSum = unpaid.sumOf { it.amount }
+        if (unpaidSum != remainingAmount) {
+            throw IllegalArgumentException(
+                "جمع اقساط پرداخت‌نشده فاکتور$labelSuffix ($unpaidSum) با مانده بدهی ($remainingAmount) برابر نیست."
+            )
+        }
+        return installments
+    }
+
     /**
      * منبع واحد محاسبه مانده و وضعیت تسویه یک فاکتور موجود بر اساس مبلغ نهایی و پرداخت‌شده.
      */
@@ -283,6 +359,13 @@ object InvoicePaymentLogic {
         } catch (e: IllegalArgumentException) {
             return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
         }
+        if (isInstallmentPaymentMethod(invoice.paymentMethod)) {
+            if (parsedInstallments.isEmpty() || parsedInstallments.none { !it.isPaid }) {
+                return InvoiceMutationOutcome.Rejected(
+                    "⛔ برنامه اقساط این فاکتور اقساطی خالی یا فاقد قسط پرداخت‌نشده است؛ پیش از تسویه باید اقساط تراز و اصلاح شوند."
+                )
+            }
+        }
         val updatedInstallments = try {
             reconcileUnpaidInstallmentsToRemaining(
                 installments = parsedInstallments,
@@ -488,68 +571,70 @@ object InvoicePaymentLogic {
 
         var nextDueShamsi = if (settlement.isSettled) "" else invoice.dueDateShamsi
         var nextDueTimestamp = if (settlement.isSettled) 0L else invoice.dueTimestamp
-        val updatedInstallmentsJson = if (invoice.installmentsJson.isNotBlank()) {
-            val instList = try {
-                InvoiceInstallment.listFromJsonStrict(invoice.installmentsJson).toMutableList()
+        val requiresInstallments = isInstallmentPaymentMethod(invoice.paymentMethod)
+        val parsedInstList = try {
+            InvoiceInstallment.listFromJsonStrict(invoice.installmentsJson).toMutableList()
+        } catch (e: IllegalArgumentException) {
+            return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
+        }
+        if (requiresInstallments && (parsedInstList.isEmpty() || parsedInstList.none { !it.isPaid })) {
+            return InvoiceMutationOutcome.Rejected(
+                "⛔ برنامه اقساط این فاکتور اقساطی خالی یا فاقد قسط پرداخت‌نشده معتبر است؛ ابتدا اقساط را اصلاح کنید."
+            )
+        }
+        val updatedInstallmentsJson = if (parsedInstList.isNotEmpty()) {
+            val reconciled = try {
+                if (settlement.isSettled) {
+                    reconcileUnpaidInstallmentsToRemaining(
+                        installments = parsedInstList,
+                        targetRemaining = 0L,
+                        paymentMethodForAutoPaid = paymentMethod,
+                        todayShamsi = todayShamsi,
+                        nowTs = nowTs,
+                        allowAutoMarkPaid = true
+                    )
+                } else {
+                    var remainingToApply = safeAdded
+                    for (i in parsedInstList.indices) {
+                        if (remainingToApply <= 0L) break
+                        val inst = parsedInstList[i]
+                        if (inst.isPaid) continue
+                        val instAmt = inst.amount.coerceAtLeast(0L)
+                        if (remainingToApply >= instAmt) {
+                            remainingToApply -= instAmt
+                            parsedInstList[i] = inst.copy(
+                                isPaid = true,
+                                paidDateShamsi = todayShamsi,
+                                paidTimestamp = nowTs,
+                                paymentMethod = paymentMethod
+                            )
+                        } else {
+                            parsedInstList[i] = inst.copy(
+                                amount = (instAmt - remainingToApply).coerceAtLeast(0L)
+                            )
+                            remainingToApply = 0L
+                        }
+                    }
+                    reconcileUnpaidInstallmentsToRemaining(
+                        installments = parsedInstList,
+                        targetRemaining = settlement.remainingAmount,
+                        paymentMethodForAutoPaid = paymentMethod,
+                        todayShamsi = todayShamsi,
+                        nowTs = nowTs,
+                        allowAutoMarkPaid = true
+                    )
+                }
             } catch (e: IllegalArgumentException) {
                 return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
             }
-            if (instList.isNotEmpty()) {
-                val reconciled = try {
-                    if (settlement.isSettled) {
-                        reconcileUnpaidInstallmentsToRemaining(
-                            installments = instList,
-                            targetRemaining = 0L,
-                            paymentMethodForAutoPaid = paymentMethod,
-                            todayShamsi = todayShamsi,
-                            nowTs = nowTs,
-                            allowAutoMarkPaid = true
-                        )
-                    } else {
-                        var remainingToApply = safeAdded
-                        for (i in instList.indices) {
-                            if (remainingToApply <= 0L) break
-                            val inst = instList[i]
-                            if (inst.isPaid) continue
-                            val instAmt = inst.amount.coerceAtLeast(0L)
-                            if (remainingToApply >= instAmt) {
-                                remainingToApply -= instAmt
-                                instList[i] = inst.copy(
-                                    isPaid = true,
-                                    paidDateShamsi = todayShamsi,
-                                    paidTimestamp = nowTs,
-                                    paymentMethod = paymentMethod
-                                )
-                            } else {
-                                instList[i] = inst.copy(
-                                    amount = (instAmt - remainingToApply).coerceAtLeast(0L)
-                                )
-                                remainingToApply = 0L
-                            }
-                        }
-                        reconcileUnpaidInstallmentsToRemaining(
-                            installments = instList,
-                            targetRemaining = settlement.remainingAmount,
-                            paymentMethodForAutoPaid = paymentMethod,
-                            todayShamsi = todayShamsi,
-                            nowTs = nowTs,
-                            allowAutoMarkPaid = true
-                        )
-                    }
-                } catch (e: IllegalArgumentException) {
-                    return InvoiceMutationOutcome.Rejected("⛔ ${e.message}")
+            if (!settlement.isSettled) {
+                val nextUnpaid = reconciled.firstOrNull { !it.isPaid }
+                if (nextUnpaid != null) {
+                    nextDueShamsi = nextUnpaid.dueDateShamsi
+                    nextDueTimestamp = nextUnpaid.dueTimestamp
                 }
-                if (!settlement.isSettled) {
-                    val nextUnpaid = reconciled.firstOrNull { !it.isPaid }
-                    if (nextUnpaid != null) {
-                        nextDueShamsi = nextUnpaid.dueDateShamsi
-                        nextDueTimestamp = nextUnpaid.dueTimestamp
-                    }
-                }
-                InvoiceInstallment.listToJson(reconciled)
-            } else {
-                invoice.installmentsJson
             }
+            InvoiceInstallment.listToJson(reconciled)
         } else {
             invoice.installmentsJson
         }
@@ -606,6 +691,7 @@ object InvoicePaymentLogic {
         }
 
         val seenIds = mutableSetOf<String>()
+        val seenNumbers = mutableSetOf<Int>()
         val normalizedInstallments = try {
             updatedInstallments.map { inst ->
                 val cleanId = inst.id.trim()
@@ -614,6 +700,12 @@ object InvoicePaymentLogic {
                 }
                 if (!seenIds.add(cleanId)) {
                     throw IllegalArgumentException("شناسه اقساط تکراری است؛ هر قسط باید شناسه یکتا داشته باشد.")
+                }
+                if (inst.installmentNumber <= 0) {
+                    throw IllegalArgumentException("شماره قسط باید عددی مثبت و بزرگ‌تر از صفر باشد.")
+                }
+                if (!seenNumbers.add(inst.installmentNumber)) {
+                    throw IllegalArgumentException("شماره قسط ${inst.installmentNumber} تکراری است؛ شماره اقساط باید یکتا باشد.")
                 }
                 val cleanAmt = validateNonNegative(inst.amount, "مبلغ قسط شماره ${inst.installmentNumber}")
                 inst.copy(id = cleanId, amount = cleanAmt)
@@ -630,12 +722,18 @@ object InvoicePaymentLogic {
                 val edited = updatedById[orig.id.trim()]
                     ?: return InvoiceMutationOutcome.Rejected("⛔ حذف قسط تسویه‌شده شماره ${orig.installmentNumber} مجاز نیست.")
                 if (!edited.isPaid ||
+                    edited.installmentNumber != orig.installmentNumber ||
                     edited.amount != orig.amount ||
+                    edited.dueDateShamsi != orig.dueDateShamsi ||
+                    edited.dueTimestamp != orig.dueTimestamp ||
                     edited.paidDateShamsi != orig.paidDateShamsi ||
                     edited.paidTimestamp != orig.paidTimestamp ||
-                    edited.paymentMethod != orig.paymentMethod
+                    edited.paymentMethod != orig.paymentMethod ||
+                    edited.notes != orig.notes
                 ) {
-                    return InvoiceMutationOutcome.Rejected("⛔ تغییر مبلغ، روش یا وضعیت پرداخت قسط تسویه‌شده شماره ${orig.installmentNumber} مجاز نیست.")
+                    return InvoiceMutationOutcome.Rejected(
+                        "⛔ تغییر هیچ‌یک از مشخصات (شماره، مبلغ، تاریخ سررسید، توضیحات، روش یا وضعیت پرداخت) قسط تسویه‌شده شماره ${orig.installmentNumber} مجاز نیست."
+                    )
                 }
             }
         }
@@ -690,7 +788,8 @@ object InvoicePaymentLogic {
         repFinalPrice: Long,
         isFullySettledOriginal: Boolean,
         netPaidRemaining: Long,
-        originalInstallmentsJson: String
+        originalInstallmentsJson: String,
+        originalPaymentMethod: String = "INSTALLMENT"
     ): Triple<InvoicePaymentSettlement, String, String> {
         val safeRepFinal = validateNonNegative(repFinalPrice, "مبلغ فاکتور جایگزین")
         val targetPaid = if (isFullySettledOriginal) {
@@ -709,33 +808,50 @@ object InvoicePaymentLogic {
             effectiveAppliedCredit = 0L
         )
 
-        val repInstallmentsJson = if (!settlement.isSettled && originalInstallmentsJson.isNotBlank()) {
-            val origInst = InvoiceInstallment.listFromJsonStrict(originalInstallmentsJson)
-            val unpaid = origInst.filter { !it.isPaid }
-            val unpaidSum = unpaid.sumOf { it.amount.coerceAtLeast(0L) }
-            if (unpaid.isNotEmpty() && unpaidSum > 0L) {
-                var remDist = settlement.remainingAmount
-                var seen = 0
-                val adjusted = origInst.map { inst ->
-                    if (inst.isPaid) inst
-                    else {
-                        seen++
-                        val amt = if (seen == unpaid.size) {
-                            remDist.coerceAtLeast(0L)
-                        } else {
-                            val part = MoneyMath.prorateToman(
-                                total = settlement.remainingAmount,
-                                part = inst.amount.coerceAtLeast(0L),
-                                whole = unpaidSum
-                            ).coerceIn(0L, remDist)
-                            remDist = (remDist - part).coerceAtLeast(0L)
-                            part
-                        }
-                        inst.copy(amount = amt)
-                    }
+        val requiresInstallments = isInstallmentPaymentMethod(originalPaymentMethod)
+        val repInstallmentsJson = if (!settlement.isSettled && settlement.remainingAmount > 0L) {
+            if (originalInstallmentsJson.isBlank()) {
+                if (requiresInstallments) {
+                    throw IllegalArgumentException(
+                        "فاکتور اقساطی مبدا فاقد برنامه اقساط معتبر برای ایجاد فاکتور جایگزین با مانده بدهی است."
+                    )
                 }
-                InvoiceInstallment.listToJson(adjusted)
-            } else ""
+                ""
+            } else {
+                val origInst = InvoiceInstallment.listFromJsonStrict(originalInstallmentsJson)
+                val unpaid = origInst.filter { !it.isPaid }
+                val unpaidSum = unpaid.sumOf { it.amount.coerceAtLeast(0L) }
+                if (origInst.isEmpty() || unpaid.isEmpty() || unpaidSum <= 0L) {
+                    if (requiresInstallments || origInst.isNotEmpty()) {
+                        throw IllegalArgumentException(
+                            "در فاکتور مبدا هیچ قسط پرداخت‌نشده معتبری برای تراز بدهی فاکتور جایگزین وجود ندارد."
+                        )
+                    }
+                    ""
+                } else {
+                    var remDist = settlement.remainingAmount
+                    var seen = 0
+                    val adjusted = origInst.map { inst ->
+                        if (inst.isPaid) inst
+                        else {
+                            seen++
+                            val amt = if (seen == unpaid.size) {
+                                remDist.coerceAtLeast(0L)
+                            } else {
+                                val part = MoneyMath.prorateToman(
+                                    total = settlement.remainingAmount,
+                                    part = inst.amount.coerceAtLeast(0L),
+                                    whole = unpaidSum
+                                ).coerceIn(0L, remDist)
+                                remDist = (remDist - part).coerceAtLeast(0L)
+                                part
+                            }
+                            inst.copy(amount = amt)
+                        }
+                    }
+                    InvoiceInstallment.listToJson(adjusted)
+                }
+            }
         } else ""
 
         val nextUnpaidDueShamsi = if (!settlement.isSettled && repInstallmentsJson.isNotBlank()) {
@@ -888,8 +1004,38 @@ object InvoicePaymentLogic {
                 )
             }
 
-            if (installmentCount > 1 && remainingDebt > 0L) {
-                val installmentsSum = installmentsList.sumOf { it.amount }
+            if (remainingDebt > 0L) {
+                if (installmentsList.isEmpty()) {
+                    return InvoiceValidationResult.Invalid(
+                        title = "برنامه اقساط ثبت نشده است",
+                        message = "در فروش اقساطی با مانده بدهی (${PersianFormatters.formatCurrency(remainingDebt)} ت)، ثبت حداقل یک قسط پرداخت‌نشده الزامی است."
+                    )
+                }
+                val seenIds = mutableSetOf<String>()
+                val seenNumbers = mutableSetOf<Int>()
+                for (inst in installmentsList) {
+                    val cleanId = inst.id.trim()
+                    if (cleanId.isEmpty() || !seenIds.add(cleanId)) {
+                        return InvoiceValidationResult.Invalid(
+                            title = "شناسه اقساط نامعتبر یا تکراری است",
+                            message = "هر قسط باید شناسه یکتا و معتبر داشته باشد."
+                        )
+                    }
+                    if (inst.installmentNumber <= 0 || !seenNumbers.add(inst.installmentNumber)) {
+                        return InvoiceValidationResult.Invalid(
+                            title = "شماره اقساط نامعتبر یا تکراری است",
+                            message = "شماره هر قسط باید عددی مثبت و یکتا باشد."
+                        )
+                    }
+                }
+                val unpaidInstallments = installmentsList.filter { !it.isPaid }
+                if (unpaidInstallments.isEmpty()) {
+                    return InvoiceValidationResult.Invalid(
+                        title = "قسط پرداخت‌نشده‌ای وجود ندارد",
+                        message = "با وجود مانده بدهی (${PersianFormatters.formatCurrency(remainingDebt)} ت)، حداقل یک قسط باید در وضعیت پرداخت‌نشده باشد."
+                    )
+                }
+                val installmentsSum = unpaidInstallments.sumOf { it.amount }
                 val diff = remainingDebt - installmentsSum
                 if (diff != 0L) {
                     return InvoiceValidationResult.Invalid(

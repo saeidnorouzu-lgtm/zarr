@@ -470,12 +470,12 @@ object DataBackupManager {
                         taxAmount = MoneyMath.jsonToToman(obj, "taxAmount", 0L, strict = true),
                         accessoriesPrice = MoneyMath.jsonToToman(obj, "accessoriesPrice", 0L, strict = true),
                         discountAmount = MoneyMath.jsonToToman(obj, "discountAmount", 0L, strict = true),
-                        finalPrice = MoneyMath.jsonToToman(obj, "finalPrice", 0L, strict = true),
+                        finalPrice = MoneyMath.jsonToToman(obj, "finalPrice", 0L, strict = true, required = true),
                         notes = obj.optString("notes", ""),
                         paymentMethod = obj.optString("paymentMethod", "CASH"),
                         installmentPrepaymentMethod = obj.optString("installmentPrepaymentMethod", "POS"),
-                        paidAmount = MoneyMath.jsonToToman(obj, "paidAmount", 0L, strict = true),
-                        remainingAmount = MoneyMath.jsonToToman(obj, "remainingAmount", 0L, strict = true),
+                        paidAmount = MoneyMath.jsonToToman(obj, "paidAmount", 0L, strict = true, required = true),
+                        remainingAmount = MoneyMath.jsonToToman(obj, "remainingAmount", 0L, strict = true, required = true),
                         isSettled = obj.optBoolean("isSettled", true),
                         dueDateShamsi = obj.optString("dueDateShamsi", ""),
                         dueTimestamp = obj.optLong("dueTimestamp", 0L),
@@ -559,7 +559,7 @@ object DataBackupManager {
                             sourceDateShamsi = obj.optString("sourceDateShamsi", ""),
                             sourceTimestamp = obj.optLong("sourceTimestamp", 0L),
                             returnedItemsJson = obj.optString("returnedItemsJson", ""),
-                            originalAmount = MoneyMath.jsonToToman(obj, "originalAmount", 0L, strict = true),
+                            originalAmount = MoneyMath.jsonToToman(obj, "originalAmount", 0L, strict = true, required = true),
                             usedAmount = MoneyMath.jsonToToman(obj, "usedAmount", 0L, strict = true),
                             originalNetWeight = MoneyMath.jsonToFiniteDouble(obj, "originalNetWeight", 0.0, strict = true),
                             originalPricePerGram = MoneyMath.jsonToToman(obj, "originalPricePerGram", 0L, strict = true),
@@ -643,7 +643,7 @@ object DataBackupManager {
                             chequeNumber = obj.optString("chequeNumber", ""),
                             bankName = obj.optString("bankName", ""),
                             accountHolder = obj.optString("accountHolder", ""),
-                            amount = MoneyMath.jsonToToman(obj, "amount", 0L, strict = true),
+                            amount = MoneyMath.jsonToToman(obj, "amount", 0L, strict = true, required = true),
                             issueDateShamsi = obj.optString("issueDateShamsi", ""),
                             dueDateShamsi = obj.optString("dueDateShamsi", ""),
                             dueTimestamp = obj.optLong("dueTimestamp", 0L),
@@ -672,7 +672,7 @@ object DataBackupManager {
                             id = obj.optLong("id", 0L),
                             symbolKey = obj.optString("symbolKey", ""),
                             symbolTitle = obj.optString("symbolTitle", ""),
-                            targetPrice = MoneyMath.jsonToFiniteDouble(obj, "targetPrice", 0.0, strict = true),
+                            targetPrice = MoneyMath.jsonToFiniteDouble(obj, "targetPrice", 0.0, strict = true, required = true),
                             conditionType = obj.optString("conditionType", "ABOVE"),
                             validityDurationHours = obj.optInt("validityDurationHours", 0),
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
@@ -919,25 +919,14 @@ object DataBackupManager {
             if (inv.refundReceiptJson.isNotBlank()) {
                 RefundReceipt.fromJsonStrict(inv.refundReceiptJson)
             }
-            if (inv.installmentsJson.isNotBlank()) {
-                val installments = InvoiceInstallment.listFromJsonStrict(inv.installmentsJson)
-                val seenInstIds = mutableSetOf<String>()
-                installments.forEach { inst ->
-                    if (!seenInstIds.add(inst.id.trim())) {
-                        throw IllegalArgumentException("شناسه قسط تکراری در فاکتور $labelNum.")
-                    }
-                }
-                if (installments.isNotEmpty() && !inv.isVoided) {
-                    val unpaidSum = installments.filter { !it.isPaid }.sumOf { it.amount }
-                    if (inv.isSettled) {
-                        if (installments.any { !it.isPaid }) {
-                            throw IllegalArgumentException("فاکتور تسویه‌شده $labelNum نباید قسط پرداخت‌نشده داشته باشد.")
-                        }
-                    } else if (unpaidSum != inv.remainingAmount) {
-                        throw IllegalArgumentException("جمع اقساط پرداخت‌نشده فاکتور $labelNum ($unpaidSum) با مانده بدهی (${inv.remainingAmount}) برابر نیست.")
-                    }
-                }
-            }
+            com.example.data.util.InvoicePaymentLogic.validateInvoiceInstallmentsConsistency(
+                paymentMethod = inv.paymentMethod,
+                remainingAmount = inv.remainingAmount,
+                isSettled = inv.isSettled,
+                isVoided = inv.isVoided,
+                installmentsJson = inv.installmentsJson,
+                invoiceLabel = labelNum
+            )
             if (inv.appliedCreditDetailsJson.isNotBlank()) {
                 val detailsObj = try {
                     JSONObject(inv.appliedCreditDetailsJson)

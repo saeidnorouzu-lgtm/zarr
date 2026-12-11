@@ -42,13 +42,17 @@ data class InvoiceInstallment(
             } else {
                 rawId.ifEmpty { java.util.UUID.randomUUID().toString() }
             }
-            val amt = MoneyMath.jsonToToman(json, "amount", 0L, strict = strict)
+            val amt = MoneyMath.jsonToToman(json, "amount", 0L, strict = strict, required = strict)
             if (strict && amt < 0L) {
                 throw IllegalArgumentException("مبلغ قسط در داده‌های مالی نمی‌تواند منفی باشد.")
             }
+            val instNumber = json.optInt("installmentNumber", 1)
+            if (strict && instNumber <= 0) {
+                throw IllegalArgumentException("شماره قسط در داده‌های مالی باید عددی مثبت باشد.")
+            }
             return InvoiceInstallment(
                 id = resolvedId,
-                installmentNumber = json.optInt("installmentNumber", 1),
+                installmentNumber = instNumber,
                 amount = amt,
                 dueDateShamsi = json.optString("dueDateShamsi", ""),
                 dueTimestamp = json.optLong("dueTimestamp", 0L),

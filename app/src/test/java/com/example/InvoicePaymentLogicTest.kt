@@ -884,4 +884,217 @@ class InvoicePaymentLogicTest {
         val deleteBlockReason = InvoicePaymentLogic.getVoidedInvoiceDeleteBlockReason(corruptVoidInv, emptyList())
         assertTrue(deleteBlockReason != null && deleteBlockReason.isNotBlank())
     }
+
+    @Test
+    fun `unified installment validation blocks empty or all-paid installments on unsettled INSTALLMENT invoices while preserving non-installment debt invoices`() {
+        // 1. validateInvoiceSubmission blocks single-installment unsettled INSTALLMENT when list is empty or unbalanced
+        val singleEmpty = InvoicePaymentLogic.validateInvoiceSubmission(
+            isBuyMode = false,
+            isCreditFullClosure = false,
+            finalPrice = 10_000_000L,
+            netCustomerPayable = 10_000_000L,
+            buyPaymentMethod = "CASH",
+            buyPaymentSources = emptyList(),
+            sellerCardNumber = "",
+            sellerAccountNumber = "",
+            sellerShabaNumber = "",
+            paymentMainTab = "INSTALLMENT",
+            cashCheckedCount = 0,
+            totalCashModePaid = 0L,
+            totalInstallmentPrepayment = 2_000_000L,
+            installmentCount = 1,
+            installmentsList = emptyList()
+        )
+        assertTrue(singleEmpty is InvoiceValidationResult.Invalid)
+
+        val singleAllPaid = InvoicePaymentLogic.validateInvoiceSubmission(
+            isBuyMode = false,
+            isCreditFullClosure = false,
+            finalPrice = 10_000_000L,
+            netCustomerPayable = 10_000_000L,
+            buyPaymentMethod = "CASH",
+            buyPaymentSources = emptyList(),
+            sellerCardNumber = "",
+            sellerAccountNumber = "",
+            sellerShabaNumber = "",
+            paymentMainTab = "INSTALLMENT",
+            cashCheckedCount = 0,
+            totalCashModePaid = 0L,
+            totalInstallmentPrepayment = 2_000_000L,
+            installmentCount = 1,
+            installmentsList = listOf(
+                InvoiceInstallment(id = "p1", installmentNumber = 1, amount = 8_000_000L, isPaid = true)
+            )
+        )
+        assertTrue(singleAllPaid is InvoiceValidationResult.Invalid)
+
+        // 2. applyAddedPayment and applyFullSettlement reject unsettled INSTALLMENT invoice with blank/empty/all-paid installments
+        val brokenInstallmentInvs = listOf(
+            buildSampleInstallmentInvoice().copy(installmentsJson = ""),
+            buildSampleInstallmentInvoice().copy(installmentsJson = "[]"),
+            buildSampleInstallmentInvoice().copy(
+                installmentsJson = InvoiceInstallment.listToJson(
+                    listOf(InvoiceInstallment(id = "paid1", installmentNumber = 1, amount = 8_000_000L, isPaid = true))
+                )
+            )
+        )
+        brokenInstallmentInvs.forEach { brokenInv ->
+            assertTrue(
+                InvoicePaymentLogic.applyAddedPayment(
+                    invoice = brokenInv,
+                    addedAmount = 2_000_000L,
+                    paymentMethod = "CASH",
+                    bankAccountInfo = "",
+                    todayShamsi = "1405/09/01",
+                    nowTs = 1000L
+                ) is com.example.data.util.InvoiceMutationOutcome.Rejected
+            )
+            assertTrue(
+                InvoicePaymentLogic.applyFullSettlement(
+                    invoice = brokenInv,
+                    paymentMethod = "CASH",
+                    bankAccountInfo = "",
+                    settlementDetailNote = "",
+                    todayShamsi = "1405/09/01",
+                    nowTs = 1000L
+                ) is com.example.data.util.InvoiceMutationOutcome.Rejected
+            )
+            var threwReplacement = false
+            try {
+                InvoicePaymentLogic.resolvePartialReturnReplacementSettlement(
+                    repFinalPrice = 6_000_000L,
+                    isFullySettledOriginal = false,
+                    netPaidRemaining = 2_000_000L,
+                    originalInstallmentsJson = brokenInv.installmentsJson,
+                    originalPaymentMethod = "INSTALLMENT"
+                )
+            } catch (_: IllegalArgumentException) {
+                threwReplacement = true
+            }
+            assertTrue("Expected replacement rejection for installmentsJson=${brokenInv.installmentsJson}", threwReplacement)
+        }
+
+        // 3. Non-installment debt invoice (COMBINED / STORE_CREDIT) without installmentsJson MUST still work seamlessly
+        val combinedDebtInv = buildSampleInstallmentInvoice().copy(
+            paymentMethod = "COMBINED",
+            installmentsJson = ""
+        )
+        InvoicePaymentLogic.validateInvoiceInstallmentsConsistency(
+            paymentMethod = combinedDebtInv.paymentMethod,
+            remainingAmount = combinedDebtInv.remainingAmount,
+            isSettled = combinedDebtInv.isSettled,
+            isVoided = combinedDebtInv.isVoided,
+            installmentsJson = combinedDebtInv.installmentsJson
+        )
+        val combinedAddOutcome = InvoicePaymentLogic.applyAddedPayment(
+            invoice = combinedDebtInv,
+            addedAmount = 3_000_000L,
+            paymentMethod = "POS",
+            bankAccountInfo = "",
+            todayShamsi = "1405/09/01",
+            nowTs = 1000L
+        )
+        assertTrue(combinedAddOutcome is com.example.data.util.InvoiceMutationOutcome.Success)
+        val combinedFullOutcome = InvoicePaymentLogic.applyFullSettlement(
+            invoice = combinedDebtInv,
+            paymentMethod = "CASH",
+            bankAccountInfo = "",
+            settlementDetailNote = "",
+            todayShamsi = "1405/09/01",
+            nowTs = 1000L
+        )
+        assertTrue(combinedFullOutcome is com.example.data.util.InvoiceMutationOutcome.Success)
+        val (repSettle, repJson, _) = InvoicePaymentLogic.resolvePartialReturnReplacementSettlement(
+            repFinalPrice = 6_000_000L,
+            isFullySettledOriginal = false,
+            netPaidRemaining = 2_000_000L,
+            originalInstallmentsJson = "",
+            originalPaymentMethod = "STORE_CREDIT"
+        )
+        assertEquals(4_000_000L, repSettle.remainingAmount)
+        assertEquals("", repJson)
+    }
+
+    @Test
+    fun `applyUpdatedInstallmentsSchedule locks all fields of paid installments and rejects duplicate or non-positive installment numbers`() {
+        val paidInst = InvoiceInstallment(
+            id = "p1",
+            installmentNumber = 1,
+            amount = 4_000_000L,
+            dueDateShamsi = "1405/09/01",
+            dueTimestamp = 100L,
+            isPaid = true,
+            paidDateShamsi = "1405/09/01",
+            paidTimestamp = 100L,
+            paymentMethod = "POS",
+            notes = "رسید ۱"
+        )
+        val unpaidInst = InvoiceInstallment(
+            id = "u2",
+            installmentNumber = 2,
+            amount = 4_000_000L,
+            dueDateShamsi = "1405/10/01",
+            dueTimestamp = 200L
+        )
+        val inv = buildSampleInstallmentInvoice(
+            finalPrice = 10_000_000L,
+            paidAmount = 6_000_000L,
+            remainingAmount = 4_000_000L,
+            isSettled = false,
+            installments = listOf(paidInst, unpaidInst)
+        )
+
+        // Mutating dueDateShamsi on paid installment -> Rejected
+        assertTrue(
+            InvoicePaymentLogic.applyUpdatedInstallmentsSchedule(
+                inv,
+                listOf(paidInst.copy(dueDateShamsi = "1405/09/15"), unpaidInst)
+            ) is com.example.data.util.InvoiceMutationOutcome.Rejected
+        )
+        // Mutating dueTimestamp on paid installment -> Rejected
+        assertTrue(
+            InvoicePaymentLogic.applyUpdatedInstallmentsSchedule(
+                inv,
+                listOf(paidInst.copy(dueTimestamp = 999L), unpaidInst)
+            ) is com.example.data.util.InvoiceMutationOutcome.Rejected
+        )
+        // Mutating notes on paid installment -> Rejected
+        assertTrue(
+            InvoicePaymentLogic.applyUpdatedInstallmentsSchedule(
+                inv,
+                listOf(paidInst.copy(notes = "دستکاری"), unpaidInst)
+            ) is com.example.data.util.InvoiceMutationOutcome.Rejected
+        )
+        // Mutating installmentNumber on paid installment -> Rejected
+        assertTrue(
+            InvoicePaymentLogic.applyUpdatedInstallmentsSchedule(
+                inv,
+                listOf(paidInst.copy(installmentNumber = 5), unpaidInst)
+            ) is com.example.data.util.InvoiceMutationOutcome.Rejected
+        )
+        // Duplicate installmentNumber with distinct IDs -> Rejected
+        assertTrue(
+            InvoicePaymentLogic.applyUpdatedInstallmentsSchedule(
+                inv,
+                listOf(
+                    paidInst,
+                    unpaidInst.copy(id = "u2a", installmentNumber = 2, amount = 2_000_000L),
+                    unpaidInst.copy(id = "u2b", installmentNumber = 2, amount = 2_000_000L)
+                )
+            ) is com.example.data.util.InvoiceMutationOutcome.Rejected
+        )
+        // Non-positive installmentNumber -> Rejected
+        assertTrue(
+            InvoicePaymentLogic.applyUpdatedInstallmentsSchedule(
+                inv,
+                listOf(paidInst, unpaidInst.copy(installmentNumber = 0))
+            ) is com.example.data.util.InvoiceMutationOutcome.Rejected
+        )
+        // Valid edit on UNPAID installment due date/notes while paid installment stays untouched -> Success
+        val validEdit = InvoicePaymentLogic.applyUpdatedInstallmentsSchedule(
+            inv,
+            listOf(paidInst, unpaidInst.copy(dueDateShamsi = "1405/10/20", dueTimestamp = 300L, notes = "تمدید شد"))
+        )
+        assertTrue(validEdit is com.example.data.util.InvoiceMutationOutcome.Success)
+    }
 }

@@ -207,23 +207,39 @@ object MoneyMath {
 
     /**
      * خواندن ایمن و دقیق مبلغ تومان از [JSONObject] با پشتیبانی کامل از فایل‌های قدیمی (Double با اعشار .0)
-     * و فایل‌های جدید (Long صحیح). مقادیر NaN/Infinity/نامعتبر را در حالت strict رد می‌کند.
+     * و فایل‌های جدید (Long صحیح).
+     * - وقتی [required] برابر `true` باشد، نبود کلید یا مقدار `null` با خطای صریح رد می‌شود.
+     * - وقتی [strict] یا [required] برابر `true` باشد، رشته خالی (`""`)، مقادیر غیرعددی (`NaN`/`Infinity`)
+     *   و انواع داده نامعتبر به‌جای تبدیل خاموش به صفر، استثنای [IllegalArgumentException] صادر می‌کنند.
      */
     fun jsonToToman(
         json: JSONObject,
         key: String,
         defaultValue: Long = 0L,
-        strict: Boolean = false
+        strict: Boolean = false,
+        required: Boolean = false
     ): Long {
-        if (!json.has(key) || json.isNull(key)) return defaultValue
-        val raw = json.opt(key) ?: return defaultValue
+        val enforceStrict = strict || required
+        if (!json.has(key) || json.isNull(key)) {
+            if (required) {
+                throw IllegalArgumentException("فیلد الزامی $key در داده‌های مالی وجود ندارد یا خالی است.")
+            }
+            return defaultValue
+        }
+        val raw = json.opt(key)
+        if (raw == null || raw === JSONObject.NULL) {
+            if (required) {
+                throw IllegalArgumentException("فیلد الزامی $key در داده‌های مالی خالی است.")
+            }
+            return defaultValue
+        }
         return when (raw) {
             is Long -> raw
             is Int -> raw.toLong()
             is Number -> {
                 val d = raw.toDouble()
                 if (!d.isFinite()) {
-                    if (strict) throw IllegalArgumentException("مقدار غیرعددی (NaN/Infinity) برای فیلد $key")
+                    if (enforceStrict) throw IllegalArgumentException("مقدار غیرعددی (NaN/Infinity) برای فیلد $key")
                     defaultValue
                 } else {
                     toToman(BigDecimal.valueOf(d))
@@ -231,37 +247,54 @@ object MoneyMath {
             }
             is String -> {
                 val trimmed = raw.trim()
-                if (trimmed.isEmpty()) return defaultValue
+                if (trimmed.isEmpty()) {
+                    if (enforceStrict) throw IllegalArgumentException("مقدار فیلد $key در داده‌های مالی خالی است.")
+                    return defaultValue
+                }
                 try {
                     toToman(BigDecimal(PersianFormatters.normalizeToEnglishDigits(trimmed)))
                 } catch (e: Exception) {
-                    if (strict) throw IllegalArgumentException("مقدار نامعتبر برای فیلد $key: $trimmed")
+                    if (enforceStrict) throw IllegalArgumentException("مقدار نامعتبر برای فیلد $key: $trimmed")
                     defaultValue
                 }
             }
             else -> {
-                if (strict) throw IllegalArgumentException("نوع داده نامعتبر برای فیلد $key")
+                if (enforceStrict) throw IllegalArgumentException("نوع داده نامعتبر برای فیلد $key")
                 defaultValue
             }
         }
     }
 
     /**
-     * خواندن سخت‌گیرانه مقادیر اعشاری (وزن و درصد) از JSON با رد صریح مقادیر غیرعددی یا NaN/Infinity.
+     * خواندن سخت‌گیرانه مقادیر اعشاری (وزن و درصد) از JSON با تفکیک فیلدهای الزامی از اختیاری
+     * و رد صریح رشته‌های خالی، مقادیر غیرعددی یا NaN/Infinity در حالت سخت‌گیرانه.
      */
     fun jsonToFiniteDouble(
         json: JSONObject,
         key: String,
         defaultValue: Double = 0.0,
-        strict: Boolean = true
+        strict: Boolean = true,
+        required: Boolean = false
     ): Double {
-        if (!json.has(key) || json.isNull(key)) return defaultValue
-        val raw = json.opt(key) ?: return defaultValue
+        val enforceStrict = strict || required
+        if (!json.has(key) || json.isNull(key)) {
+            if (required) {
+                throw IllegalArgumentException("فیلد الزامی $key در داده‌های مالی وجود ندارد یا خالی است.")
+            }
+            return defaultValue
+        }
+        val raw = json.opt(key)
+        if (raw == null || raw === JSONObject.NULL) {
+            if (required) {
+                throw IllegalArgumentException("فیلد الزامی $key در داده‌های مالی خالی است.")
+            }
+            return defaultValue
+        }
         return when (raw) {
             is Number -> {
                 val d = raw.toDouble()
                 if (!d.isFinite()) {
-                    if (strict) throw IllegalArgumentException("مقدار غیرعددی (NaN/Infinity) برای فیلد $key")
+                    if (enforceStrict) throw IllegalArgumentException("مقدار غیرعددی (NaN/Infinity) برای فیلد $key")
                     defaultValue
                 } else {
                     d
@@ -269,17 +302,20 @@ object MoneyMath {
             }
             is String -> {
                 val trimmed = raw.trim()
-                if (trimmed.isEmpty()) return defaultValue
+                if (trimmed.isEmpty()) {
+                    if (enforceStrict) throw IllegalArgumentException("مقدار فیلد $key در داده‌های مالی خالی است.")
+                    return defaultValue
+                }
                 val parsed = PersianFormatters.normalizeToEnglishDigits(trimmed).toDoubleOrNull()
                 if (parsed == null || !parsed.isFinite()) {
-                    if (strict) throw IllegalArgumentException("مقدار نامعتبر برای فیلد $key: $trimmed")
+                    if (enforceStrict) throw IllegalArgumentException("مقدار نامعتبر برای فیلد $key: $trimmed")
                     defaultValue
                 } else {
                     parsed
                 }
             }
             else -> {
-                if (strict) throw IllegalArgumentException("نوع داده نامعتبر برای فیلد $key")
+                if (enforceStrict) throw IllegalArgumentException("نوع داده نامعتبر برای فیلد $key")
                 defaultValue
             }
         }

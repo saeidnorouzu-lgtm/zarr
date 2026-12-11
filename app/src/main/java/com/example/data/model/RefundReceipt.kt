@@ -36,7 +36,7 @@ data class RefundPaymentSource(
 
     companion object {
         fun fromJson(obj: JSONObject, strict: Boolean = false): RefundPaymentSource {
-            val amt = MoneyMath.jsonToToman(obj, "amount", 0L, strict = strict)
+            val amt = MoneyMath.jsonToToman(obj, "amount", 0L, strict = strict, required = strict)
             if (strict && amt < 0L) {
                 throw IllegalArgumentException("مبلغ منبع عودت وجه نمی‌تواند منفی باشد.")
             }
@@ -161,7 +161,7 @@ data class RefundReceipt(
                 }
             }
 
-            val refundAmt = MoneyMath.jsonToToman(obj, "refundAmount", 0L, strict = strict)
+            val refundAmt = MoneyMath.jsonToToman(obj, "refundAmount", 0L, strict = strict, required = strict)
             val cardAmt = MoneyMath.jsonToToman(obj, "cardRefundAmount", 0L, strict = strict)
             val shabaAmt = MoneyMath.jsonToToman(obj, "shabaRefundAmount", 0L, strict = strict)
             val accAmt = MoneyMath.jsonToToman(obj, "accountRefundAmount", 0L, strict = strict)

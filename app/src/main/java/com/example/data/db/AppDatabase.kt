@@ -50,8 +50,21 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         const val DATABASE_NAME = "gold_calculator_db"
         const val DATABASE_VERSION = 34
-        // نسخه ۳۴ به‌عنوان خط مبنای مستندسازی‌شده اسکیمای Room (app/schemas) تعریف شده است.
-        const val BASELINE_SCHEMA_VERSION = DATABASE_VERSION
+
+        /**
+         * خط مبنای رسمی و مستقل اسکیمای دیتابیس (Production Baseline Schema Version).
+         *
+         * سیاست پشتیبانی مهاجرت دیتابیس (Database Migration Support Policy):
+         * - این برنامه هنوز به‌صورت عمومی منتشر نشده است؛ بنابراین نسخه‌های پایین‌تر از ۳۴ (نسخه‌های ۱ تا ۳۳)
+         *   صرفاً مهاجرت‌های دوره توسعه پیش از انتشار (Pre-release / Experimental) محسوب می‌شوند و مسیرهای
+         *   تاریخی آن‌ها (از جمله بازسازی جدول چک در 19->20 و 19->21) تضمین ارتقای بدون از دست رفتن داده در
+         *   محیط تولید ندارند.
+         * - نسخه ۳۴ نخستین اسکیمای مبنای رسمی تولید (با خروجی مستندسازی‌شده در app/schemas/.../34.json) است.
+         * - این ثابت به‌صورت مستقل از [DATABASE_VERSION] نگهداری می‌شود تا با ارتقای آینده به نسخه‌های ۳۵ و
+         *   بالاتر جابه‌جا نشود؛ تمام مهاجرت‌های پس از نسخه ۳۴ باید همراه با اسکیمای صادرشده و تست‌های
+         *   خودکار حفظ کامل داده‌ها (Lossless Migration Tests) ارائه شوند.
+         */
+        const val BASELINE_SCHEMA_VERSION = 34
 
         @Volatile
         private var INSTANCE: AppDatabase? = null

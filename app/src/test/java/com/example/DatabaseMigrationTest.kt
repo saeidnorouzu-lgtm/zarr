@@ -483,20 +483,35 @@ class DatabaseMigrationTest {
     }
 
     @Test
-    fun `exported Room baseline schema file exists for version 34`() {
-        val candidates = listOf(
+    fun `exported Room baseline schema file exists for independent baseline version 34`() {
+        assertEquals(34, AppDatabase.BASELINE_SCHEMA_VERSION)
+        assertTrue(
+            "DATABASE_VERSION (${AppDatabase.DATABASE_VERSION}) must be >= BASELINE_SCHEMA_VERSION (${AppDatabase.BASELINE_SCHEMA_VERSION})",
+            AppDatabase.DATABASE_VERSION >= AppDatabase.BASELINE_SCHEMA_VERSION
+        )
+        val baselineCandidates = listOf(
+            java.io.File("schemas/com.example.data.db.AppDatabase/${AppDatabase.BASELINE_SCHEMA_VERSION}.json"),
+            java.io.File("app/schemas/com.example.data.db.AppDatabase/${AppDatabase.BASELINE_SCHEMA_VERSION}.json")
+        )
+        val baselineFile = baselineCandidates.firstOrNull { it.exists() && it.isFile }
+        assertNotNull(
+            "Expected exported Room baseline schema JSON for version ${AppDatabase.BASELINE_SCHEMA_VERSION} in ${baselineCandidates.map { it.absolutePath }}",
+            baselineFile
+        )
+        val baselineJson = org.json.JSONObject(baselineFile!!.readText())
+        val baselineDbObj = baselineJson.getJSONObject("database")
+        assertEquals(AppDatabase.BASELINE_SCHEMA_VERSION, baselineDbObj.getInt("version"))
+
+        val currentCandidates = listOf(
             java.io.File("schemas/com.example.data.db.AppDatabase/${AppDatabase.DATABASE_VERSION}.json"),
             java.io.File("app/schemas/com.example.data.db.AppDatabase/${AppDatabase.DATABASE_VERSION}.json")
         )
-        val schemaFile = candidates.firstOrNull { it.exists() && it.isFile }
+        val currentFile = currentCandidates.firstOrNull { it.exists() && it.isFile }
         assertNotNull(
-            "Expected exported Room schema JSON for version ${AppDatabase.DATABASE_VERSION} in ${candidates.map { it.absolutePath }}",
-            schemaFile
+            "Expected exported Room schema JSON for current version ${AppDatabase.DATABASE_VERSION}",
+            currentFile
         )
-        val json = org.json.JSONObject(schemaFile!!.readText())
-        val dbObj = json.getJSONObject("database")
-        assertEquals(AppDatabase.DATABASE_VERSION, dbObj.getInt("version"))
-        assertEquals(AppDatabase.BASELINE_SCHEMA_VERSION, dbObj.getInt("version"))
+        assertEquals(AppDatabase.DATABASE_VERSION, org.json.JSONObject(currentFile!!.readText()).getJSONObject("database").getInt("version"))
     }
 
     private fun seedSharedPreV18BaseTables(db: SQLiteDatabase) {
