@@ -747,8 +747,8 @@ object ProductImageStorage {
     // مدیریت جامع ارجاعات تصویر در کل دیتابیس (انبار، فاکتورها، مرجوعی‌ها و اعتبارات)
     // =========================================================================
 
-    private fun extractImageRefsFromGoldItemsJson(rawJson: String): List<String> {
-        if (rawJson.isBlank() || rawJson.trim() == "[]") return emptyList()
+    internal fun extractImageRefsFromGoldItemsJson(rawJson: String): List<String> {
+        if (rawJson.isBlank() || rawJson.trim() == "[]" || !rawJson.contains("imageUri")) return emptyList()
         return try {
             val arr = JSONArray(rawJson)
             buildList {
@@ -767,11 +767,11 @@ object ProductImageStorage {
         }
     }
 
-    private fun rewriteGoldItemsJsonImageRefs(
+    internal fun rewriteGoldItemsJsonImageRefs(
         rawJson: String,
         transform: (String) -> String
     ): String {
-        if (rawJson.isBlank() || rawJson.trim() == "[]") return rawJson
+        if (rawJson.isBlank() || rawJson.trim() == "[]" || !rawJson.contains("imageUri")) return rawJson
         return try {
             val arr = JSONArray(rawJson)
             var changed = false
@@ -790,6 +790,41 @@ object ProductImageStorage {
         } catch (_: Exception) {
             rawJson
         }
+    }
+
+    /**
+     * استخراج کم‌مصرف (Paged Projection) تمام ارجاعات معتبر تصویر از دیتابیس بدون بارگذاری کامل جداول حجیم در RAM.
+     */
+    suspend fun collectAllReferencedImageRefsFromDb(
+        db: AppDatabase,
+        pageSize: Int = 500
+    ): Set<String> {
+        val refs = LinkedHashSet<String>()
+        for (rawUri in db.inventoryDao().getAllNonEmptyImageUris()) {
+            normalizeToCanonicalRef(rawUri)?.let { refs.add(it) }
+        }
+        var lastInvId = 0L
+        while (true) {
+            val page = db.salesInvoiceDao().getInvoiceImageJsonPage(lastInvId, pageSize)
+            if (page.isEmpty()) break
+            for (row in page) {
+                refs.addAll(extractImageRefsFromGoldItemsJson(row.itemsJson))
+                refs.addAll(extractImageRefsFromGoldItemsJson(row.returnedItemsJson))
+            }
+            lastInvId = page.last().id
+            if (page.size < pageSize) break
+        }
+        var lastCreditId = 0L
+        while (true) {
+            val page = db.customerCreditDao().getCreditImageJsonPage(lastCreditId, pageSize)
+            if (page.isEmpty()) break
+            for (row in page) {
+                refs.addAll(extractImageRefsFromGoldItemsJson(row.returnedItemsJson))
+            }
+            lastCreditId = page.last().id
+            if (page.size < pageSize) break
+        }
+        return refs
     }
 
     /**
@@ -920,11 +955,7 @@ object ProductImageStorage {
         if (normalizedCandidates.isEmpty()) return@withContext 0
 
         suspend fun runLocked(): Int = imageCoordinationMutex.withLock {
-            val liveRefs = collectAllReferencedImageRefs(
-                inventory = db.inventoryDao().getAllInventoryList(),
-                invoices = db.salesInvoiceDao().getAllInvoicesList(),
-                customerCredits = db.customerCreditDao().getAllCreditsList()
-            )
+            val liveRefs = collectAllReferencedImageRefsFromDb(db)
             var deletedCount = 0
             synchronized(fileMutationLock) {
                 val finalProtected = liveRefs + getAllProtectedImageRefs()
@@ -957,11 +988,7 @@ object ProductImageStorage {
         dbLock: Mutex? = null
     ): Int = withContext(Dispatchers.IO) {
         suspend fun runLocked(): Int = imageCoordinationMutex.withLock {
-            val liveRefs = collectAllReferencedImageRefs(
-                inventory = db.inventoryDao().getAllInventoryList(),
-                invoices = db.salesInvoiceDao().getAllInvoicesList(),
-                customerCredits = db.customerCreditDao().getAllCreditsList()
-            )
+            val liveRefs = collectAllReferencedImageRefsFromDb(db)
             var deletedCount = 0
             synchronized(fileMutationLock) {
                 val allProtected = liveRefs + getAllProtectedImageRefs() + extraProtectedRefs
@@ -1149,13 +1176,34 @@ object ProductImageStorage {
             }
         }
 
-        // پاک‌سازی فایل‌های موقت .tmp در پوشه بکاپ کش
+        // پاک‌سازی فایل‌های موقت .tmp در پوشه بکاپ کش و پوشه‌های تصاویر/تامبنیل
         val cacheBackupDir = File(context.cacheDir, "backups")
         if (cacheBackupDir.exists()) {
             cacheBackupDir.listFiles()?.forEach { f ->
                 if (f.isFile && f.name.endsWith(".tmp")) {
                     f.delete()
                 }
+            }
+        }
+        if (!isRestoreInProgress()) {
+            suspend fun cleanImageTempFiles() = imageCoordinationMutex.withLock {
+                synchronized(fileMutationLock) {
+                    getImagesDir(context).listFiles()?.forEach { f ->
+                        if (f.isFile && f.name.endsWith(".tmp")) {
+                            f.delete()
+                        }
+                    }
+                    getThumbsDir(context).listFiles()?.forEach { tf ->
+                        if (tf.isFile && tf.name.endsWith(".tmp")) {
+                            tf.delete()
+                        }
+                    }
+                }
+            }
+            if (dbLock != null) {
+                dbLock.withLock { cleanImageTempFiles() }
+            } else {
+                cleanImageTempFiles()
             }
         }
 

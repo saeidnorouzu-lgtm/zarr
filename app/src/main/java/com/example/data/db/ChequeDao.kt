@@ -44,9 +44,28 @@ interface ChequeDao {
     @Query("SELECT * FROM cheques ORDER BY id ASC")
     suspend fun getAllChequesList(): List<ChequeEntity>
 
+    @Query("SELECT COUNT(*) FROM cheques")
+    suspend fun getChequesCount(): Int
+
+    @Query("SELECT * FROM cheques WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getChequesPage(lastId: Long, limit: Int): List<ChequeEntity>
+
+    @Query("SELECT id FROM cheques")
+    suspend fun getAllChequeIds(): List<Long>
+
+    @Query("SELECT type, chequeNumber, dueDateShamsi, amount FROM cheques")
+    suspend fun getChequeMergeRefs(): List<ChequeMergeRef>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCheques(cheques: List<ChequeEntity>): List<Long>
 
     @Query("DELETE FROM cheques")
     suspend fun deleteAllCheques()
 }
+
+data class ChequeMergeRef(
+    val type: String,
+    val chequeNumber: String,
+    val dueDateShamsi: String,
+    val amount: Long
+)

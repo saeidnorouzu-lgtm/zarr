@@ -18,6 +18,30 @@ interface CustomerCreditDao {
     @Query("SELECT * FROM customer_credits ORDER BY id ASC")
     suspend fun getAllCreditsList(): List<CustomerCreditEntity>
 
+    @Query("SELECT COUNT(*) FROM customer_credits")
+    suspend fun getCreditsCount(): Int
+
+    @Query("SELECT * FROM customer_credits WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getCreditsPage(lastId: Long, limit: Int): List<CustomerCreditEntity>
+
+    @Query("SELECT id, returnedItemsJson FROM customer_credits WHERE id > :lastId AND returnedItemsJson LIKE '%imageUri%' ORDER BY id ASC LIMIT :limit")
+    suspend fun getCreditImageJsonPage(lastId: Long, limit: Int): List<CreditImageJsonRow>
+
+    @Query("SELECT id, sourceInvoiceNumber, customerPhone, originType, createdAt, originalAmount FROM customer_credits")
+    suspend fun getCreditMergeRefs(): List<CreditMergeRef>
+
+    @Query("SELECT COUNT(*) FROM customer_credits WHERE customerId > 0 AND customerId NOT IN (SELECT id FROM customers)")
+    suspend fun countBrokenCustomerReferences(): Int
+
+    @Query("SELECT COUNT(*) FROM customer_credits WHERE sourceInvoiceId > 0 AND sourceInvoiceId NOT IN (SELECT id FROM sales_invoices)")
+    suspend fun countBrokenSourceInvoiceReferences(): Int
+
+    @Query("SELECT COUNT(*) FROM customer_credits WHERE consumedInvoiceId > 0 AND consumedInvoiceId NOT IN (SELECT id FROM sales_invoices)")
+    suspend fun countBrokenConsumedInvoiceReferences(): Int
+
+    @Query("SELECT id, customerId FROM customer_credits")
+    suspend fun getAllCreditOwners(): List<CreditOwnerRow>
+
     @Query("SELECT * FROM customer_credits WHERE id = :id LIMIT 1")
     suspend fun getCreditById(id: Long): CustomerCreditEntity?
 
@@ -69,3 +93,22 @@ interface CustomerCreditDao {
         refundToCustomerInfo: String
     )
 }
+
+data class CreditImageJsonRow(
+    val id: Long,
+    val returnedItemsJson: String
+)
+
+data class CreditMergeRef(
+    val id: Long,
+    val sourceInvoiceNumber: String,
+    val customerPhone: String,
+    val originType: String,
+    val createdAt: Long,
+    val originalAmount: Long
+)
+
+data class CreditOwnerRow(
+    val id: Long,
+    val customerId: Long
+)

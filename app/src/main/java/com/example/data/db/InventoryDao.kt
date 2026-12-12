@@ -74,6 +74,38 @@ interface InventoryDao {
     @Query("SELECT * FROM inventory")
     suspend fun getAllInventoryList(): List<GoldItemEntity>
 
+    @Query("SELECT COUNT(*) FROM inventory")
+    suspend fun getInventoryCount(): Int
+
+    @Query("SELECT * FROM inventory WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getInventoryPage(lastId: Long, limit: Int): List<GoldItemEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertItemsReturningIds(items: List<GoldItemEntity>): List<Long>
+
+    @Query("SELECT DISTINCT imageUri FROM inventory WHERE imageUri != ''")
+    suspend fun getAllNonEmptyImageUris(): List<String>
+
+    @Query("SELECT id, barcode, serialBarcodes, soldSerialBarcodes, parentId FROM inventory")
+    suspend fun getInventoryMergeRefs(): List<InventoryMergeRef>
+
+    @Query("UPDATE inventory SET parentId = :parentId WHERE id = :id")
+    suspend fun updateParentId(id: Long, parentId: Long)
+
+    @Query("SELECT COUNT(*) FROM inventory WHERE parentId > 0 AND (parentId = id OR parentId NOT IN (SELECT id FROM inventory))")
+    suspend fun countBrokenParentReferences(): Int
+
+    @Query("SELECT id FROM inventory")
+    suspend fun getAllInventoryIds(): List<Long>
+
     @Query("DELETE FROM inventory")
     suspend fun deleteAllInventory()
 }
+
+data class InventoryMergeRef(
+    val id: Long,
+    val barcode: String,
+    val serialBarcodes: String,
+    val soldSerialBarcodes: String,
+    val parentId: Long
+)

@@ -41,9 +41,28 @@ interface PriceAlertDao {
     @Query("SELECT * FROM price_alerts ORDER BY id ASC")
     suspend fun getAllAlertsList(): List<PriceAlertEntity>
 
+    @Query("SELECT COUNT(*) FROM price_alerts")
+    suspend fun getAlertsCount(): Int
+
+    @Query("SELECT * FROM price_alerts WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getAlertsPage(lastId: Long, limit: Int): List<PriceAlertEntity>
+
+    @Query("SELECT symbolKey, conditionType, targetPrice, createdAt FROM price_alerts")
+    suspend fun getAlertMergeRefs(): List<AlertMergeRef>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM price_alerts WHERE isEnabled = 1 AND isTriggered = 0)")
+    suspend fun hasActiveAlerts(): Boolean
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAlerts(alerts: List<PriceAlertEntity>): List<Long>
 
     @Query("DELETE FROM price_alerts")
     suspend fun deleteAllAlerts()
 }
+
+data class AlertMergeRef(
+    val symbolKey: String,
+    val conditionType: String,
+    val targetPrice: Double,
+    val createdAt: Long
+)

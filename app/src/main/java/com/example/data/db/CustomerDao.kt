@@ -31,6 +31,15 @@ interface CustomerDao {
     @Query("SELECT * FROM customers ORDER BY id ASC")
     suspend fun getAllCustomersList(): List<CustomerEntity>
 
+    @Query("SELECT COUNT(*) FROM customers")
+    suspend fun getCustomersCount(): Int
+
+    @Query("SELECT * FROM customers WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getCustomersPage(lastId: Long, limit: Int): List<CustomerEntity>
+
+    @Query("SELECT id FROM customers")
+    suspend fun getAllCustomerIds(): List<Long>
+
     @Query("DELETE FROM customers")
     suspend fun deleteAllCustomers()
 

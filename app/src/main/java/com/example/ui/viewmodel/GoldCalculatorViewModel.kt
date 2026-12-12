@@ -247,21 +247,6 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     private class InvoiceValidationAbortException(val userMessage: String) : IllegalStateException(userMessage)
 
-    private data class RestoreCommitResult(
-        val restoredCustomersCount: Int,
-        val restoredInvoicesCount: Int,
-        val restoredInventoryCount: Int,
-        val restoredCreditsCount: Int,
-        val restoredMeltBatchesCount: Int,
-        val restoredChequesCount: Int,
-        val restoredAlertsCount: Int,
-        val invoiceIdsToCancelAlarms: List<Long>,
-        val chequeIdsToCancelAlarms: List<Long>,
-        val chequesToSchedule: List<ChequeEntity>,
-        val hasActiveAlerts: Boolean,
-        val activeUnsettledInvoices: List<com.example.data.db.SalesInvoiceEntity>
-    )
-
     private val financialMutex = Mutex()
     private val isIssuingInvoiceInFlight = AtomicBoolean(false)
 
@@ -6661,54 +6646,125 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         val priceAlerts: List<com.example.data.db.PriceAlertEntity>
     )
 
+    private fun buildCurrentStoreBackupSettings(): com.example.data.backup.DataBackupManager.StoreBackupSettings {
+        val app = getApplication<Application>()
+        val profile = SellerProfilePreferences.getProfile(app)
+        return com.example.data.backup.DataBackupManager.StoreBackupSettings(
+            storeName = profile.storeName,
+            storePhone = profile.phone,
+            storeAddress = profile.address,
+            isSellerProfileEnabled = profile.isEnabled,
+            isSellerMode = SellerProfilePreferences.isSellerMode(app),
+            logoBase64 = SellerProfilePreferences.getLogoBase64(app),
+            bankAccounts = SellerProfilePreferences.getBankAccounts(app),
+            posDevices = SellerProfilePreferences.getPosDevices(app),
+            discountPresets = SellerProfilePreferences.getDiscountPresets(app),
+            labelPrintConfig = com.example.data.preferences.LabelPrintPreferences.getConfig(app),
+            inventoryCategories = _uiState.value.inventoryCategories
+        )
+    }
+
+    /**
+     * بررسی فوق‌سبک وجود داده قابل پشتیبان‌گیری بدون بارگذاری هیچ جدولی در RAM.
+     */
+    suspend fun hasBackupableData(): Boolean = withContext(Dispatchers.IO) {
+        if (customerDao.getCustomersCount() > 0 ||
+            salesInvoiceDao.getInvoicesCount() > 0 ||
+            inventoryDao.getInventoryCount() > 0 ||
+            customerCreditDao.getCreditsCount() > 0 ||
+            meltBatchDao.getMeltBatchesCount() > 0 ||
+            chequeDao.getChequesCount() > 0 ||
+            priceAlertDao.getAlertsCount() > 0
+        ) {
+            return@withContext true
+        }
+        val app = getApplication<Application>()
+        val profile = SellerProfilePreferences.getProfile(app)
+        profile.storeName.isNotBlank() ||
+            profile.phone.isNotBlank() ||
+            profile.address.isNotBlank() ||
+            SellerProfilePreferences.getLogoBase64(app).isNotBlank()
+    }
+
     suspend fun estimateCurrentBackup(): com.example.data.backup.ZipBackupManager.BackupEstimate {
         return withContext(Dispatchers.IO) {
             val app = getApplication<Application>()
-            val inventory = inventoryDao.getAllInventoryList()
-            val invoices = salesInvoiceDao.getAllInvoicesList()
-            val credits = customerCreditDao.getAllCreditsList()
-            val totalRecords = inventory.size + invoices.size + credits.size +
-                customerDao.getAllCustomersList().size +
-                chequeDao.getAllChequesList().size +
-                meltBatchDao.getAllMeltBatchesList().size +
-                priceAlertDao.getAllAlertsList().size
-            com.example.data.backup.ZipBackupManager.estimateBackup(
+            val totalRecords = inventoryDao.getInventoryCount() +
+                salesInvoiceDao.getInvoicesCount() +
+                customerCreditDao.getCreditsCount() +
+                customerDao.getCustomersCount() +
+                chequeDao.getChequesCount() +
+                meltBatchDao.getMeltBatchesCount() +
+                priceAlertDao.getAlertsCount()
+            val refs = com.example.data.util.ProductImageStorage.collectAllReferencedImageRefsFromDb(db)
+            com.example.data.backup.ZipBackupManager.estimateBackupFromRefs(
                 context = app,
-                inventory = inventory,
-                invoices = invoices,
-                customerCredits = credits,
+                referencedRefs = refs,
                 approxRecordsCount = totalRecords
             )
         }
     }
 
     /**
-     * تهیه فایل پشتیبان جامع ZIP از روی Snapshot سازگار با قفل تصاویر تا پایان عملیات.
+     * تهیه فایل پشتیبان جامع ZIP به‌صورت کاملاً جریانی (Streaming + Paged DB Snapshot) با قفل تصاویر تا پایان عملیات.
+     * - درون تراکنش خواندنی دیتابیس، جداول فقط در صفحات ۵۰۰تایی خوانده و مستقیم به فایل موقت `backup.json` نوشته می‌شوند.
+     * - پس از اتمام Snapshot و قفل تصاویر، قفل دیتابیس آزاد و فشرده‌سازی ZIP به‌صورت جریانی انجام می‌شود.
      */
     suspend fun exportZipBackupToFile(
         outputFile: java.io.File? = null,
         allowIncompleteBackup: Boolean = false,
         onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit = {}
-    ): com.example.data.backup.ZipBackupManager.ExportResult {
+    ): com.example.data.backup.ZipBackupManager.ExportResult = withContext(Dispatchers.IO) {
+        val app = getApplication<Application>()
         val opId = "vm_zip_export_${java.util.UUID.randomUUID()}"
+        val finalFile = com.example.data.backup.ZipBackupManager.resolveDefaultBackupFile(app, outputFile)
+        val workDir = finalFile.parentFile ?: java.io.File(app.cacheDir, "backups").apply { if (!exists()) mkdirs() }
+        val storeSettings = buildCurrentStoreBackupSettings()
+        var preparedBundle: com.example.data.backup.ZipBackupManager.PreparedExportBundle? = null
         try {
-            val snapshot = captureConsistentBackupSnapshot(opId)
-            return com.example.data.backup.ZipBackupManager.exportZipBackupToFile(
-                context = getApplication(),
-                customers = snapshot.customers,
-                invoices = snapshot.invoices,
-                inventory = snapshot.inventory,
-                customerCredits = snapshot.customerCredits,
-                meltBatches = snapshot.meltBatches,
-                cheques = snapshot.cheques,
-                priceAlerts = snapshot.priceAlerts,
-                storeSettings = snapshot.storeSettings,
-                outputFile = outputFile,
-                alreadyPinnedOperationId = opId,
-                allowIncompleteBackup = allowIncompleteBackup,
+            preparedBundle = financialMutex.withLock {
+                db.withTransaction {
+                    val customersCount = customerDao.getCustomersCount()
+                    val invoicesCount = salesInvoiceDao.getInvoicesCount()
+                    val inventoryCount = inventoryDao.getInventoryCount()
+                    val creditsCount = customerCreditDao.getCreditsCount()
+                    val meltBatchesCount = meltBatchDao.getMeltBatchesCount()
+                    val chequesCount = chequeDao.getChequesCount()
+                    val priceAlertsCount = priceAlertDao.getAlertsCount()
+
+                    val referencedRefs = com.example.data.util.ProductImageStorage.collectAllReferencedImageRefsFromDb(db)
+                    // قفل کردن تمام تصاویر ارجاع‌شده پیش از آزادسازی تراکنش و قفل دیتابیس
+                    com.example.data.util.ProductImageStorage.pinImagesForBackup(opId, referencedRefs)
+
+                    val pagedSource = com.example.data.backup.BackupJsonStreamWriter.PagedDatabaseBackupSource(
+                        db = db,
+                        customersCount = customersCount,
+                        invoicesCount = invoicesCount,
+                        inventoryCount = inventoryCount,
+                        customerCreditsCount = creditsCount,
+                        meltBatchesCount = meltBatchesCount,
+                        chequesCount = chequesCount,
+                        priceAlertsCount = priceAlertsCount,
+                        storeSettings = storeSettings
+                    )
+                    com.example.data.backup.ZipBackupManager.prepareStreamingExportBundle(
+                        context = app,
+                        source = pagedSource,
+                        referencedRefs = referencedRefs,
+                        workDir = workDir,
+                        allowIncompleteBackup = allowIncompleteBackup,
+                        onProgress = onProgress
+                    )
+                }
+            }
+
+            com.example.data.backup.ZipBackupManager.packagePreparedBundleToZip(
+                bundle = preparedBundle,
+                finalFile = finalFile,
                 onProgress = onProgress
             )
         } finally {
+            preparedBundle?.cleanupTempFile()
             com.example.data.util.ProductImageStorage.unpinImagesForBackup(opId)
         }
     }
@@ -6738,6 +6794,33 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     internal var onRightAfterRoomTransactionCommitForTest: (suspend () -> Unit)? = null
 
     /**
+     * بازیابی جریانی (Disk-Staged Batched Streaming Restore) از روی یک [ZipBackupManager.InspectedBackup]
+     * بدون بارگذاری کل `BackupPayload` در RAM (پشتیبانی کامل از ZIP و JSON قدیمی در هر دو حالت Replace و Merge).
+     */
+    fun restoreInspectedBackup(
+        inspected: com.example.data.backup.ZipBackupManager.InspectedBackup,
+        replaceExisting: Boolean,
+        onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit = {},
+        onPhaseChange: (RestorePhase) -> Unit = {},
+        onComplete: (Boolean, String) -> Unit
+    ): kotlinx.coroutines.Job {
+        val stagedFile = inspected.stagedBackupJsonFile
+        val zipBackup = inspected as? com.example.data.backup.ZipBackupManager.InspectedBackup.ZipBackup
+        return launchRestoreInternal(
+            stagedBackupJsonFile = stagedFile,
+            payloadFallback = if (stagedFile == null) inspected.payload else null,
+            storeSettings = inspected.summary.storeSettings,
+            expectedTotalRecords = inspected.summary.totalRecords,
+            replaceExisting = replaceExisting,
+            stagedZipBackup = zipBackup,
+            inspectedToCleanup = inspected,
+            onProgress = onProgress,
+            onPhaseChange = onPhaseChange,
+            onComplete = onComplete
+        )
+    }
+
+    /**
      * بازیابی کامل و یکپارچه تمامی داده‌ها از فایل پشتیبان (ZIP یا JSON قدیمی) همراه با نگاشت دقیق شناسه‌های رابطه‌ای،
      * اجرای تک‌مسیره (Single-Flight)، ثبت ژورنال پیش از انتقال تصاویر، محافظت هم‌زمان و تفکیک کامل لغو پیش و پس از Commit.
      */
@@ -6747,6 +6830,39 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         stagedZipBackup: com.example.data.backup.ZipBackupManager.InspectedBackup.ZipBackup? = null,
         onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit = {},
         onPhaseChange: (RestorePhase) -> Unit = {},
+        onComplete: (Boolean, String) -> Unit
+    ): kotlinx.coroutines.Job {
+        val totalRecords = payload.customers.size +
+            payload.invoices.size +
+            payload.inventory.size +
+            payload.customerCredits.size +
+            payload.meltBatches.size +
+            payload.cheques.size +
+            payload.priceAlerts.size
+        return launchRestoreInternal(
+            stagedBackupJsonFile = null,
+            payloadFallback = payload,
+            storeSettings = payload.storeSettings,
+            expectedTotalRecords = totalRecords,
+            replaceExisting = replaceExisting,
+            stagedZipBackup = stagedZipBackup,
+            inspectedToCleanup = stagedZipBackup,
+            onProgress = onProgress,
+            onPhaseChange = onPhaseChange,
+            onComplete = onComplete
+        )
+    }
+
+    private fun launchRestoreInternal(
+        stagedBackupJsonFile: java.io.File?,
+        payloadFallback: com.example.data.backup.DataBackupManager.BackupPayload?,
+        storeSettings: com.example.data.backup.DataBackupManager.StoreBackupSettings?,
+        expectedTotalRecords: Int,
+        replaceExisting: Boolean,
+        stagedZipBackup: com.example.data.backup.ZipBackupManager.InspectedBackup.ZipBackup?,
+        inspectedToCleanup: com.example.data.backup.ZipBackupManager.InspectedBackup?,
+        onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit,
+        onPhaseChange: (RestorePhase) -> Unit,
         onComplete: (Boolean, String) -> Unit
     ): kotlinx.coroutines.Job {
         return viewModelScope.launch(Dispatchers.IO) {
@@ -6769,746 +6885,137 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             try {
                 onPhaseChange(RestorePhase.BEFORE_COMMIT)
 
-            // نرمال‌سازی مسیرهای تصاویر در تمام موجودیت‌ها به مسیر نسبی پایدار (مستقل از گوشی)
-            val (normInventory, normInvoices, normCredits) =
-                com.example.data.util.ProductImageStorage.rewriteAllEntityImageRefs(
-                    inventory = payload.inventory,
-                    invoices = payload.invoices,
-                    customerCredits = payload.customerCredits
-                ) { rawUri ->
-                    com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(rawUri) ?: ""
-                }
-            val payload = payload.copy(
-                inventory = normInventory,
-                invoices = normInvoices,
-                customerCredits = normCredits
-            )
-
-            fun normalizePhone(raw: String): String =
-                PersianFormatters.normalizeToEnglishDigits(raw.trim())
-
-            fun remapAppliedCreditDetailsJson(
-                rawJson: String,
-                creditIdMap: Map<Long, Long>,
-                invoiceIdMap: Map<Long, Long>,
-                invoiceNumberToId: Map<String, Long>,
-                invoiceLabel: String
-            ): String {
-                if (rawJson.isBlank()) return rawJson
-                val obj = try {
-                    org.json.JSONObject(rawJson)
-                } catch (e: Exception) {
-                    throw IllegalArgumentException("ساختار JSON جزئیات اعتبار فاکتور $invoiceLabel خراب است.", e)
-                }
-                val oldCreditId = obj.optLong("creditId", 0L)
-                if (oldCreditId > 0L) {
-                    val mappedCreditId = creditIdMap[oldCreditId]
-                        ?: throw IllegalArgumentException("ارجاع اعتبار خرید (شناسه $oldCreditId) در جزئیات فاکتور $invoiceLabel پس از نگاشت یافت نشد.")
-                    obj.put("creditId", mappedCreditId)
-                }
-                val oldSourceInvId = obj.optLong("sourceInvoiceId", 0L)
-                if (oldSourceInvId > 0L) {
-                    val srcNum = obj.optString("sourceInvoiceNumber", "").trim()
-                    val mappedSourceInvId = invoiceIdMap[oldSourceInvId]
-                        ?: srcNum.takeIf { it.isNotBlank() }?.let { invoiceNumberToId[it] }
-                        ?: throw IllegalArgumentException("ارجاع فاکتور مبدا (شناسه $oldSourceInvId) در جزئیات اعتبار فاکتور $invoiceLabel پس از نگاشت یافت نشد.")
-                    obj.put("sourceInvoiceId", mappedSourceInvId)
-                }
-                val goldArr = obj.optJSONArray("goldCreditsApplied")
-                if (goldArr != null) {
-                    for (i in 0 until goldArr.length()) {
-                        val itemObj = try {
-                            goldArr.getJSONObject(i)
-                        } catch (e: Exception) {
-                            throw IllegalArgumentException("ردیف نامعتبر در آرایه اعتبارات طلایی فاکتور $invoiceLabel.", e)
-                        }
-                        val gCreditId = itemObj.optLong("creditId", 0L)
-                        if (gCreditId > 0L) {
-                            val mappedGCreditId = creditIdMap[gCreditId]
-                                ?: throw IllegalArgumentException("ارجاع اعتبار طلایی (شناسه $gCreditId) در جزئیات فاکتور $invoiceLabel پس از نگاشت یافت نشد.")
-                            itemObj.put("creditId", mappedGCreditId)
-                        }
-                    }
-                }
-                return obj.toString()
-            }
-
-            val commitResult = try {
-                onProgress(
-                    com.example.data.backup.ZipBackupManager.BackupProgress(
-                        "اعتبارسنجی نهایی اطلاعات مالی و ساختار پشتیبان...",
-                        10
+                val commitResult = try {
+                    onProgress(
+                        com.example.data.backup.ZipBackupManager.BackupProgress(
+                            "اعتبارسنجی نهایی اطلاعات مالی و ساختار پشتیبان...",
+                            10
+                        )
                     )
-                )
-                // پیش‌اعتبارسنجی کامل ساختار، مقادیر عددی، تراز حسابداری و رشته‌های JSON قبل از لمس دیتابیس یا فایل‌ها
-                com.example.data.backup.DataBackupManager.validateBackupPayload(
-                    payload = payload,
-                    strictReferentialIntegrity = replaceExisting
-                )
-
-                // مرحله ۱ (در بکاپ ZIP): ثبت فهرست کامل تصاویر برنامه‌ریزی‌شده در ژورنال + محافظت موقت پیش از انتقال اولین تصویر
-                if (stagedZipBackup != null) {
-                    val entries = stagedZipBackup.manifest.images
-                    plannedCanonicalRefs = entries
-                        .mapNotNull { com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(it.path) }
-                        .distinct()
-                    if (plannedCanonicalRefs.isNotEmpty()) {
-                        com.example.data.util.ProductImageStorage.protectImages(restoreOpId, plannedCanonicalRefs)
-                    }
-                    com.example.data.util.ProductImageStorage.writeRestoreJournal(
-                        context = context,
-                        operationId = restoreOpId,
-                        state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_STAGING,
-                        addedCanonicalRefs = emptyList(),
-                        plannedCanonicalRefs = plannedCanonicalRefs,
-                        replaceExisting = replaceExisting
-                    )
-                    entries.forEachIndexed { idx, imgMeta ->
-                        coroutineContext.ensureActive()
-                        val stagedFile = stagedZipBackup.stagedImageFilesByPath[imgMeta.path]
-                            ?: throw IllegalArgumentException("فایل موقت تصویر «${imgMeta.fileName}» یافت نشد.")
-                        if (!stagedFile.exists()) {
-                            throw IllegalArgumentException("فایل موقت تصویر «${imgMeta.fileName}» پیش از تکمیل بازیابی حذف شده است.")
+                    if (stagedBackupJsonFile != null) {
+                        if (!stagedBackupJsonFile.exists() || !stagedBackupJsonFile.isFile) {
+                            throw IllegalArgumentException("فایل موقت داده‌های مالی (backup.json) پیش از بازیابی حذف شده است؛ لطفاً فایل پشتیبان را دوباره انتخاب کنید.")
                         }
-                        val (canonicalRef, wasNew) = com.example.data.util.ProductImageStorage.commitStagedImageFile(
+                        if (stagedZipBackup != null && stagedBackupJsonFile.length() != stagedZipBackup.manifest.backupJsonSize) {
+                            throw IllegalArgumentException("اندازه فایل موقت backup.json با مشخصات manifest همخوانی ندارد.")
+                        }
+                    } else if (payloadFallback != null) {
+                        com.example.data.backup.DataBackupManager.validateBackupPayload(
+                            payload = payloadFallback,
+                            strictReferentialIntegrity = replaceExisting
+                        )
+                    } else {
+                        throw IllegalArgumentException("داده معتبری برای بازیابی در دسترس نیست.")
+                    }
+
+                    // مرحله ۱ (در بکاپ ZIP): ثبت فهرست کامل تصاویر برنامه‌ریزی‌شده در ژورنال + محافظت موقت پیش از انتقال اولین تصویر
+                    if (stagedZipBackup != null) {
+                        val entries = stagedZipBackup.manifest.images
+                        plannedCanonicalRefs = entries
+                            .mapNotNull { com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(it.path) }
+                            .distinct()
+                        if (plannedCanonicalRefs.isNotEmpty()) {
+                            com.example.data.util.ProductImageStorage.protectImages(restoreOpId, plannedCanonicalRefs)
+                        }
+                        com.example.data.util.ProductImageStorage.writeRestoreJournal(
                             context = context,
-                            stagedFile = stagedFile,
-                            expectedSha256 = imgMeta.sha256
+                            operationId = restoreOpId,
+                            state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_STAGING,
+                            addedCanonicalRefs = emptyList(),
+                            plannedCanonicalRefs = plannedCanonicalRefs,
+                            replaceExisting = replaceExisting
                         )
-                        if (wasNew) {
-                            newlyAddedImageRefs.add(canonicalRef)
-                        }
-                        onAfterImageTransferIndexForTest?.invoke(idx, canonicalRef)
-                        if (entries.isNotEmpty() && (idx % 25 == 0 || idx == entries.lastIndex)) {
-                            val pct = 15 + ((idx + 1) * 35 / entries.size)
-                            onProgress(
-                                com.example.data.backup.ZipBackupManager.BackupProgress(
-                                    "آماده‌سازی تصاویر (${idx + 1}/${entries.size})...",
-                                    pct,
-                                    idx + 1,
-                                    entries.size
-                                )
+                        entries.forEachIndexed { idx, imgMeta ->
+                            coroutineContext.ensureActive()
+                            val stagedFile = stagedZipBackup.stagedImageFilesByPath[imgMeta.path]
+                                ?: throw IllegalArgumentException("فایل موقت تصویر «${imgMeta.fileName}» یافت نشد.")
+                            if (!stagedFile.exists()) {
+                                throw IllegalArgumentException("فایل موقت تصویر «${imgMeta.fileName}» پیش از تکمیل بازیابی حذف شده است.")
+                            }
+                            val (canonicalRef, wasNew) = com.example.data.util.ProductImageStorage.commitStagedImageFile(
+                                context = context,
+                                stagedFile = stagedFile,
+                                expectedSha256 = imgMeta.sha256
                             )
+                            if (wasNew) {
+                                newlyAddedImageRefs.add(canonicalRef)
+                            }
+                            onAfterImageTransferIndexForTest?.invoke(idx, canonicalRef)
+                            if (entries.isNotEmpty() && (idx % 25 == 0 || idx == entries.lastIndex)) {
+                                val pct = 15 + ((idx + 1) * 35 / entries.size)
+                                onProgress(
+                                    com.example.data.backup.ZipBackupManager.BackupProgress(
+                                        "آماده‌سازی تصاویر (${idx + 1}/${entries.size})...",
+                                        pct,
+                                        idx + 1,
+                                        entries.size
+                                    )
+                                )
+                            }
                         }
+                        com.example.data.util.ProductImageStorage.writeRestoreJournal(
+                            context = context,
+                            operationId = restoreOpId,
+                            state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTING,
+                            addedCanonicalRefs = newlyAddedImageRefs,
+                            plannedCanonicalRefs = plannedCanonicalRefs,
+                            replaceExisting = replaceExisting
+                        )
                     }
-                    com.example.data.util.ProductImageStorage.writeRestoreJournal(
-                        context = context,
-                        operationId = restoreOpId,
-                        state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTING,
-                        addedCanonicalRefs = newlyAddedImageRefs,
-                        plannedCanonicalRefs = plannedCanonicalRefs,
-                        replaceExisting = replaceExisting
-                    )
-                }
 
-                coroutineContext.ensureActive()
-                onPhaseChange(RestorePhase.COMMITTING_DB)
-                onProgress(
-                    com.example.data.backup.ZipBackupManager.BackupProgress(
-                        "ثبت اتمی اطلاعات در پایگاه داده...",
-                        55
-                    )
-                )
-                onBeforeRestoreDbCommitForTest?.invoke()
-
-                financialMutex.withLock {
                     coroutineContext.ensureActive()
-                    // اجرای تراکنش SQLite زیر NonCancellable همراه با کنترل صریح restoreCoroutineJob.ensureActive()
-                    // درست پیش از Commit، تا اگر لغو پیش از Commit رسید تراکنش Rollback شود و اگر بعد از Commit
-                    // رسید، بازگشت از withTransaction هرگز خطای کاذب پیش‌از-Commit تولید نکند.
-                    withContext(kotlinx.coroutines.NonCancellable) {
-                        db.withTransaction {
-                        val invoiceIdsToCancelAlarms = mutableListOf<Long>()
-                        val chequeIdsToCancelAlarms = mutableListOf<Long>()
-                        val chequesToSchedule = mutableListOf<ChequeEntity>()
-
-                        if (replaceExisting) {
-                            salesInvoiceDao.getAllUnsettledInvoicesSync().forEach { oldInv ->
-                                invoiceIdsToCancelAlarms.add(oldInv.id)
-                            }
-                            chequeDao.getAllChequesList().forEach { oldCh ->
-                                chequeIdsToCancelAlarms.add(oldCh.id)
-                            }
-
-                            salesInvoiceDao.deleteAllInvoices()
-                            customerDao.deleteAllCustomers()
-                            inventoryDao.deleteAllInventory()
-                            customerCreditDao.deleteAllCredits()
-                            meltBatchDao.deleteAll()
-                            chequeDao.deleteAllCheques()
-                            priceAlertDao.deleteAllAlerts()
-                        }
-
-                        // ۱. نگاشت و بازیابی مشتریان
-                        val customerIdMap = mutableMapOf<Long, Long>()
-                        val phoneToCustomerId = mutableMapOf<String, Long>()
-                        var restoredCustomersCount = 0
-
-                        if (replaceExisting) {
-                            val validCustomers = payload.customers.filter { c ->
-                                val normP = normalizePhone(c.phone)
-                                normP.isNotBlank() && normP.any { it.isDigit() }
-                            }.distinctBy { normalizePhone(it.phone) }
-                            val cleanCustomers = validCustomers.map { c ->
-                                c.copy(
-                                    id = 0L,
-                                    name = c.name.trim().ifBlank { "مشتری محترم" },
-                                    phone = normalizePhone(c.phone)
-                                )
-                            }
-                            val insertedCustomerIds = if (cleanCustomers.isNotEmpty()) {
-                                customerDao.insertCustomers(cleanCustomers)
-                            } else emptyList()
-                            validCustomers.forEachIndexed { idx, oldC ->
-                                val newId = insertedCustomerIds.getOrNull(idx) ?: 0L
-                                val normP = normalizePhone(oldC.phone)
-                                if (oldC.id > 0L && newId > 0L) customerIdMap[oldC.id] = newId
-                                if (normP.isNotBlank() && newId > 0L) phoneToCustomerId[normP] = newId
-                            }
-                            payload.customers.forEach { oldC ->
-                                val normP = normalizePhone(oldC.phone)
-                                val mapped = phoneToCustomerId[normP]
-                                if (oldC.id > 0L && mapped != null) customerIdMap[oldC.id] = mapped
-                            }
-                            restoredCustomersCount = cleanCustomers.size
-                        } else {
-                            val existingCustomers = customerDao.getAllCustomersList()
-                            val existingByPhone = mutableMapOf<String, com.example.data.db.CustomerEntity>()
-                            val existingLegacyByName = mutableMapOf<String, com.example.data.db.CustomerEntity>()
-                            existingCustomers.forEach { ex ->
-                                val normP = normalizePhone(ex.phone)
-                                if (normP.isNotBlank() && normP.any { it.isDigit() }) {
-                                    existingByPhone[normP] = ex
-                                    phoneToCustomerId[normP] = ex.id
-                                } else if (ex.name.isNotBlank()) {
-                                    existingLegacyByName.putIfAbsent(ex.name.trim().lowercase(), ex)
-                                }
-                            }
-                            for (c in payload.customers) {
-                                val normP = normalizePhone(c.phone)
-                                val hasValidPhone = normP.isNotBlank() && normP.any { it.isDigit() }
-                                if (!hasValidPhone) {
-                                    val legacyMatch = existingLegacyByName[c.name.trim().lowercase()]
-                                    if (legacyMatch != null && c.id > 0L) {
-                                        customerIdMap[c.id] = legacyMatch.id
-                                    }
-                                    continue
-                                }
-                                val match = existingByPhone[normP]
-                                if (match != null) {
-                                    val merged = match.copy(
-                                        name = if (match.name.isBlank()) c.name else match.name,
-                                        totalPurchasesCount = maxOf(match.totalPurchasesCount, c.totalPurchasesCount),
-                                        totalPurchasesAmount = maxOf(match.totalPurchasesAmount, c.totalPurchasesAmount),
-                                        bankAccountsJson = match.bankAccountsJson.ifBlank { c.bankAccountsJson }
-                                    )
-                                    customerDao.updateCustomer(merged)
-                                    existingByPhone[normP] = merged
-                                    if (c.id > 0L) customerIdMap[c.id] = match.id
-                                } else {
-                                    val entityToInsert = c.copy(
-                                        id = 0L,
-                                        name = c.name.trim().ifBlank { "مشتری محترم" },
-                                        phone = normP
-                                    )
-                                    val newId = customerDao.insertCustomer(entityToInsert)
-                                    if (c.id > 0L) customerIdMap[c.id] = newId
-                                    existingByPhone[normP] = entityToInsert.copy(id = newId)
-                                    phoneToCustomerId[normP] = newId
-                                    restoredCustomersCount++
-                                }
-                            }
-                        }
-
-                        // ۲. نگاشت و بازیابی موجودی انبار (همراه با اتصال مجدد parentId و سریال‌ها)
-                        val invIdMap = mutableMapOf<Long, Long>()
-                        val existingInvById = mutableMapOf<Long, com.example.data.db.GoldItemEntity>()
-                        val occupiedTokens = mutableSetOf<String>()
-                        val tokenToExistingItem = mutableMapOf<String, com.example.data.db.GoldItemEntity>()
-                        val newlyInsertedInvPairs = mutableListOf<Pair<com.example.data.db.GoldItemEntity, com.example.data.db.GoldItemEntity>>()
-                        var restoredInventoryCount = 0
-
-                        if (!replaceExisting) {
-                            val existingInv = inventoryDao.getAllInventoryList()
-                            existingInv.forEach { ex ->
-                                existingInvById[ex.id] = ex
-                                val tokens = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(ex)
-                                occupiedTokens.addAll(tokens)
-                                tokens.forEach { t -> tokenToExistingItem.putIfAbsent(t, ex) }
-                            }
-                        }
-
-                        for (item in payload.inventory) {
-                            val normPrimary = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(item.barcode)
-                            if (normPrimary.isBlank()) continue
-                            val candidateTokens = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(item)
-
-                            if (!replaceExisting) {
-                                val conflictToken = candidateTokens.firstOrNull { occupiedTokens.contains(it) }
-                                if (conflictToken != null) {
-                                    val matchedExisting = tokenToExistingItem[conflictToken]
-                                    if (matchedExisting != null && item.id > 0L) {
-                                        invIdMap[item.id] = matchedExisting.id
-                                    }
-                                    continue
-                                }
-                            }
-
-                            val newId = inventoryDao.insertItem(item.copy(id = 0L, parentId = 0L))
-                            val insertedItem = item.copy(id = newId, parentId = 0L)
-                            if (item.id > 0L) invIdMap[item.id] = newId
-                            existingInvById[newId] = insertedItem
-                            occupiedTokens.addAll(candidateTokens)
-                            candidateTokens.forEach { t -> tokenToExistingItem.putIfAbsent(t, insertedItem) }
-                            newlyInsertedInvPairs.add(item to insertedItem)
-                            restoredInventoryCount++
-                        }
-
-                        // بازسازی دقیق parentId برای زیرپارت‌ها (و ارتقای گروه بدون سرپرست در صورت نیاز)
-                        val orphanGroupRoots = mutableMapOf<Long, Long>()
-                        val finalFamilyRootByNewId = mutableMapOf<Long, Long>()
-                        for ((oldItem, inserted) in newlyInsertedInvPairs) {
-                            if (oldItem.parentId > 0L) {
-                                val mappedParentNewId = invIdMap[oldItem.parentId]
-                                if (mappedParentNewId != null) {
-                                    val targetParentEntity = existingInvById[mappedParentNewId]
-                                    val trueRootId = if (targetParentEntity != null && targetParentEntity.parentId > 0L) {
-                                        targetParentEntity.parentId
-                                    } else {
-                                        mappedParentNewId
-                                    }
-                                    if (trueRootId > 0L && trueRootId != inserted.id) {
-                                        val updated = inserted.copy(parentId = trueRootId)
-                                        inventoryDao.updateItem(updated)
-                                        existingInvById[inserted.id] = updated
-                                        finalFamilyRootByNewId[inserted.id] = trueRootId
-                                    } else {
-                                        finalFamilyRootByNewId[inserted.id] = inserted.id
-                                    }
-                                }
-                            } else {
-                                finalFamilyRootByNewId[inserted.id] = inserted.id
-                            }
-                        }
-                        for ((oldItem, inserted) in newlyInsertedInvPairs) {
-                            if (oldItem.parentId > 0L && invIdMap[oldItem.parentId] == null) {
-                                val promotedRootId = orphanGroupRoots[oldItem.parentId]
-                                if (promotedRootId == null) {
-                                    orphanGroupRoots[oldItem.parentId] = inserted.id
-                                    invIdMap[oldItem.parentId] = inserted.id
-                                    finalFamilyRootByNewId[inserted.id] = inserted.id
-                                } else if (promotedRootId != inserted.id) {
-                                    val updated = inserted.copy(parentId = promotedRootId)
-                                    inventoryDao.updateItem(updated)
-                                    existingInvById[inserted.id] = updated
-                                    finalFamilyRootByNewId[inserted.id] = promotedRootId
-                                }
-                            }
-                        }
-
-                        // ۳. نگاشت و بازیابی فاکتورها
-                        val invoiceIdMap = mutableMapOf<Long, Long>()
-                        val invoiceNumberToId = mutableMapOf<String, Long>()
-                        val invoicesNeedingCreditRemap = mutableListOf<com.example.data.db.SalesInvoiceEntity>()
-                        val touchedInvoiceIds = mutableSetOf<Long>()
-                        val touchedCreditIds = mutableSetOf<Long>()
-                        val touchedInventoryIds = newlyInsertedInvPairs.map { it.second.id }.toMutableSet()
-                        val touchedMeltBatchIds = mutableSetOf<Long>()
-                        var restoredInvoicesCount = 0
-
-                        if (replaceExisting) {
-                            val cleanInvoices = payload.invoices.map { inv ->
-                                val mappedCustomerId = if (inv.customerId > 0L) {
-                                    customerIdMap[inv.customerId]
-                                        ?: phoneToCustomerId[normalizePhone(inv.customerPhone)]
-                                        ?: throw IllegalArgumentException(
-                                            "ارجاع مشتری (شناسه ${inv.customerId}) در فاکتور ${inv.invoiceNumber} پس از نگاشت یافت نشد."
-                                        )
-                                } else {
-                                    phoneToCustomerId[normalizePhone(inv.customerPhone)] ?: 0L
-                                }
-                                inv.copy(id = 0L, customerId = mappedCustomerId)
-                            }
-                            val insertedInvIds = if (cleanInvoices.isNotEmpty()) {
-                                salesInvoiceDao.insertInvoices(cleanInvoices)
-                            } else emptyList()
-                            payload.invoices.forEachIndexed { idx, oldInv ->
-                                val newId = insertedInvIds.getOrNull(idx) ?: 0L
-                                val mappedCustomerId = cleanInvoices.getOrNull(idx)?.customerId ?: 0L
-                                if (oldInv.id > 0L && newId > 0L) invoiceIdMap[oldInv.id] = newId
-                                if (newId > 0L) touchedInvoiceIds.add(newId)
-                                val num = oldInv.invoiceNumber.trim()
-                                if (num.isNotBlank() && newId > 0L) invoiceNumberToId[num] = newId
-                                if (newId > 0L && (oldInv.appliedCreditId > 0L || oldInv.appliedCreditDetailsJson.isNotBlank())) {
-                                    invoicesNeedingCreditRemap.add(oldInv.copy(id = newId, customerId = mappedCustomerId))
-                                }
-                            }
-                            restoredInvoicesCount = cleanInvoices.size
-                        } else {
-                            val existingInvoices = salesInvoiceDao.getAllInvoicesList()
-                            val existingByNumber = mutableMapOf<String, com.example.data.db.SalesInvoiceEntity>()
-                            existingInvoices.forEach { ex ->
-                                val num = ex.invoiceNumber.trim()
-                                if (num.isNotBlank()) {
-                                    existingByNumber[num] = ex
-                                    invoiceNumberToId[num] = ex.id
-                                }
-                            }
-                            for (inv in payload.invoices) {
-                                val trimmedNum = inv.invoiceNumber.trim()
-                                val match = if (trimmedNum.isNotBlank()) existingByNumber[trimmedNum] else null
-                                val mappedCustomerId = if (inv.customerId > 0L) {
-                                    customerIdMap[inv.customerId]
-                                        ?: phoneToCustomerId[normalizePhone(inv.customerPhone)]
-                                        ?: match?.customerId?.takeIf { it > 0L }
-                                        ?: throw IllegalArgumentException(
-                                            "ارجاع مشتری (شناسه ${inv.customerId}) در فاکتور ${inv.invoiceNumber} در حالت ادغام یافت نشد."
-                                        )
-                                } else {
-                                    phoneToCustomerId[normalizePhone(inv.customerPhone)]
-                                        ?: match?.customerId
-                                        ?: 0L
-                                }
-                                if (match != null) {
-                                    val updated = inv.copy(id = match.id, customerId = mappedCustomerId)
-                                    salesInvoiceDao.updateInvoice(updated)
-                                    touchedInvoiceIds.add(match.id)
-                                    if (updated.isVoided || updated.isSettled || !updated.hasDueReminder) {
-                                        invoiceIdsToCancelAlarms.add(match.id)
-                                    }
-                                    if (inv.id > 0L) invoiceIdMap[inv.id] = match.id
-                                    invoiceNumberToId[trimmedNum] = match.id
-                                    if (updated.appliedCreditId > 0L || updated.appliedCreditDetailsJson.isNotBlank()) {
-                                        invoicesNeedingCreditRemap.add(updated)
-                                    }
-                                } else {
-                                    val toInsert = inv.copy(id = 0L, customerId = mappedCustomerId)
-                                    val newId = salesInvoiceDao.insertInvoice(toInsert)
-                                    val inserted = toInsert.copy(id = newId)
-                                    touchedInvoiceIds.add(newId)
-                                    if (inv.id > 0L) invoiceIdMap[inv.id] = newId
-                                    if (trimmedNum.isNotBlank()) {
-                                        existingByNumber[trimmedNum] = inserted
-                                        invoiceNumberToId[trimmedNum] = newId
-                                    }
-                                    if (inserted.appliedCreditId > 0L || inserted.appliedCreditDetailsJson.isNotBlank()) {
-                                        invoicesNeedingCreditRemap.add(inserted)
-                                    }
-                                    restoredInvoicesCount++
-                                }
-                            }
-                        }
-
-                        // ۴. نگاشت و بازیابی اعتبارات خرید مشتریان (با اتصال قطعی و بدون fallback ناایمن به شناسه‌های جدید)
-                        val creditIdMap = mutableMapOf<Long, Long>()
-                        var restoredCreditsCount = 0
-                        if (payload.customerCredits.isNotEmpty()) {
-                            val existingCreditsByKey = if (!replaceExisting) {
-                                customerCreditDao.getAllCreditsList().associateBy {
-                                    "${it.sourceInvoiceNumber.trim()}|${normalizePhone(it.customerPhone)}|${it.originType}|${it.createdAt}|${it.originalAmount.toLong()}"
-                                }.toMutableMap()
-                            } else mutableMapOf()
-
-                            for (cr in payload.customerCredits) {
-                                val dedupKey = "${cr.sourceInvoiceNumber.trim()}|${normalizePhone(cr.customerPhone)}|${cr.originType}|${cr.createdAt}|${cr.originalAmount.toLong()}"
-                                if (!replaceExisting) {
-                                    val existingMatch = existingCreditsByKey[dedupKey]
-                                    if (existingMatch != null) {
-                                        if (cr.id > 0L) creditIdMap[cr.id] = existingMatch.id
-                                        continue
-                                    }
-                                }
-                                val mappedCustomerId = if (cr.customerId > 0L) {
-                                    customerIdMap[cr.customerId]
-                                        ?: phoneToCustomerId[normalizePhone(cr.customerPhone)]
-                                        ?: throw IllegalArgumentException(
-                                            "ارجاع مشتری (شناسه ${cr.customerId}) در اعتبار خرید شماره ${cr.id} پس از نگاشت یافت نشد."
-                                        )
-                                } else {
-                                    phoneToCustomerId[normalizePhone(cr.customerPhone)] ?: 0L
-                                }
-                                val mappedSourceInvId = if (cr.sourceInvoiceId > 0L) {
-                                    invoiceIdMap[cr.sourceInvoiceId]
-                                        ?: cr.sourceInvoiceNumber.trim().takeIf { it.isNotBlank() }?.let { invoiceNumberToId[it] }
-                                        ?: throw IllegalArgumentException(
-                                            "ارجاع فاکتور مبدا (شناسه ${cr.sourceInvoiceId}) در اعتبار خرید پس از نگاشت یافت نشد."
-                                        )
-                                } else 0L
-                                val mappedConsumedInvId = if (cr.consumedInvoiceId > 0L) {
-                                    invoiceIdMap[cr.consumedInvoiceId]
-                                        ?: cr.consumedInvoiceNumber.trim().takeIf { it.isNotBlank() }?.let { invoiceNumberToId[it] }
-                                        ?: throw IllegalArgumentException(
-                                            "ارجاع فاکتور مصرف‌کننده (شناسه ${cr.consumedInvoiceId}) در اعتبار خرید پس از نگاشت یافت نشد."
-                                        )
-                                } else 0L
-
-                                val newCredit = cr.copy(
-                                    id = 0L,
-                                    customerId = mappedCustomerId,
-                                    sourceInvoiceId = mappedSourceInvId,
-                                    consumedInvoiceId = mappedConsumedInvId
-                                )
-                                val newCreditId = customerCreditDao.insertCredit(newCredit)
-                                touchedCreditIds.add(newCreditId)
-                                if (cr.id > 0L) creditIdMap[cr.id] = newCreditId
-                                existingCreditsByKey[dedupKey] = newCredit.copy(id = newCreditId)
-                                restoredCreditsCount++
-                            }
-                        }
-
-                        // ۴-ب. به‌روزرسانی ارجاعات اعتبار خرید داخل فاکتورها (بدون fallback به شناسه‌های خام قدیمی)
-                        for (inv in invoicesNeedingCreditRemap) {
-                            val newAppliedId = if (inv.appliedCreditId > 0L) {
-                                creditIdMap[inv.appliedCreditId]
-                                    ?: throw IllegalArgumentException(
-                                        "ارجاع اعتبار خرید (شناسه ${inv.appliedCreditId}) برای فاکتور ${inv.invoiceNumber} پس از نگاشت یافت نشد."
-                                    )
-                            } else 0L
-                            val newDetailsJson = remapAppliedCreditDetailsJson(
-                                rawJson = inv.appliedCreditDetailsJson,
-                                creditIdMap = creditIdMap,
-                                invoiceIdMap = invoiceIdMap,
-                                invoiceNumberToId = invoiceNumberToId,
-                                invoiceLabel = inv.invoiceNumber
-                            )
-                            if (newAppliedId != inv.appliedCreditId || newDetailsJson != inv.appliedCreditDetailsJson) {
-                                salesInvoiceDao.updateInvoice(
-                                    inv.copy(
-                                        appliedCreditId = newAppliedId,
-                                        appliedCreditDetailsJson = newDetailsJson
-                                    )
-                                )
-                            }
-                        }
-
-                        // ۵. بازیابی اسناد بوته‌های ذوب و ری‌گیری با نگاشت قطعی شناسه‌های انبار
-                        var restoredMeltBatchesCount = 0
-                        if (payload.meltBatches.isNotEmpty()) {
-                            val existingMelt = if (!replaceExisting) meltBatchDao.getAllMeltBatchesList() else emptyList()
-                            val existingMeltBarcodes = existingMelt
-                                .mapNotNull { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it.abshodehBarcode).takeIf { b -> b.isNotBlank() } }
-                                .toMutableSet()
-                            val existingMeltFamilyKeys = existingMelt
-                                .map { "${it.abshodehFamilyId}|${it.sentAt}" }
-                                .toMutableSet()
-
-                            for (mb in payload.meltBatches) {
-                                val normBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(mb.abshodehBarcode)
-                                val mappedRawFamily = if (mb.abshodehFamilyId > 0L) {
-                                    invIdMap[mb.abshodehFamilyId]
-                                        ?: normBarcode.takeIf { it.isNotBlank() }?.let { tokenToExistingItem[it]?.id }
-                                        ?: throw IllegalArgumentException(
-                                            "ارجاع خانواده آبشده (شناسه ${mb.abshodehFamilyId}) در سند ذوب «${mb.title}» پس از نگاشت یافت نشد."
-                                        )
-                                } else 0L
-                                val mappedFamilyId = finalFamilyRootByNewId[mappedRawFamily] ?: mappedRawFamily
-                                val familyKey = "$mappedFamilyId|${mb.sentAt}"
-
-                                if (!replaceExisting &&
-                                    ((normBarcode.isNotBlank() && existingMeltBarcodes.contains(normBarcode)) ||
-                                        existingMeltFamilyKeys.contains(familyKey))
-                                ) {
-                                    continue
-                                }
-
-                                val remappedSourceIds = mutableListOf<Long>()
-                                if (mb.sourceItemIdsCsv.isNotBlank()) {
-                                    for (rawTok in mb.sourceItemIdsCsv.split(",")) {
-                                        val tok = rawTok.trim()
-                                        if (tok.isEmpty()) continue
-                                        val oldSrcId = tok.toLongOrNull()
-                                            ?: throw IllegalArgumentException(
-                                                "شناسه نامعتبر ($tok) در فهرست اقلام مبدا سند ذوب «${mb.title}»."
-                                            )
-                                        if (oldSrcId <= 0L) {
-                                            throw IllegalArgumentException(
-                                                "شناسه غیرمثبت ($oldSrcId) در فهرست اقلام مبدا سند ذوب «${mb.title}»."
-                                            )
-                                        }
-                                        val mappedSrcId = invIdMap[oldSrcId]
-                                            ?: throw IllegalArgumentException(
-                                                "ارجاع قلم مبدا انبار (شناسه $oldSrcId) در سند ذوب «${mb.title}» پس از نگاشت یافت نشد."
-                                            )
-                                        remappedSourceIds.add(mappedSrcId)
-                                    }
-                                }
-                                val remappedSourceCsv = remappedSourceIds.distinct().joinToString(",")
-
-                                val insertedMeltId = meltBatchDao.insertMeltBatch(
-                                    mb.copy(
-                                        id = 0L,
-                                        abshodehFamilyId = mappedFamilyId,
-                                        sourceItemIdsCsv = remappedSourceCsv
-                                    )
-                                )
-                                touchedMeltBatchIds.add(insertedMeltId)
-                                if (normBarcode.isNotBlank()) existingMeltBarcodes.add(normBarcode)
-                                existingMeltFamilyKeys.add(familyKey)
-                                restoredMeltBatchesCount++
-                            }
-                        }
-
-                        // ۶. بازیابی چک‌های دریافتی و پرداختی
-                        var restoredChequesCount = 0
-                        if (payload.cheques.isNotEmpty()) {
-                            val existingChequeKeys = if (!replaceExisting) {
-                                chequeDao.getAllChequesList().map { ch ->
-                                    "${ch.type.trim()}|${PersianFormatters.normalizeToEnglishDigits(ch.chequeNumber.trim())}|${PersianFormatters.normalizeToEnglishDigits(ch.dueDateShamsi.trim())}|${ch.amount.toLong()}"
-                                }.toMutableSet()
-                            } else mutableSetOf()
-
-                            for (ch in payload.cheques) {
-                                val key = "${ch.type.trim()}|${PersianFormatters.normalizeToEnglishDigits(ch.chequeNumber.trim())}|${PersianFormatters.normalizeToEnglishDigits(ch.dueDateShamsi.trim())}|${ch.amount.toLong()}"
-                                if (!replaceExisting && existingChequeKeys.contains(key)) continue
-                                val newChId = chequeDao.insertCheque(ch.copy(id = 0L))
-                                val insertedCheque = ch.copy(id = newChId)
-                                if (insertedCheque.hasAlarm && insertedCheque.status == ChequeEntity.STATUS_IN_PROGRESS) {
-                                    chequesToSchedule.add(insertedCheque)
-                                }
-                                existingChequeKeys.add(key)
-                                restoredChequesCount++
-                            }
-                        }
-
-                        // ۷. بازیابی هشدارهای قیمت
-                        var restoredAlertsCount = 0
-                        if (payload.priceAlerts.isNotEmpty()) {
-                            val existingAlertKeys = if (!replaceExisting) {
-                                priceAlertDao.getAllAlertsList().map { al ->
-                                    "${al.symbolKey.trim()}|${al.conditionType}|${al.targetPrice.toLong()}|${al.createdAt}"
-                                }.toMutableSet()
-                            } else mutableSetOf()
-
-                            for (al in payload.priceAlerts) {
-                                val key = "${al.symbolKey.trim()}|${al.conditionType}|${al.targetPrice.toLong()}|${al.createdAt}"
-                                if (!replaceExisting && existingAlertKeys.contains(key)) continue
-                                priceAlertDao.insertAlert(al.copy(id = 0L))
-                                existingAlertKeys.add(key)
-                                restoredAlertsCount++
-                            }
-                        }
-
-                        // ۸. اعتبارسنجی نهایی یکپارچگی ارجاعات پس از نگاشت (پیش از Commit تراکنش دیتابیس)
-                        val finalCustomersById = customerDao.getAllCustomersList().associateBy { it.id }
-                        val finalInvoicesById = salesInvoiceDao.getAllInvoicesList().associateBy { it.id }
-                        val finalCreditsById = customerCreditDao.getAllCreditsList().associateBy { it.id }
-                        val finalInventoryById = inventoryDao.getAllInventoryList().associateBy { it.id }
-                        val finalMeltBatchesById = meltBatchDao.getAllMeltBatchesList().associateBy { it.id }
-
-                        for (invId in touchedInvoiceIds) {
-                            val inv = finalInvoicesById[invId]
-                                ?: throw IllegalArgumentException("فاکتور بازیابی‌شده (شناسه $invId) در بررسی نهایی دیتابیس یافت نشد.")
-                            if (inv.customerId > 0L && inv.customerId !in finalCustomersById) {
-                                throw IllegalArgumentException("ارجاع مشتری (شناسه ${inv.customerId}) در فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
-                            }
-                            if (inv.appliedCreditId > 0L) {
-                                val linkedCredit = finalCreditsById[inv.appliedCreditId]
-                                    ?: throw IllegalArgumentException("ارجاع اعتبار خرید (شناسه ${inv.appliedCreditId}) در فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
-                                if (inv.customerId > 0L && linkedCredit.customerId > 0L && linkedCredit.customerId != inv.customerId) {
-                                    throw IllegalArgumentException("تعارض مالکیت مشتری بین فاکتور ${inv.invoiceNumber} و اعتبار خرید متصل به آن.")
-                                }
-                            }
-                            if (inv.appliedCreditDetailsJson.isNotBlank()) {
-                                val detailsObj = org.json.JSONObject(inv.appliedCreditDetailsJson)
-                                val detailCreditId = detailsObj.optLong("creditId", 0L)
-                                if (detailCreditId > 0L) {
-                                    val linkedCredit = finalCreditsById[detailCreditId]
-                                        ?: throw IllegalArgumentException("ارجاع اعتبار ($detailCreditId) در جزئیات فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
-                                    if (inv.customerId > 0L && linkedCredit.customerId > 0L && linkedCredit.customerId != inv.customerId) {
-                                        throw IllegalArgumentException("تعارض مالکیت مشتری در جزئیات اعتبار فاکتور ${inv.invoiceNumber}.")
-                                    }
-                                }
-                                val detailSourceInvId = detailsObj.optLong("sourceInvoiceId", 0L)
-                                if (detailSourceInvId > 0L && detailSourceInvId !in finalInvoicesById) {
-                                    throw IllegalArgumentException("ارجاع فاکتور مبدا ($detailSourceInvId) در جزئیات فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
-                                }
-                                val goldArr = detailsObj.optJSONArray("goldCreditsApplied")
-                                if (goldArr != null) {
-                                    for (gIdx in 0 until goldArr.length()) {
-                                        val gObj = goldArr.getJSONObject(gIdx)
-                                        val gCreditId = gObj.optLong("creditId", 0L)
-                                        if (gCreditId > 0L) {
-                                            val linkedGoldCredit = finalCreditsById[gCreditId]
-                                                ?: throw IllegalArgumentException("ارجاع اعتبار طلایی ($gCreditId) در فاکتور ${inv.invoiceNumber} در بررسی نهایی نامعتبر است.")
-                                            if (inv.customerId > 0L && linkedGoldCredit.customerId > 0L && linkedGoldCredit.customerId != inv.customerId) {
-                                                throw IllegalArgumentException("تعارض مالکیت مشتری در آرایه اعتبار طلایی فاکتور ${inv.invoiceNumber}.")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        for (crId in touchedCreditIds) {
-                            val cr = finalCreditsById[crId]
-                                ?: throw IllegalArgumentException("اعتبار خرید بازیابی‌شده (شناسه $crId) در بررسی نهایی دیتابیس یافت نشد.")
-                            if (cr.customerId > 0L && cr.customerId !in finalCustomersById) {
-                                throw IllegalArgumentException("ارجاع مشتری (شناسه ${cr.customerId}) در اعتبار خرید در بررسی نهایی نامعتبر است.")
-                            }
-                            if (cr.sourceInvoiceId > 0L && cr.sourceInvoiceId !in finalInvoicesById) {
-                                throw IllegalArgumentException("ارجاع فاکتور مبدا (شناسه ${cr.sourceInvoiceId}) در اعتبار خرید در بررسی نهایی نامعتبر است.")
-                            }
-                            if (cr.consumedInvoiceId > 0L && cr.consumedInvoiceId !in finalInvoicesById) {
-                                throw IllegalArgumentException("ارجاع فاکتور مصرف‌کننده (شناسه ${cr.consumedInvoiceId}) در اعتبار خرید در بررسی نهایی نامعتبر است.")
-                            }
-                        }
-
-                        for (itemId in touchedInventoryIds) {
-                            val item = finalInventoryById[itemId]
-                                ?: throw IllegalArgumentException("قلم انبار بازیابی‌شده (شناسه $itemId) در بررسی نهایی دیتابیس یافت نشد.")
-                            if (item.parentId > 0L && (item.parentId !in finalInventoryById || item.parentId == item.id)) {
-                                throw IllegalArgumentException("ارجاع سرگروه انبار (parentId=${item.parentId}) برای قلم «${item.title}» نامعتبر است.")
-                            }
-                        }
-
-                        for (mbId in touchedMeltBatchIds) {
-                            val mb = finalMeltBatchesById[mbId]
-                                ?: throw IllegalArgumentException("سند ذوب بازیابی‌شده (شناسه $mbId) در بررسی نهایی دیتابیس یافت نشد.")
-                            if (mb.abshodehFamilyId > 0L && mb.abshodehFamilyId !in finalInventoryById) {
-                                throw IllegalArgumentException("ارجاع خانواده آبشده (شناسه ${mb.abshodehFamilyId}) در سند ذوب «${mb.title}» در بررسی نهایی نامعتبر است.")
-                            }
-                            if (mb.sourceItemIdsCsv.isNotBlank()) {
-                                mb.sourceItemIdsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { tok ->
-                                    val srcId = tok.toLongOrNull()
-                                    if (srcId == null || srcId !in finalInventoryById) {
-                                        throw IllegalArgumentException("ارجاع قلم مبدا انبار ($tok) در سند ذوب «${mb.title}» در بررسی نهایی نامعتبر است.")
-                                    }
-                                }
-                            }
-                        }
-
-                        val hasActiveAlerts = priceAlertDao.getActiveAlerts().isNotEmpty()
-                        val activeUnsettledInvoices = salesInvoiceDao.getAllUnsettledInvoicesSync()
-
-                        // بررسی قطعی وضعیت لغو دقیقاً در مرز نهایی پیش از SQLite COMMIT:
-                        // در صورت لغو شدن در این لحظه، CancellationException پیش از setTransactionSuccessful پرتاب و تراکنش Rollback می‌شود.
-                        onJustBeforeRoomTransactionCommitForTest?.invoke()
-                        restoreCoroutineJob?.ensureActive()
-
-                        RestoreCommitResult(
-                            restoredCustomersCount = restoredCustomersCount,
-                            restoredInvoicesCount = restoredInvoicesCount,
-                            restoredInventoryCount = restoredInventoryCount,
-                            restoredCreditsCount = restoredCreditsCount,
-                            restoredMeltBatchesCount = restoredMeltBatchesCount,
-                            restoredChequesCount = restoredChequesCount,
-                            restoredAlertsCount = restoredAlertsCount,
-                            invoiceIdsToCancelAlarms = invoiceIdsToCancelAlarms.distinct(),
-                            chequeIdsToCancelAlarms = chequeIdsToCancelAlarms.distinct(),
-                            chequesToSchedule = chequesToSchedule,
-                            hasActiveAlerts = hasActiveAlerts,
-                            activeUnsettledInvoices = activeUnsettledInvoices
+                    onPhaseChange(RestorePhase.COMMITTING_DB)
+                    onProgress(
+                        com.example.data.backup.ZipBackupManager.BackupProgress(
+                            "ثبت اتمی و جریانی اطلاعات در پایگاه داده...",
+                            55
                         )
-                    }.also {
-                        // تنها زمانی به این خط می‌رسیم که SQLite COMMIT با موفقیت قطعی انجام شده است
-                        dbCommitted = true
-                        onRightAfterRoomTransactionCommitForTest?.invoke()
+                    )
+                    onBeforeRestoreDbCommitForTest?.invoke()
+
+                    financialMutex.withLock {
+                        coroutineContext.ensureActive()
+                        // اجرای تراکنش SQLite زیر NonCancellable همراه با کنترل صریح restoreCoroutineJob.ensureActive()
+                        // در هر دسته و درست پیش از Commit، تا اگر لغو پیش از Commit رسید تراکنش Rollback شود و اگر بعد از Commit
+                        // رسید، بازگشت از withTransaction هرگز خطای کاذب پیش‌از-Commit تولید نکند.
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            com.example.data.backup.StreamingBackupRestoreEngine.executeRestoreTransaction(
+                                db = db,
+                                replaceExisting = replaceExisting,
+                                stagedBackupJsonFile = stagedBackupJsonFile,
+                                payloadFallback = payloadFallback,
+                                expectedTotalRecords = expectedTotalRecords,
+                                restoreCoroutineJob = restoreCoroutineJob,
+                                onJustBeforeCommit = onJustBeforeRoomTransactionCommitForTest,
+                                onProgress = onProgress
+                            ).also {
+                                // تنها زمانی به این خط می‌رسیم که SQLite COMMIT با موفقیت قطعی انجام شده است
+                                dbCommitted = true
+                                onRightAfterRoomTransactionCommitForTest?.invoke()
+                            }
+                        }
                     }
+                } catch (e: CancellationException) {
+                    // لغو پیش از Commit دیتابیس: پاک‌سازی امن فایل‌های جدیدِ بی‌ارجاع بدون آسیب به داده‌ها و تصاویر فعلی
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
+                        val cleanupCandidates = (newlyAddedImageRefs + plannedCanonicalRefs).distinct()
+                        if (cleanupCandidates.isNotEmpty()) {
+                            runCatching {
+                                com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
+                                    context = context,
+                                    db = db,
+                                    candidateRefs = cleanupCandidates,
+                                    dbLock = financialMutex
+                                )
+                            }
+                        }
+                        com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                        inspectedToCleanup?.cleanupStaging()
+                        finalOutcome = false to "عملیات بازیابی پیش از ثبت نهایی لغو شد؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
                     }
-                }
-            } catch (e: CancellationException) {
-                // لغو پیش از Commit دیتابیس: پاک‌سازی امن فایل‌های جدیدِ بی‌ارجاع بدون آسیب به داده‌ها و تصاویر فعلی
-                withContext(kotlinx.coroutines.NonCancellable) {
+                    throw e
+                } catch (e: IllegalArgumentException) {
                     com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
                     val cleanupCandidates = (newlyAddedImageRefs + plannedCanonicalRefs).distinct()
                     if (cleanupCandidates.isNotEmpty()) {
@@ -7522,301 +7029,283 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         }
                     }
                     com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
-                    stagedZipBackup?.cleanupStaging()
-                    finalOutcome = false to "عملیات بازیابی پیش از ثبت نهایی لغو شد؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
-                }
-                throw e
-            } catch (e: IllegalArgumentException) {
-                com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
-                val cleanupCandidates = (newlyAddedImageRefs + plannedCanonicalRefs).distinct()
-                if (cleanupCandidates.isNotEmpty()) {
-                    runCatching {
-                        com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
-                            context = context,
-                            db = db,
-                            candidateRefs = cleanupCandidates,
-                            dbLock = financialMutex
-                        )
-                    }
-                }
-                com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
-                stagedZipBackup?.cleanupStaging()
-                val err = "⛔ ${e.message ?: "ساختار فایل پشتیبان نامعتبر است."}"
-                _toastEvents.emit(err)
-                finalOutcome = false to err
-                return@launch
-            } catch (e: Exception) {
-                Log.e("GoldCalculatorViewModel", "restoreBackup DB transaction failed: ${e::class.java.simpleName}")
-                com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
-                val cleanupCandidates = (newlyAddedImageRefs + plannedCanonicalRefs).distinct()
-                if (cleanupCandidates.isNotEmpty()) {
-                    runCatching {
-                        com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
-                            context = context,
-                            db = db,
-                            candidateRefs = cleanupCandidates,
-                            dbLock = financialMutex
-                        )
-                    }
-                }
-                com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
-                stagedZipBackup?.cleanupStaging()
-                val err = "⛔ خطا در بازیابی اطلاعات؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
-                _toastEvents.emit(err)
-                finalOutcome = false to err
-                return@launch
-            }
-
-            // تراکنش دیتابیس با موفقیت قطعی Commit شد
-            dbCommitted = true
-            com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
-            onPhaseChange(RestorePhase.AFTER_COMMIT)
-
-            // ثبت وضعیت COMMITTED در ژورنال پیش از پاک‌سازی تصاویر قدیمی و عملیات جانبی (تحت NonCancellable)
-            if (stagedZipBackup != null) {
-                withContext(kotlinx.coroutines.NonCancellable) {
-                    runCatching {
-                        com.example.data.util.ProductImageStorage.writeRestoreJournal(
-                            context = context,
-                            operationId = restoreOpId,
-                            state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTED,
-                            addedCanonicalRefs = newlyAddedImageRefs,
-                            plannedCanonicalRefs = plannedCanonicalRefs,
-                            replaceExisting = replaceExisting
-                        )
-                    }
-                }
-            }
-
-            // عملیات جانبی (هشدارها، چک‌ها، SharedPreferences، پاک‌سازی تصاویر بی‌ارجاع و بازسازی Thumbnail) صرفاً پس از موفقیت قطعی تراکنش
-            try {
-                onAfterRestoreCommitForTest?.invoke()
-                onDuringPostCommitForTest?.invoke()
-                coroutineContext.ensureActive()
-                if (replaceExisting) {
-                    _uiState.update {
-                        it.copy(
-                            invoiceGoldItems = emptyList(),
-                            scannedBarcode = null,
-                            outOfStockAlertMessage = null
-                        )
-                    }
-                }
-
-                commitResult.invoiceIdsToCancelAlarms.forEach { oldInvId ->
-                    com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(context, oldInvId)
-                }
-                commitResult.chequeIdsToCancelAlarms.forEach { oldChId ->
-                    ChequeReminderManager.cancelChequeAlarms(context, oldChId)
-                }
-                commitResult.chequesToSchedule.forEach { insertedCheque ->
-                    ChequeReminderManager.scheduleChequeAlarms(context, insertedCheque)
-                }
-
-                if (commitResult.hasActiveAlerts) {
-                    com.example.data.alert.PriceAlertManager.scheduleNextCheck(context)
-                    com.example.data.alert.PriceAlertManager.checkAlertsNow(context)
-                } else {
-                    com.example.data.alert.PriceAlertManager.cancelSchedule(context)
-                }
-
-                commitResult.activeUnsettledInvoices.forEach { inv ->
-                    if (!inv.isVoided && !inv.isSettled && inv.hasDueReminder && inv.dueDateShamsi.isNotBlank()) {
-                        com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(context, inv)
-                    }
-                }
-
-                // ۸. بازیابی تنظیمات فروشگاه، لوگو، حساب‌های بانکی، کارتخوان‌ها، تخفیف‌ها، چاپ لیبل و دسته‌بندی‌ها
-                var settingsRestored = false
-                payload.storeSettings?.let { s ->
-                    settingsRestored = true
-                    if (replaceExisting) {
-                        SellerProfilePreferences.saveProfile(
-                            context = context,
-                            storeName = s.storeName,
-                            phone = s.storePhone,
-                            address = s.storeAddress,
-                            isEnabled = s.isSellerProfileEnabled
-                        )
-                        SellerProfilePreferences.setSellerMode(context, s.isSellerMode)
-                        if (s.logoBase64.isNotBlank()) {
-                            SellerProfilePreferences.saveLogoFromBase64(context, s.logoBase64)
-                        } else {
-                            SellerProfilePreferences.removeLogo(context)
-                        }
-                        SellerProfilePreferences.saveBankAccounts(context, s.bankAccounts)
-                        SellerProfilePreferences.savePosDevices(context, s.posDevices)
-                        if (s.discountPresets.isNotEmpty()) {
-                            SellerProfilePreferences.saveDiscountPresets(context, s.discountPresets)
-                        }
-                        s.labelPrintConfig?.let { lp ->
-                            com.example.data.preferences.LabelPrintPreferences.saveConfig(context, lp)
-                        }
-                        if (s.inventoryCategories.isNotEmpty()) {
-                            _uiState.update { it.copy(inventoryCategories = s.inventoryCategories) }
-                            saveInventoryCategories(s.inventoryCategories)
-                        }
-                    } else {
-                        val curProfile = SellerProfilePreferences.getProfile(context)
-                        SellerProfilePreferences.saveProfile(
-                            context = context,
-                            storeName = curProfile.storeName.ifBlank { s.storeName },
-                            phone = curProfile.phone.ifBlank { s.storePhone },
-                            address = curProfile.address.ifBlank { s.storeAddress },
-                            isEnabled = curProfile.isEnabled
-                        )
-                        if (curProfile.logoPath.isNullOrBlank() && s.logoBase64.isNotBlank()) {
-                            SellerProfilePreferences.saveLogoFromBase64(context, s.logoBase64)
-                        }
-
-                        val curBanks = SellerProfilePreferences.getBankAccounts(context)
-                        val bankKeys = curBanks.map {
-                            "${it.bankName.trim()}|${it.effectiveAccountNumber}|${it.effectiveCardNumber}|${it.effectiveShabaNumber}"
-                        }.toSet()
-                        val mergedBanks = curBanks + s.bankAccounts.filter {
-                            "${it.bankName.trim()}|${it.effectiveAccountNumber}|${it.effectiveCardNumber}|${it.effectiveShabaNumber}" !in bankKeys
-                        }
-                        if (mergedBanks.size > curBanks.size) {
-                            SellerProfilePreferences.saveBankAccounts(context, mergedBanks)
-                        }
-
-                        val curPos = SellerProfilePreferences.getPosDevices(context)
-                        val posKeys = curPos.map { "${it.name.trim()}|${it.terminalNumber.trim()}" }.toSet()
-                        val mergedPos = curPos + s.posDevices.filter {
-                            "${it.name.trim()}|${it.terminalNumber.trim()}" !in posKeys
-                        }
-                        if (mergedPos.size > curPos.size) {
-                            SellerProfilePreferences.savePosDevices(context, mergedPos)
-                        }
-
-                        if (s.discountPresets.isNotEmpty()) {
-                            val mergedDiscounts = (SellerProfilePreferences.getDiscountPresets(context) + s.discountPresets)
-                                .filter { it > 0.0 }
-                                .distinct()
-                                .sorted()
-                            SellerProfilePreferences.saveDiscountPresets(context, mergedDiscounts)
-                        }
-
-                        val lpPrefs = context.getSharedPreferences("gold_label_print_prefs", android.content.Context.MODE_PRIVATE)
-                        if (!lpPrefs.contains("label_type") && s.labelPrintConfig != null) {
-                            com.example.data.preferences.LabelPrintPreferences.saveConfig(context, s.labelPrintConfig)
-                        }
-
-                        if (s.inventoryCategories.isNotEmpty()) {
-                            val mergedCats = (_uiState.value.inventoryCategories + s.inventoryCategories)
-                                .map { it.trim() }
-                                .filter { it.isNotBlank() }
-                                .distinct()
-                            _uiState.update { it.copy(inventoryCategories = mergedCats) }
-                            saveInventoryCategories(mergedCats)
-                        }
-                    }
-                    loadAppearanceSettings()
-                }
-
-                // ۹. پاک‌سازی تصاویر بدون ارجاع پس از Commit موفق (در حالت جایگزینی) + پاک‌سازی کش Coil + بازسازی Thumbnailها
-                var restoredImagesCount = 0
-                if (stagedZipBackup != null) {
-                    onProgress(
-                        com.example.data.backup.ZipBackupManager.BackupProgress(
-                            "پاک‌سازی فایل‌های موقت و بازسازی تصاویر بندانگشتی...",
-                            78
-                        )
-                    )
-                    if (replaceExisting) {
+                    inspectedToCleanup?.cleanupStaging()
+                    val err = "⛔ ${e.message ?: "ساختار فایل پشتیبان نامعتبر است."}"
+                    _toastEvents.emit(err)
+                    finalOutcome = false to err
+                    return@launch
+                } catch (e: Exception) {
+                    Log.e("GoldCalculatorViewModel", "restoreBackup DB transaction failed: ${e::class.java.simpleName}")
+                    com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
+                    val cleanupCandidates = (newlyAddedImageRefs + plannedCanonicalRefs).distinct()
+                    if (cleanupCandidates.isNotEmpty()) {
                         runCatching {
-                            com.example.data.util.ProductImageStorage.sweepUnreferencedImages(
+                            com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
                                 context = context,
                                 db = db,
+                                candidateRefs = cleanupCandidates,
                                 dbLock = financialMutex
                             )
                         }
                     }
-                    postCommitSweepDone = true
-                    runCatching {
-                        coil.Coil.imageLoader(context).memoryCache?.clear()
-                    }
-                    val imagePathsToThumb = stagedZipBackup.manifest.images.map { it.path }
-                    restoredImagesCount = imagePathsToThumb.size
-                    imagePathsToThumb.forEachIndexed { idx, imgPath ->
-                        coroutineContext.ensureActive()
-                        com.example.data.util.ProductImageStorage.ensureThumbnailExists(context, imgPath)
-                        if (imagePathsToThumb.isNotEmpty() && (idx % 25 == 0 || idx == imagePathsToThumb.lastIndex)) {
-                            val pct = 80 + ((idx + 1) * 18 / imagePathsToThumb.size)
-                            onProgress(
-                                com.example.data.backup.ZipBackupManager.BackupProgress(
-                                    "بازسازی تصاویر بندانگشتی (${idx + 1}/${imagePathsToThumb.size})...",
-                                    pct,
-                                    idx + 1,
-                                    imagePathsToThumb.size
-                                )
+                    com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                    inspectedToCleanup?.cleanupStaging()
+                    val err = "⛔ خطا در بازیابی اطلاعات؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
+                    _toastEvents.emit(err)
+                    finalOutcome = false to err
+                    return@launch
+                }
+
+                // تراکنش دیتابیس با موفقیت قطعی Commit شد
+                dbCommitted = true
+                com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
+                onPhaseChange(RestorePhase.AFTER_COMMIT)
+
+                // ثبت وضعیت COMMITTED در ژورنال پیش از پاک‌سازی تصاویر قدیمی و عملیات جانبی (تحت NonCancellable)
+                if (stagedZipBackup != null) {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching {
+                            com.example.data.util.ProductImageStorage.writeRestoreJournal(
+                                context = context,
+                                operationId = restoreOpId,
+                                state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTED,
+                                addedCanonicalRefs = newlyAddedImageRefs,
+                                plannedCanonicalRefs = plannedCanonicalRefs,
+                                replaceExisting = replaceExisting
                             )
                         }
                     }
-                    stagedZipBackup.cleanupStaging()
-                    com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
                 }
 
-                val summaryParts = buildList {
-                    if (commitResult.restoredCustomersCount > 0 || replaceExisting) {
-                        add("${PersianFormatters.toPersianDigits(commitResult.restoredCustomersCount.toString())} مشتری")
+                // عملیات جانبی (هشدارها، چک‌ها، SharedPreferences، پاک‌سازی تصاویر بی‌ارجاع و بازسازی Thumbnail) صرفاً پس از موفقیت قطعی تراکنش
+                try {
+                    onAfterRestoreCommitForTest?.invoke()
+                    onDuringPostCommitForTest?.invoke()
+                    coroutineContext.ensureActive()
+                    if (replaceExisting) {
+                        _uiState.update {
+                            it.copy(
+                                invoiceGoldItems = emptyList(),
+                                scannedBarcode = null,
+                                outOfStockAlertMessage = null
+                            )
+                        }
                     }
-                    if (commitResult.restoredInvoicesCount > 0 || replaceExisting) {
-                        add("${PersianFormatters.toPersianDigits(commitResult.restoredInvoicesCount.toString())} فاکتور")
+
+                    commitResult.invoiceIdsToCancelAlarms.forEach { oldInvId ->
+                        com.example.data.alert.InvoiceReminderNotificationHelper.cancelDueAlarms(context, oldInvId)
                     }
-                    if (commitResult.restoredInventoryCount > 0 || replaceExisting) {
-                        add("${PersianFormatters.toPersianDigits(commitResult.restoredInventoryCount.toString())} قلم انبار")
+                    commitResult.chequeIdsToCancelAlarms.forEach { oldChId ->
+                        ChequeReminderManager.cancelChequeAlarms(context, oldChId)
                     }
-                    if (restoredImagesCount > 0) {
-                        add("${PersianFormatters.toPersianDigits(restoredImagesCount.toString())} تصویر کالا")
+                    commitResult.chequesToSchedule.forEach { insertedCheque ->
+                        ChequeReminderManager.scheduleChequeAlarms(context, insertedCheque)
                     }
-                    if (commitResult.restoredCreditsCount > 0) {
-                        add("${PersianFormatters.toPersianDigits(commitResult.restoredCreditsCount.toString())} اعتبار خرید")
+
+                    if (commitResult.hasActiveAlerts) {
+                        com.example.data.alert.PriceAlertManager.scheduleNextCheck(context)
+                        com.example.data.alert.PriceAlertManager.checkAlertsNow(context)
+                    } else {
+                        com.example.data.alert.PriceAlertManager.cancelSchedule(context)
                     }
-                    if (commitResult.restoredMeltBatchesCount > 0) {
-                        add("${PersianFormatters.toPersianDigits(commitResult.restoredMeltBatchesCount.toString())} سند ذوب")
+
+                    commitResult.activeUnsettledInvoices.forEach { inv ->
+                        if (!inv.isVoided && !inv.isSettled && inv.hasDueReminder && inv.dueDateShamsi.isNotBlank()) {
+                            com.example.data.alert.InvoiceReminderNotificationHelper.scheduleDueAlarms(context, inv)
+                        }
                     }
-                    if (commitResult.restoredChequesCount > 0) {
-                        add("${PersianFormatters.toPersianDigits(commitResult.restoredChequesCount.toString())} چک")
+
+                    // بازیابی تنظیمات فروشگاه، لوگو، حساب‌های بانکی، کارتخوان‌ها، تخفیف‌ها، چاپ لیبل و دسته‌بندی‌ها
+                    var settingsRestored = false
+                    storeSettings?.let { s ->
+                        settingsRestored = true
+                        if (replaceExisting) {
+                            SellerProfilePreferences.saveProfile(
+                                context = context,
+                                storeName = s.storeName,
+                                phone = s.storePhone,
+                                address = s.storeAddress,
+                                isEnabled = s.isSellerProfileEnabled
+                            )
+                            SellerProfilePreferences.setSellerMode(context, s.isSellerMode)
+                            if (s.logoBase64.isNotBlank()) {
+                                SellerProfilePreferences.saveLogoFromBase64(context, s.logoBase64)
+                            } else {
+                                SellerProfilePreferences.removeLogo(context)
+                            }
+                            SellerProfilePreferences.saveBankAccounts(context, s.bankAccounts)
+                            SellerProfilePreferences.savePosDevices(context, s.posDevices)
+                            if (s.discountPresets.isNotEmpty()) {
+                                SellerProfilePreferences.saveDiscountPresets(context, s.discountPresets)
+                            }
+                            s.labelPrintConfig?.let { lp ->
+                                com.example.data.preferences.LabelPrintPreferences.saveConfig(context, lp)
+                            }
+                            if (s.inventoryCategories.isNotEmpty()) {
+                                _uiState.update { it.copy(inventoryCategories = s.inventoryCategories) }
+                                saveInventoryCategories(s.inventoryCategories)
+                            }
+                        } else {
+                            val curProfile = SellerProfilePreferences.getProfile(context)
+                            SellerProfilePreferences.saveProfile(
+                                context = context,
+                                storeName = curProfile.storeName.ifBlank { s.storeName },
+                                phone = curProfile.phone.ifBlank { s.storePhone },
+                                address = curProfile.address.ifBlank { s.storeAddress },
+                                isEnabled = curProfile.isEnabled
+                            )
+                            if (curProfile.logoPath.isNullOrBlank() && s.logoBase64.isNotBlank()) {
+                                SellerProfilePreferences.saveLogoFromBase64(context, s.logoBase64)
+                            }
+
+                            val curBanks = SellerProfilePreferences.getBankAccounts(context)
+                            val bankKeys = curBanks.map {
+                                "${it.bankName.trim()}|${it.effectiveAccountNumber}|${it.effectiveCardNumber}|${it.effectiveShabaNumber}"
+                            }.toSet()
+                            val mergedBanks = curBanks + s.bankAccounts.filter {
+                                "${it.bankName.trim()}|${it.effectiveAccountNumber}|${it.effectiveCardNumber}|${it.effectiveShabaNumber}" !in bankKeys
+                            }
+                            if (mergedBanks.size > curBanks.size) {
+                                SellerProfilePreferences.saveBankAccounts(context, mergedBanks)
+                            }
+
+                            val curPos = SellerProfilePreferences.getPosDevices(context)
+                            val posKeys = curPos.map { "${it.name.trim()}|${it.terminalNumber.trim()}" }.toSet()
+                            val mergedPos = curPos + s.posDevices.filter {
+                                "${it.name.trim()}|${it.terminalNumber.trim()}" !in posKeys
+                            }
+                            if (mergedPos.size > curPos.size) {
+                                SellerProfilePreferences.savePosDevices(context, mergedPos)
+                            }
+
+                            if (s.discountPresets.isNotEmpty()) {
+                                val mergedDiscounts = (SellerProfilePreferences.getDiscountPresets(context) + s.discountPresets)
+                                    .filter { it > 0.0 }
+                                    .distinct()
+                                    .sorted()
+                                SellerProfilePreferences.saveDiscountPresets(context, mergedDiscounts)
+                            }
+
+                            val lpPrefs = context.getSharedPreferences("gold_label_print_prefs", android.content.Context.MODE_PRIVATE)
+                            if (!lpPrefs.contains("label_type") && s.labelPrintConfig != null) {
+                                com.example.data.preferences.LabelPrintPreferences.saveConfig(context, s.labelPrintConfig)
+                            }
+
+                            if (s.inventoryCategories.isNotEmpty()) {
+                                val mergedCats = (_uiState.value.inventoryCategories + s.inventoryCategories)
+                                    .map { it.trim() }
+                                    .filter { it.isNotBlank() }
+                                    .distinct()
+                                _uiState.update { it.copy(inventoryCategories = mergedCats) }
+                                saveInventoryCategories(mergedCats)
+                            }
+                        }
+                        loadAppearanceSettings()
                     }
-                    if (commitResult.restoredAlertsCount > 0) {
-                        add("${PersianFormatters.toPersianDigits(commitResult.restoredAlertsCount.toString())} هشدار قیمت")
+
+                    // پاک‌سازی تصاویر بدون ارجاع پس از Commit موفق (در حالت جایگزینی) + پاک‌سازی کش Coil + بازسازی Thumbnailها
+                    var restoredImagesCount = 0
+                    if (stagedZipBackup != null) {
+                        onProgress(
+                            com.example.data.backup.ZipBackupManager.BackupProgress(
+                                "پاک‌سازی فایل‌های موقت و بازسازی تصاویر بندانگشتی...",
+                                78
+                            )
+                        )
+                        if (replaceExisting) {
+                            runCatching {
+                                com.example.data.util.ProductImageStorage.sweepUnreferencedImages(
+                                    context = context,
+                                    db = db,
+                                    dbLock = financialMutex
+                                )
+                            }
+                        }
+                        postCommitSweepDone = true
+                        runCatching {
+                            coil.Coil.imageLoader(context).memoryCache?.clear()
+                        }
+                        val imagePathsToThumb = stagedZipBackup.manifest.images.map { it.path }
+                        restoredImagesCount = imagePathsToThumb.size
+                        imagePathsToThumb.forEachIndexed { idx, imgPath ->
+                            coroutineContext.ensureActive()
+                            com.example.data.util.ProductImageStorage.ensureThumbnailExists(context, imgPath)
+                            if (imagePathsToThumb.isNotEmpty() && (idx % 25 == 0 || idx == imagePathsToThumb.lastIndex)) {
+                                val pct = 80 + ((idx + 1) * 18 / imagePathsToThumb.size)
+                                onProgress(
+                                    com.example.data.backup.ZipBackupManager.BackupProgress(
+                                        "بازسازی تصاویر بندانگشتی (${idx + 1}/${imagePathsToThumb.size})...",
+                                        pct,
+                                        idx + 1,
+                                        imagePathsToThumb.size
+                                    )
+                                )
+                            }
+                        }
+                        com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
                     }
-                    if (settingsRestored) {
-                        add("تنظیمات فروشگاه و لیبل")
+                    inspectedToCleanup?.cleanupStaging()
+
+                    val summaryParts = buildList {
+                        if (commitResult.restoredCustomersCount > 0 || replaceExisting) {
+                            add("${PersianFormatters.toPersianDigits(commitResult.restoredCustomersCount.toString())} مشتری")
+                        }
+                        if (commitResult.restoredInvoicesCount > 0 || replaceExisting) {
+                            add("${PersianFormatters.toPersianDigits(commitResult.restoredInvoicesCount.toString())} فاکتور")
+                        }
+                        if (commitResult.restoredInventoryCount > 0 || replaceExisting) {
+                            add("${PersianFormatters.toPersianDigits(commitResult.restoredInventoryCount.toString())} قلم انبار")
+                        }
+                        if (restoredImagesCount > 0) {
+                            add("${PersianFormatters.toPersianDigits(restoredImagesCount.toString())} تصویر کالا")
+                        }
+                        if (commitResult.restoredCreditsCount > 0) {
+                            add("${PersianFormatters.toPersianDigits(commitResult.restoredCreditsCount.toString())} اعتبار خرید")
+                        }
+                        if (commitResult.restoredMeltBatchesCount > 0) {
+                            add("${PersianFormatters.toPersianDigits(commitResult.restoredMeltBatchesCount.toString())} سند ذوب")
+                        }
+                        if (commitResult.restoredChequesCount > 0) {
+                            add("${PersianFormatters.toPersianDigits(commitResult.restoredChequesCount.toString())} چک")
+                        }
+                        if (commitResult.restoredAlertsCount > 0) {
+                            add("${PersianFormatters.toPersianDigits(commitResult.restoredAlertsCount.toString())} هشدار قیمت")
+                        }
+                        if (settingsRestored) {
+                            add("تنظیمات فروشگاه و لیبل")
+                        }
                     }
-                }
-                val msg = if (summaryParts.isNotEmpty()) {
-                    "بازیابی با موفقیت انجام شد: ${summaryParts.joinToString("، ")}"
-                } else {
-                    "فایل پشتیبان با موفقیت بررسی و با اطلاعات فعلی همگام‌سازی شد."
-                }
-                onProgress(com.example.data.backup.ZipBackupManager.BackupProgress("بازیابی با موفقیت تکمیل شد.", 100))
-                _toastEvents.emit(msg)
-                finalOutcome = true to msg
-            } catch (e: CancellationException) {
-                // دیتابیس و تصاویر اصلی قبلاً با موفقیت Commit شده‌اند؛ هرگز نباید پیام «بدون تغییر» نمایش داده شود
-                withContext(kotlinx.coroutines.NonCancellable) {
-                    stagedZipBackup?.cleanupStaging()
+                    val msg = if (summaryParts.isNotEmpty()) {
+                        "بازیابی با موفقیت انجام شد: ${summaryParts.joinToString("، ")}"
+                    } else {
+                        "فایل پشتیبان با موفقیت بررسی و با اطلاعات فعلی همگام‌سازی شد."
+                    }
+                    onProgress(com.example.data.backup.ZipBackupManager.BackupProgress("بازیابی با موفقیت تکمیل شد.", 100))
+                    _toastEvents.emit(msg)
+                    finalOutcome = true to msg
+                } catch (e: CancellationException) {
+                    // دیتابیس و تصاویر اصلی قبلاً با موفقیت Commit شده‌اند؛ هرگز نباید پیام «بدون تغییر» نمایش داده شود
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        inspectedToCleanup?.cleanupStaging()
+                        if (postCommitSweepDone) {
+                            com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                        }
+                        val postCommitCancelMsg =
+                            "✅ بازیابی اصلی اطلاعات و تصاویر با موفقیت ثبت شد، اما عملیات جانبی پس از بازیابی (تنظیمات یا بازسازی تصاویر بندانگشتی) لغو شد."
+                        _toastEvents.emit(postCommitCancelMsg)
+                        finalOutcome = true to postCommitCancelMsg
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("GoldCalculatorViewModel", "restoreBackup post-commit side effects failed: ${e::class.java.simpleName}")
+                    inspectedToCleanup?.cleanupStaging()
                     if (postCommitSweepDone) {
                         com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
                     }
-                    val postCommitCancelMsg =
-                        "✅ بازیابی اصلی اطلاعات و تصاویر با موفقیت ثبت شد، اما عملیات جانبی پس از بازیابی (تنظیمات یا بازسازی تصاویر بندانگشتی) لغو شد."
-                    _toastEvents.emit(postCommitCancelMsg)
-                    finalOutcome = true to postCommitCancelMsg
+                    val partialErr = "⚠️ اطلاعات دیتابیس با موفقیت بازیابی و ثبت شد، اما در اجرای عملیات جانبی پس از بازیابی (تنظیمات فروشگاه یا زمان‌بندی هشدارها) خطا رخ داد."
+                    _toastEvents.emit(partialErr)
+                    finalOutcome = false to partialErr
                 }
-                throw e
-            } catch (e: Exception) {
-                Log.e("GoldCalculatorViewModel", "restoreBackup post-commit side effects failed: ${e::class.java.simpleName}")
-                stagedZipBackup?.cleanupStaging()
-                if (postCommitSweepDone) {
-                    com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
-                }
-                val partialErr = "⚠️ اطلاعات دیتابیس با موفقیت بازیابی و ثبت شد، اما در اجرای عملیات جانبی پس از بازیابی (تنظیمات فروشگاه یا زمان‌بندی هشدارها) خطا رخ داد."
-                _toastEvents.emit(partialErr)
-                finalOutcome = false to partialErr
-            }
             } finally {
                 com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
                 com.example.data.util.ProductImageStorage.releaseRestoreSlot(restoreOpId)

@@ -116,23 +116,6 @@ fun UnifiedBackupRestoreModalDialog(
     val allCredits by viewModel.customerCreditsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val allPriceAlerts by viewModel.priceAlertsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    fun hasBackupableData(bundle: GoldCalculatorViewModel.BackupDataBundle): Boolean {
-        val hasSettingsData = bundle.storeSettings?.let {
-            it.storeName.isNotBlank() ||
-                it.storePhone.isNotBlank() ||
-                it.storeAddress.isNotBlank() ||
-                it.logoBase64.isNotBlank()
-        } ?: false
-        return bundle.customers.isNotEmpty() ||
-            bundle.invoices.isNotEmpty() ||
-            bundle.inventory.isNotEmpty() ||
-            bundle.customerCredits.isNotEmpty() ||
-            bundle.meltBatches.isNotEmpty() ||
-            bundle.cheques.isNotEmpty() ||
-            bundle.priceAlerts.isNotEmpty() ||
-            hasSettingsData
-    }
-
     var backupEstimate by remember { mutableStateOf<ZipBackupManager.BackupEstimate?>(null) }
     var isProcessing by remember { mutableStateOf(false) }
     var isCancelling by remember { mutableStateOf(false) }
@@ -160,13 +143,13 @@ fun UnifiedBackupRestoreModalDialog(
         onDispose {
             activeJob?.cancel()
             if (activeOperationKind != "restore") {
-                (inspectedBackup as? ZipBackupManager.InspectedBackup.ZipBackup)?.cleanupStaging()
+                inspectedBackup?.cleanupStaging()
             }
         }
     }
 
     fun clearPreviousInspected(clearUri: Boolean = true) {
-        (inspectedBackup as? ZipBackupManager.InspectedBackup.ZipBackup)?.cleanupStaging()
+        inspectedBackup?.cleanupStaging()
         inspectedBackup = null
         if (clearUri) {
             selectedBackupUri = null
@@ -222,8 +205,7 @@ fun UnifiedBackupRestoreModalDialog(
             var innerRestoreJob: Job? = null
             try {
                 // در صورت حذف Staging پس از شکست یا لغو قبلی، پیش از تلاش مجدد فایل پشتیبان را دوباره استخراج و اعتبارسنجی کن
-                val existingZip = effectiveInspected as? ZipBackupManager.InspectedBackup.ZipBackup
-                if (existingZip != null && !existingZip.hasIntactStaging()) {
+                if (!effectiveInspected.hasIntactStaging()) {
                     val sourceUri = selectedBackupUri
                     if (sourceUri == null) {
                         val err = "فایل موقت بازیابی حذف شده است؛ لطفاً فایل پشتیبان را دوباره انتخاب نمایید."
@@ -255,12 +237,10 @@ fun UnifiedBackupRestoreModalDialog(
                     inspectedBackup = refreshed
                 }
 
-                val zipForRestore = effectiveInspected as? ZipBackupManager.InspectedBackup.ZipBackup
                 // onComplete صرفاً نتیجه نهایی را ثبت می‌کند و رابط کاربری را پیش از پایان واقعی Job آزاد نمی‌کند
-                val launchedJob = viewModel.restoreBackup(
-                    payload = effectiveInspected.payload,
+                val launchedJob = viewModel.restoreInspectedBackup(
+                    inspected = effectiveInspected,
                     replaceExisting = replaceExistingData,
-                    stagedZipBackup = zipForRestore,
                     onProgress = { p -> progressState = p },
                     onPhaseChange = { phase -> restorePhase = phase }
                 ) { success, msg ->
@@ -325,8 +305,7 @@ fun UnifiedBackupRestoreModalDialog(
         activeJob = scope.launch {
             var tempZipFile: java.io.File? = null
             try {
-                val dataBundle = viewModel.getAllDataForBackup()
-                if (!hasBackupableData(dataBundle)) {
+                if (!viewModel.hasBackupableData()) {
                     Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
                     return@launch
                 }
@@ -392,8 +371,7 @@ fun UnifiedBackupRestoreModalDialog(
 
         activeJob = scope.launch {
             try {
-                val dataBundle = viewModel.getAllDataForBackup()
-                if (!hasBackupableData(dataBundle)) {
+                if (!viewModel.hasBackupableData()) {
                     Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
                     return@launch
                 }
@@ -1048,8 +1026,7 @@ fun UnifiedBackupRestoreModalDialog(
                                 onClick = {
                                     if (isBusy) return@Button
                                     scope.launch {
-                                        val dataBundle = viewModel.getAllDataForBackup()
-                                        if (!hasBackupableData(dataBundle)) {
+                                        if (!viewModel.hasBackupableData()) {
                                             Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
                                             return@launch
                                         }
@@ -1193,7 +1170,7 @@ fun UnifiedBackupRestoreModalDialog(
                         // نمایش پیش‌نمایش فایل تایید شده
                         if (inspectedBackup != null) {
                             val inspected = inspectedBackup!!
-                            val payload = inspected.payload
+                            val summary = inspected.summary
                             val zipInspect = inspected as? ZipBackupManager.InspectedBackup.ZipBackup
                             val legacyInspect = inspected as? ZipBackupManager.InspectedBackup.LegacyJsonBackup
 
@@ -1227,7 +1204,7 @@ fun UnifiedBackupRestoreModalDialog(
                                             text = if (zipInspect != null) {
                                                 "بکاپ جامع ZIP معتبر (نسخه ${PersianFormatters.toPersianDigits(zipInspect.manifest.formatVersion.toString())})"
                                             } else {
-                                                "بکاپ قدیمی JSON معتبر (نسخه ${PersianFormatters.toPersianDigits(payload.version.toString())})"
+                                                "بکاپ قدیمی JSON معتبر (نسخه ${PersianFormatters.toPersianDigits(summary.version.toString())})"
                                             },
                                             color = Color(0xFF10B981),
                                             fontSize = 11.5.sp,
@@ -1235,7 +1212,7 @@ fun UnifiedBackupRestoreModalDialog(
                                         )
                                     }
                                     Text(
-                                        text = "تاریخ: ${PersianFormatters.toPersianDigits(payload.createdAtShamsi)}",
+                                        text = "تاریخ: ${PersianFormatters.toPersianDigits(summary.createdAtShamsi)}",
                                         color = colors.textSecondary,
                                         fontSize = 10.5.sp
                                     )
@@ -1273,10 +1250,10 @@ fun UnifiedBackupRestoreModalDialog(
                                         }
                                     }
 
-                                    PreviewStatBadge("مشتریان: ${PersianFormatters.toPersianDigits(payload.customers.size.toString())} نفر")
-                                    PreviewStatBadge("فاکتورها: ${PersianFormatters.toPersianDigits(payload.invoices.size.toString())} عدد")
-                                    if (payload.inventory.isNotEmpty()) {
-                                        PreviewStatBadge("انبار: ${PersianFormatters.toPersianDigits(payload.inventory.size.toString())} قلم")
+                                    PreviewStatBadge("مشتریان: ${PersianFormatters.toPersianDigits(summary.customersCount.toString())} نفر")
+                                    PreviewStatBadge("فاکتورها: ${PersianFormatters.toPersianDigits(summary.invoicesCount.toString())} عدد")
+                                    if (summary.inventoryCount > 0) {
+                                        PreviewStatBadge("انبار: ${PersianFormatters.toPersianDigits(summary.inventoryCount.toString())} قلم")
                                     }
                                     if (zipInspect != null) {
                                         PreviewStatBadge(
@@ -1289,19 +1266,19 @@ fun UnifiedBackupRestoreModalDialog(
                                             )
                                         }
                                     }
-                                    if (payload.customerCredits.isNotEmpty()) {
-                                        PreviewStatBadge("اعتبارها: ${PersianFormatters.toPersianDigits(payload.customerCredits.size.toString())}", highlight = true)
+                                    if (summary.customerCreditsCount > 0) {
+                                        PreviewStatBadge("اعتبارها: ${PersianFormatters.toPersianDigits(summary.customerCreditsCount.toString())}", highlight = true)
                                     }
-                                    if (payload.meltBatches.isNotEmpty()) {
-                                        PreviewStatBadge("اسناد ذوب: ${PersianFormatters.toPersianDigits(payload.meltBatches.size.toString())}", highlight = true)
+                                    if (summary.meltBatchesCount > 0) {
+                                        PreviewStatBadge("اسناد ذوب: ${PersianFormatters.toPersianDigits(summary.meltBatchesCount.toString())}", highlight = true)
                                     }
-                                    if (payload.cheques.isNotEmpty()) {
-                                        PreviewStatBadge("چک‌ها: ${PersianFormatters.toPersianDigits(payload.cheques.size.toString())}")
+                                    if (summary.chequesCount > 0) {
+                                        PreviewStatBadge("چک‌ها: ${PersianFormatters.toPersianDigits(summary.chequesCount.toString())}")
                                     }
-                                    if (payload.priceAlerts.isNotEmpty()) {
-                                        PreviewStatBadge("هشدار قیمت: ${PersianFormatters.toPersianDigits(payload.priceAlerts.size.toString())}")
+                                    if (summary.priceAlertsCount > 0) {
+                                        PreviewStatBadge("هشدار قیمت: ${PersianFormatters.toPersianDigits(summary.priceAlertsCount.toString())}")
                                     }
-                                    if (payload.storeSettings != null) {
+                                    if (summary.storeSettings != null) {
                                         PreviewStatBadge("تنظیمات فروشگاه و لیبل", highlight = true)
                                     }
                                 }

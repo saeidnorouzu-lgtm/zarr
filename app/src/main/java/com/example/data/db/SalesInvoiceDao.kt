@@ -46,6 +46,36 @@ interface SalesInvoiceDao {
     @Query("SELECT * FROM sales_invoices ORDER BY timestamp DESC")
     suspend fun getAllInvoicesList(): List<SalesInvoiceEntity>
 
+    @Query("SELECT COUNT(*) FROM sales_invoices")
+    suspend fun getInvoicesCount(): Int
+
+    @Query("SELECT * FROM sales_invoices WHERE id > :lastId ORDER BY id ASC LIMIT :limit")
+    suspend fun getInvoicesPage(lastId: Long, limit: Int): List<SalesInvoiceEntity>
+
+    @Query("SELECT id, itemsJson, returnedItemsJson FROM sales_invoices WHERE id > :lastId AND (itemsJson LIKE '%imageUri%' OR returnedItemsJson LIKE '%imageUri%') ORDER BY id ASC LIMIT :limit")
+    suspend fun getInvoiceImageJsonPage(lastId: Long, limit: Int): List<InvoiceImageJsonRow>
+
+    @Query("SELECT id FROM sales_invoices WHERE isSettled = 0 AND isVoided = 0")
+    suspend fun getUnsettledInvoiceIds(): List<Long>
+
+    @Query("SELECT * FROM sales_invoices WHERE isSettled = 0 AND isVoided = 0 AND hasDueReminder = 1 AND dueDateShamsi != ''")
+    suspend fun getActiveDueReminderInvoicesSync(): List<SalesInvoiceEntity>
+
+    @Query("SELECT id, invoiceNumber, customerId FROM sales_invoices")
+    suspend fun getInvoiceMergeRefs(): List<InvoiceMergeRef>
+
+    @Query("SELECT COUNT(*) FROM sales_invoices WHERE customerId > 0 AND customerId NOT IN (SELECT id FROM customers)")
+    suspend fun countBrokenCustomerReferences(): Int
+
+    @Query("SELECT COUNT(*) FROM sales_invoices WHERE appliedCreditId > 0 AND appliedCreditId NOT IN (SELECT id FROM customer_credits)")
+    suspend fun countBrokenAppliedCreditReferences(): Int
+
+    @Query("SELECT id, invoiceNumber, customerId, appliedCreditId, appliedCreditDetailsJson FROM sales_invoices WHERE appliedCreditId > 0 OR appliedCreditDetailsJson != ''")
+    suspend fun getInvoicesWithAppliedCredits(): List<InvoiceCreditLinkRow>
+
+    @Query("SELECT id FROM sales_invoices")
+    suspend fun getAllInvoiceIds(): List<Long>
+
     @Query("DELETE FROM sales_invoices")
     suspend fun deleteAllInvoices()
 
@@ -55,3 +85,23 @@ interface SalesInvoiceDao {
     @Delete
     suspend fun deleteInvoice(invoice: SalesInvoiceEntity)
 }
+
+data class InvoiceImageJsonRow(
+    val id: Long,
+    val itemsJson: String,
+    val returnedItemsJson: String
+)
+
+data class InvoiceMergeRef(
+    val id: Long,
+    val invoiceNumber: String,
+    val customerId: Long
+)
+
+data class InvoiceCreditLinkRow(
+    val id: Long,
+    val invoiceNumber: String,
+    val customerId: Long,
+    val appliedCreditId: Long,
+    val appliedCreditDetailsJson: String
+)
