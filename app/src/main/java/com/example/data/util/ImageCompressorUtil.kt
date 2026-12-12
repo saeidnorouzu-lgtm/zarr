@@ -24,9 +24,13 @@ object ImageCompressorUtil {
     /**
      * نسخه Suspend برای اجرا خارج از Main Thread (روی Dispatchers.IO).
      */
-    suspend fun compressAndSaveImageAsync(context: Context, sourceUri: Uri): String? =
+    suspend fun compressAndSaveImageAsync(
+        context: Context,
+        sourceUri: Uri,
+        protectToken: String? = null
+    ): String? =
         withContext(Dispatchers.IO) {
-            compressAndSaveImageToInternalStorage(context, sourceUri)
+            compressAndSaveImageToInternalStorage(context, sourceUri, protectToken = protectToken)
         }
 
     /**
@@ -34,7 +38,11 @@ object ImageCompressorUtil {
      * و تولید خودکار Thumbnail (۱۹۲px، کیفیت ۷۵، WebP).
      * خروجی: مسیر نسبی پایدار `product_images/img_<sha256>.webp`.
      */
-    fun compressAndSaveImageToInternalStorage(context: Context, sourceUri: Uri): String? {
+    fun compressAndSaveImageToInternalStorage(
+        context: Context,
+        sourceUri: Uri,
+        protectToken: String? = null
+    ): String? {
         return try {
             val contentResolver = context.contentResolver
             var inputStream: InputStream? = contentResolver.openInputStream(sourceUri) ?: return null
@@ -129,7 +137,8 @@ object ImageCompressorUtil {
             ProductImageStorage.saveWebpBytesContentAddressed(
                 context = context,
                 webpBytes = webpBytes,
-                createThumbnail = true
+                createThumbnail = true,
+                protectToken = protectToken
             )
         } catch (e: Exception) {
             Log.e(TAG, "Image compression failed: ${e::class.java.simpleName}")

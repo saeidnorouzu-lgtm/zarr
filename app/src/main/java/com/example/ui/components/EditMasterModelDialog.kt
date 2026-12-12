@@ -187,6 +187,17 @@ fun EditMasterModelDialog(
     var selectedCategory by remember { mutableStateOf(initialCategory) }
     var selectedCoinTypeChip by remember { mutableStateOf(matchedInitialCoin ?: "") }
     var imageUri by remember { mutableStateOf(item.imageUri) }
+    val unsavedImageProtectionToken = remember { "form_edit_master_${java.util.UUID.randomUUID()}" }
+    androidx.compose.runtime.DisposableEffect(imageUri) {
+        if (imageUri.isNotBlank()) {
+            com.example.data.util.ProductImageStorage.protectImages(unsavedImageProtectionToken, listOf(imageUri))
+        } else {
+            com.example.data.util.ProductImageStorage.unprotectImages(unsavedImageProtectionToken)
+        }
+        onDispose {
+            com.example.data.util.ProductImageStorage.unprotectImages(unsavedImageProtectionToken)
+        }
+    }
     var itemCarat by remember { mutableStateOf(item.carat.toString()) }
     val isIngotOrParsianInit = item.title.contains("پارسیان") || item.goldType.contains("پارسیان") ||
         item.title.trim().startsWith("شمش") || item.goldType.trim() == "شمش" ||
@@ -258,7 +269,11 @@ fun EditMasterModelDialog(
         if (success && capturedUri != null) {
             isCompressingImage = true
             imageScope.launch {
-                val savedInternalUri = ImageCompressorUtil.compressAndSaveImageAsync(context, capturedUri)
+                val savedInternalUri = ImageCompressorUtil.compressAndSaveImageAsync(
+                    context = context,
+                    sourceUri = capturedUri,
+                    protectToken = unsavedImageProtectionToken
+                )
                 if (savedInternalUri != null) {
                     imageUri = savedInternalUri
                 }
@@ -273,7 +288,11 @@ fun EditMasterModelDialog(
         if (uri != null) {
             isCompressingImage = true
             imageScope.launch {
-                val savedInternalUri = ImageCompressorUtil.compressAndSaveImageAsync(context, uri)
+                val savedInternalUri = ImageCompressorUtil.compressAndSaveImageAsync(
+                    context = context,
+                    sourceUri = uri,
+                    protectToken = unsavedImageProtectionToken
+                )
                 if (savedInternalUri != null) {
                     imageUri = savedInternalUri
                 }

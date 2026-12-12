@@ -89,6 +89,13 @@ object ZipBackupManager {
         val sha256: String
     )
 
+    class MissingBackupImagesException(
+        val missingCount: Int,
+        val missingRefs: List<String>
+    ) : IllegalStateException(
+        "تعداد ${PersianFormatters.toPersianDigits(missingCount.toString())} تصویر ارجاع‌شده در داده‌ها روی حافظه دستگاه یافت نشد یا خراب است. برای جلوگیری از ساخت بکاپ ناقص، عملیات متوقف شد."
+    )
+
     data class BackupManifest(
         val format: String,
         val formatVersion: Int,
@@ -97,7 +104,9 @@ object ZipBackupManager {
         val timestamp: Long,
         val backupJsonSize: Long,
         val backupJsonSha256: String,
-        val images: List<ManifestImageEntry>
+        val images: List<ManifestImageEntry>,
+        val missingImagesCount: Int = 0,
+        val missingImages: List<String> = emptyList()
     )
 
     data class ExportResult(
@@ -218,6 +227,7 @@ object ZipBackupManager {
         storeSettings: DataBackupManager.StoreBackupSettings? = null,
         outputFile: File? = null,
         alreadyPinnedOperationId: String? = null,
+        allowIncompleteBackup: Boolean = false,
         onProgress: (BackupProgress) -> Unit = {}
     ): ExportResult = withContext(Dispatchers.IO) {
         val opId = alreadyPinnedOperationId ?: "zip_export_${UUID.randomUUID()}"
@@ -240,10 +250,10 @@ object ZipBackupManager {
             currentCoroutineContext().ensureActive()
             onProgress(BackupProgress("بررسی فضای ذخیره‌سازی و تصاویر کالاها...", 5, 0, referencedRefs.size))
 
-            // ۱. جمع‌آوری تصاویر یکتا با محاسبه Streaming CRC32 و SHA-256 (بدون بارگذاری فایل‌ها در RAM)
+            // ۱. جمع‌آوری تصاویر یکتا با بررسی کامل سلامت فایل، سقف حجم و محاسبه Streaming CRC32/SHA-256
             val refToCanonicalEntryPath = HashMap<String, String>()
             val uniqueImagesBySha = LinkedHashMap<String, Pair<File, ManifestImageEntry>>()
-            var missingLocalCount = 0
+            val missingRefs = ArrayList<String>()
             var totalImagesBytes = 0L
 
             val refList = referencedRefs.toList()
@@ -251,10 +261,25 @@ object ZipBackupManager {
                 currentCoroutineContext().ensureActive()
                 val file = ProductImageStorage.resolveOriginalFile(context, ref)
                 if (file == null || !file.exists() || !file.isFile || file.length() <= 0L) {
-                    missingLocalCount++
+                    missingRefs.add(ref)
+                    continue
+                }
+                if (file.length() > MAX_SINGLE_IMAGE_BYTES) {
+                    throw IllegalStateException(
+                        "حجم تصویر «${file.name}» (${formatBytesPersian(file.length())}) از سقف مجاز بازیابی (${formatBytesPersian(MAX_SINGLE_IMAGE_BYTES)}) بیشتر است."
+                    )
+                }
+                val validation = ProductImageStorage.validateImageFile(file)
+                if (!validation.isValid) {
+                    missingRefs.add(ref)
                     continue
                 }
                 val (size, crc32, sha256) = ProductImageStorage.computeCrc32AndSha256(file)
+                if (size > MAX_SINGLE_IMAGE_BYTES) {
+                    throw IllegalStateException(
+                        "حجم تصویر «${file.name}» از سقف مجاز بازیابی بیشتر است."
+                    )
+                }
                 val normalizedFileName = "img_${sha256}.webp"
                 val entryPath = "$ENTRY_IMAGES_DIR$normalizedFileName"
                 refToCanonicalEntryPath[ref] = entryPath
@@ -274,6 +299,15 @@ object ZipBackupManager {
                     onProgress(BackupProgress("محاسبه صحت تصاویر (${idx + 1}/${refList.size})...", pct, idx + 1, refList.size))
                 }
             }
+
+            // جلوگیری از حذف خاموش ارجاع تصاویر گم‌شده بدون اطلاع و تأیید صریح کاربر
+            if (missingRefs.isNotEmpty() && !allowIncompleteBackup) {
+                throw MissingBackupImagesException(
+                    missingCount = missingRefs.size,
+                    missingRefs = missingRefs.toList()
+                )
+            }
+            val missingLocalCount = missingRefs.size
 
             // ۲. بازنویسی تمام ارجاعات تصویر به مسیر نسبی پایدار (مستقل از دستگاه)
             val (rewrittenInventory, rewrittenInvoices, rewrittenCredits) =
@@ -328,83 +362,118 @@ object ZipBackupManager {
                 timestamp = nowTs,
                 backupJsonSize = backupJsonBytes.size.toLong(),
                 backupJsonSha256 = backupJsonSha256,
-                images = manifestImages
+                images = manifestImages,
+                missingImagesCount = missingLocalCount,
+                missingImages = missingRefs.toList()
             )
             val manifestJsonBytes = serializeManifest(manifest).toByteArray(StandardCharsets.UTF_8)
 
-            // ۴. نوشتن جریانی فایل ZIP (JSON با DEFLATED و تصاویر با STORED + CRC32 دقیق)
+            // بررسی پیشگیرانه سقف‌های بازیابی تا بکاپ ساخته‌شده هرگز در زمان Restore رد نشود
+            val plannedZipEntries = 2 + uniqueImagesBySha.size
+            if (plannedZipEntries > MAX_ZIP_ENTRIES) {
+                throw IllegalStateException(
+                    "تعداد فایل‌های پشتیبان (${PersianFormatters.toPersianDigits(plannedZipEntries.toString())}) از سقف مجاز بازیابی (${PersianFormatters.toPersianDigits(MAX_ZIP_ENTRIES.toString())}) فراتر رفته است."
+                )
+            }
+            if (backupJsonBytes.size.toLong() > MAX_JSON_ENTRY_BYTES) {
+                throw IllegalStateException(
+                    "حجم فایل داده‌های مالی (backup.json) از سقف مجاز بازیابی (${formatBytesPersian(MAX_JSON_ENTRY_BYTES)}) بیشتر است."
+                )
+            }
+            if (manifestJsonBytes.size.toLong() > MAX_JSON_ENTRY_BYTES) {
+                throw IllegalStateException(
+                    "حجم فایل manifest.json از سقف مجاز بازیابی (${formatBytesPersian(MAX_JSON_ENTRY_BYTES)}) بیشتر است."
+                )
+            }
+            val totalUncompressedBackupBytes =
+                backupJsonBytes.size.toLong() + manifestJsonBytes.size.toLong() + totalImagesBytes
+            if (totalUncompressedBackupBytes > MAX_TOTAL_EXTRACTED_BYTES) {
+                throw IllegalStateException(
+                    "حجم کل داده‌ها و تصاویر پشتیبان (${formatBytesPersian(totalUncompressedBackupBytes)}) از سقف مجاز بازیابی (${formatBytesPersian(MAX_TOTAL_EXTRACTED_BYTES)}) بیشتر است."
+                )
+            }
+
+            // ۴. نوشتن جریانی فایل ZIP (JSON با DEFLATED و تصاویر با STORED + CRC32 دقیق) با همگام‌سازی دیسک
             onProgress(BackupProgress("در حال بسته‌بندی فایل پشتیبان ZIP...", 45, 0, uniqueImagesBySha.size))
             val streamBuf = ByteArray(STREAM_BUFFER_SIZE)
-            ZipOutputStream(BufferedOutputStream(FileOutputStream(tempZipFile), STREAM_BUFFER_SIZE * 2)).use { zos ->
-                // manifest.json (DEFLATED)
-                currentCoroutineContext().ensureActive()
-                val manifestEntry = ZipEntry(ENTRY_MANIFEST_JSON).apply {
-                    method = ZipEntry.DEFLATED
-                }
-                zos.putNextEntry(manifestEntry)
-                zos.write(manifestJsonBytes)
-                zos.closeEntry()
-
-                // backup.json (DEFLATED)
-                currentCoroutineContext().ensureActive()
-                val backupEntry = ZipEntry(ENTRY_BACKUP_JSON).apply {
-                    method = ZipEntry.DEFLATED
-                }
-                zos.putNextEntry(backupEntry)
-                zos.write(backupJsonBytes)
-                zos.closeEntry()
-
-                // product_images/img_<sha256>.webp (STORED با CRC32 و اندازه دقیق)
-                val totalUnique = uniqueImagesBySha.size
-                var writtenImages = 0
-                for ((_, pair) in uniqueImagesBySha) {
-                    currentCoroutineContext().ensureActive()
-                    val (sourceFile, imgMeta) = pair
-                    if (!sourceFile.exists() || !sourceFile.isFile) {
-                        throw IllegalStateException("فایل تصویر ${imgMeta.fileName} در میانه پشتیبان‌گیری در دسترس نیست.")
-                    }
-                    val imgEntry = ZipEntry(imgMeta.path).apply {
-                        method = ZipEntry.STORED
-                        size = imgMeta.size
-                        compressedSize = imgMeta.size
-                        crc = imgMeta.crc32
-                    }
-                    zos.putNextEntry(imgEntry)
-                    var actualCopied = 0L
-                    FileInputStream(sourceFile).use { fis ->
-                        while (true) {
-                            val n = fis.read(streamBuf)
-                            if (n <= 0) break
-                            zos.write(streamBuf, 0, n)
-                            actualCopied += n
+            FileOutputStream(tempZipFile).use { rawFos ->
+                BufferedOutputStream(rawFos, STREAM_BUFFER_SIZE * 2).use { bos ->
+                    ZipOutputStream(bos).use { zos ->
+                        // manifest.json (DEFLATED)
+                        currentCoroutineContext().ensureActive()
+                        val manifestEntry = ZipEntry(ENTRY_MANIFEST_JSON).apply {
+                            method = ZipEntry.DEFLATED
                         }
-                    }
-                    if (actualCopied != imgMeta.size) {
-                        throw IllegalStateException("اندازه فایل تصویر ${imgMeta.fileName} حین تهیه پشتیبان تغییر کرد.")
-                    }
-                    zos.closeEntry()
-                    writtenImages++
-                    if (totalUnique > 0 && (writtenImages % 20 == 0 || writtenImages == totalUnique)) {
-                        val pct = 45 + (writtenImages * 50 / totalUnique)
-                        onProgress(
-                            BackupProgress(
-                                "ذخیره تصاویر در فایل پشتیبان ($writtenImages از $totalUnique)...",
-                                pct,
-                                writtenImages,
-                                totalUnique
-                            )
-                        )
+                        zos.putNextEntry(manifestEntry)
+                        zos.write(manifestJsonBytes)
+                        zos.closeEntry()
+
+                        // backup.json (DEFLATED)
+                        currentCoroutineContext().ensureActive()
+                        val backupEntry = ZipEntry(ENTRY_BACKUP_JSON).apply {
+                            method = ZipEntry.DEFLATED
+                        }
+                        zos.putNextEntry(backupEntry)
+                        zos.write(backupJsonBytes)
+                        zos.closeEntry()
+
+                        // product_images/img_<sha256>.webp (STORED با CRC32 و اندازه دقیق)
+                        val totalUnique = uniqueImagesBySha.size
+                        var writtenImages = 0
+                        for ((_, pair) in uniqueImagesBySha) {
+                            currentCoroutineContext().ensureActive()
+                            val (sourceFile, imgMeta) = pair
+                            if (!sourceFile.exists() || !sourceFile.isFile) {
+                                throw IllegalStateException("فایل تصویر ${imgMeta.fileName} در میانه پشتیبان‌گیری در دسترس نیست.")
+                            }
+                            val imgEntry = ZipEntry(imgMeta.path).apply {
+                                method = ZipEntry.STORED
+                                size = imgMeta.size
+                                compressedSize = imgMeta.size
+                                crc = imgMeta.crc32
+                            }
+                            zos.putNextEntry(imgEntry)
+                            var actualCopied = 0L
+                            FileInputStream(sourceFile).use { fis ->
+                                while (true) {
+                                    val n = fis.read(streamBuf)
+                                    if (n <= 0) break
+                                    zos.write(streamBuf, 0, n)
+                                    actualCopied += n
+                                }
+                            }
+                            if (actualCopied != imgMeta.size) {
+                                throw IllegalStateException("اندازه فایل تصویر ${imgMeta.fileName} حین تهیه پشتیبان تغییر کرد.")
+                            }
+                            zos.closeEntry()
+                            writtenImages++
+                            if (totalUnique > 0 && (writtenImages % 20 == 0 || writtenImages == totalUnique)) {
+                                val pct = 45 + (writtenImages * 50 / totalUnique)
+                                onProgress(
+                                    BackupProgress(
+                                        "ذخیره تصاویر در فایل پشتیبان ($writtenImages از $totalUnique)...",
+                                        pct,
+                                        writtenImages,
+                                        totalUnique
+                                    )
+                                )
+                            }
+                        }
+                        zos.finish()
+                        bos.flush()
+                        runCatching { rawFos.fd.sync() }
                     }
                 }
-                zos.finish()
             }
 
             currentCoroutineContext().ensureActive()
-            if (finalFile.exists()) finalFile.delete()
-            if (!tempZipFile.renameTo(finalFile)) {
-                tempZipFile.copyTo(finalFile, overwrite = true)
-                tempZipFile.delete()
-            }
+            // جابه‌جایی اتمی واقعی بدون حذف زودهنگام فایل مقصد قبلی و بدون copyTo(overwrite = true)
+            ProductImageStorage.atomicMoveToDestination(
+                tempFile = tempZipFile,
+                destFile = finalFile,
+                expectedSha256 = null,
+                preserveExistingIfValid = false
+            )
 
             onProgress(BackupProgress("فایل پشتیبان جامع آماده شد.", 100, uniqueImagesBySha.size, uniqueImagesBySha.size))
             ExportResult(
@@ -710,8 +779,11 @@ object ZipBackupManager {
                 if (!actualSha.equals(imgMeta.sha256, ignoreCase = true)) {
                     throw IllegalArgumentException("کد صحت (SHA-256) تصویر «${imgMeta.fileName}» نامعتبر است؛ تصویر خراب یا دستکاری شده است.")
                 }
-                if (!ProductImageStorage.isValidImageFile(stagedFile)) {
-                    throw IllegalArgumentException("فایل تصویر «${imgMeta.fileName}» خراب یا غیرقابل خواندن است.")
+                val imgValidation = ProductImageStorage.validateImageFile(stagedFile)
+                if (!imgValidation.isValid) {
+                    throw IllegalArgumentException(
+                        "فایل تصویر «${imgMeta.fileName}» خراب یا نامعتبر است: ${imgValidation.reason ?: "ساختار تصویر قابل خواندن نیست."}"
+                    )
                 }
                 stagedImageMap[imgMeta.path] = stagedFile
                 if (manifest.images.isNotEmpty() && (idx % 25 == 0 || idx == manifest.images.lastIndex)) {
@@ -934,6 +1006,12 @@ object ZipBackupManager {
         )
         root.put("imagesCount", manifest.images.size)
         root.put("totalImagesBytes", manifest.images.sumOf { it.size })
+        if (manifest.missingImagesCount > 0 || manifest.missingImages.isNotEmpty()) {
+            root.put("missingImagesCount", manifest.missingImagesCount)
+            val missingArr = JSONArray()
+            manifest.missingImages.forEach { missingArr.put(it) }
+            root.put("missingImages", missingArr)
+        }
         val arr = JSONArray()
         for (img in manifest.images) {
             arr.put(
@@ -1015,6 +1093,17 @@ object ZipBackupManager {
             throw IllegalArgumentException("تعداد تصاویر اعلام‌شده در manifest ($declaredCount) با فهرست تصاویر (${images.size}) همخوانی ندارد.")
         }
 
+        val missingCount = obj.optInt("missingImagesCount", 0).coerceAtLeast(0)
+        val missingList = buildList {
+            val missingArr = obj.optJSONArray("missingImages")
+            if (missingArr != null) {
+                for (i in 0 until missingArr.length()) {
+                    val v = missingArr.optString(i, "").trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        }
+
         return BackupManifest(
             format = format,
             formatVersion = formatVersion,
@@ -1023,7 +1112,9 @@ object ZipBackupManager {
             timestamp = timestamp,
             backupJsonSize = backupJsonSize,
             backupJsonSha256 = backupJsonSha256,
-            images = images
+            images = images,
+            missingImagesCount = missingCount,
+            missingImages = missingList
         )
     }
 }

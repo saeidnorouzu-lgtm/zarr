@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.SettingsBackupRestore
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +54,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -127,14 +129,20 @@ fun UnifiedBackupRestoreModalDialog(
 
     var backupEstimate by remember { mutableStateOf<ZipBackupManager.BackupEstimate?>(null) }
     var isProcessing by remember { mutableStateOf(false) }
+    var isCancelling by remember { mutableStateOf(false) }
     var progressState by remember { mutableStateOf<ZipBackupManager.BackupProgress?>(null) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    var activeOperationKind by remember { mutableStateOf<String?>(null) }
+    var restorePhase by remember { mutableStateOf<GoldCalculatorViewModel.RestorePhase?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var pendingMissingImagesConfirm by remember { mutableStateOf<PendingMissingImagesExport?>(null) }
 
     // اطلاعات فایل انتخاب‌شده جهت بازیابی (ZIP جدید یا JSON قدیمی)
     var inspectedBackup by remember { mutableStateOf<ZipBackupManager.InspectedBackup?>(null) }
     var replaceExistingData by remember { mutableStateOf(false) } // پیش‌فرض: ادغام (Merge)
     var parseError by remember { mutableStateOf<String?>(null) }
+
+    val isBusy = isProcessing || isCancelling
 
     LaunchedEffect(allInventory.size, allInvoices.size, allCredits.size) {
         backupEstimate = runCatching { viewModel.estimateCurrentBackup() }.getOrNull()
@@ -144,7 +152,9 @@ fun UnifiedBackupRestoreModalDialog(
     DisposableEffect(Unit) {
         onDispose {
             activeJob?.cancel()
-            (inspectedBackup as? ZipBackupManager.InspectedBackup.ZipBackup)?.cleanupStaging()
+            if (activeOperationKind != "restore") {
+                (inspectedBackup as? ZipBackupManager.InspectedBackup.ZipBackup)?.cleanupStaging()
+            }
         }
     }
 
@@ -154,21 +164,43 @@ fun UnifiedBackupRestoreModalDialog(
     }
 
     fun cancelActiveOperation() {
-        activeJob?.cancel()
-        activeJob = null
-        isProcessing = false
-        progressState = null
-        statusMessage = "عملیات به‌صورت امن لغو شد و داده‌های فعلی بدون تغییر باقی ماندند."
+        val jobToCancel = activeJob ?: return
+        if (isCancelling) return
+        isCancelling = true
+        progressState = (progressState ?: ZipBackupManager.BackupProgress("", 0)).copy(
+            stage = "در حال لغو امن و انتظار برای توقف کامل عملیات..."
+        )
+        scope.launch {
+            val phaseSnapshot = restorePhase
+            val kindSnapshot = activeOperationKind
+            jobToCancel.cancel()
+            runCatching { jobToCancel.join() }
+            if (activeJob == jobToCancel) {
+                activeJob = null
+            }
+            isProcessing = false
+            isCancelling = false
+            progressState = null
+            restorePhase = null
+            activeOperationKind = null
+            if (statusMessage.isNullOrBlank()) {
+                statusMessage = when {
+                    kindSnapshot == "restore" && phaseSnapshot == GoldCalculatorViewModel.RestorePhase.AFTER_COMMIT ->
+                        "✅ بازیابی اصلی اطلاعات و تصاویر با موفقیت ثبت شد، اما عملیات جانبی پس از بازیابی لغو شد."
+                    kindSnapshot == "restore" ->
+                        "عملیات بازیابی پیش از ثبت نهایی لغو شد؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
+                    else ->
+                        "عملیات به‌صورت امن لغو شد و داده‌های فعلی بدون تغییر باقی ماندند."
+                }
+            }
+        }
     }
 
-    // Launcher برای ذخیره مستقیم فایل ZIP در حافظه (SAF CreateDocument)
-    val createDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/zip")
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        activeJob?.cancel()
+    fun runExportToUri(uri: android.net.Uri, allowIncompleteBackup: Boolean) {
+        if (isBusy) return
         statusMessage = null
         isProcessing = true
+        activeOperationKind = "export"
         progressState = ZipBackupManager.BackupProgress("در حال آماده‌سازی Snapshot پشتیبان...", 5)
 
         activeJob = scope.launch {
@@ -180,6 +212,7 @@ fun UnifiedBackupRestoreModalDialog(
                     return@launch
                 }
                 val result = viewModel.exportZipBackupToFile(
+                    allowIncompleteBackup = allowIncompleteBackup,
                     onProgress = { p ->
                         progressState = p.copy(percent = (p.percent * 85) / 100)
                     }
@@ -198,7 +231,10 @@ fun UnifiedBackupRestoreModalDialog(
                     val imgInfo = if (result.manifest.images.isNotEmpty()) {
                         " همراه با ${PersianFormatters.toPersianDigits(result.manifest.images.size.toString())} تصویر"
                     } else ""
-                    val msg = "فایل پشتیبان ZIP$imgInfo (${ZipBackupManager.formatBytesPersian(result.totalZipBytes)}) با موفقیت ذخیره شد."
+                    val missingInfo = if (result.missingLocalImagesCount > 0) {
+                        " (بکاپ ناقص: ${PersianFormatters.toPersianDigits(result.missingLocalImagesCount.toString())} تصویر گم‌شده)"
+                    } else ""
+                    val msg = "فایل پشتیبان ZIP$imgInfo$missingInfo (${ZipBackupManager.formatBytesPersian(result.totalZipBytes)}) با موفقیت ذخیره شد."
                     statusMessage = msg
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 } else {
@@ -207,6 +243,12 @@ fun UnifiedBackupRestoreModalDialog(
                 }
             } catch (_: CancellationException) {
                 statusMessage = "تهیه فایل پشتیبان به‌صورت امن لغو شد."
+            } catch (ex: ZipBackupManager.MissingBackupImagesException) {
+                pendingMissingImagesConfirm = PendingMissingImagesExport(
+                    isShare = false,
+                    destUri = uri,
+                    missingCount = ex.missingCount
+                )
             } catch (ex: Exception) {
                 val err = ex.localizedMessage ?: "خطا در تهیه فایل پشتیبان ZIP"
                 statusMessage = err
@@ -214,20 +256,75 @@ fun UnifiedBackupRestoreModalDialog(
             } finally {
                 runCatching { tempZipFile?.delete() }
                 isProcessing = false
+                isCancelling = false
                 progressState = null
+                activeOperationKind = null
                 activeJob = null
             }
         }
+    }
+
+    fun runShareExport(allowIncompleteBackup: Boolean) {
+        if (isBusy) return
+        statusMessage = null
+        isProcessing = true
+        activeOperationKind = "export"
+        progressState = ZipBackupManager.BackupProgress("در حال آماده‌سازی Snapshot پشتیبان...", 5)
+
+        activeJob = scope.launch {
+            try {
+                val dataBundle = viewModel.getAllDataForBackup()
+                if (!hasBackupableData(dataBundle)) {
+                    Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val result = viewModel.exportZipBackupToFile(
+                    allowIncompleteBackup = allowIncompleteBackup,
+                    onProgress = { p -> progressState = p }
+                )
+                ZipBackupManager.shareZipBackupFile(context, result.zipFile)
+                val missingInfo = if (result.missingLocalImagesCount > 0) {
+                    " (بکاپ ناقص: ${PersianFormatters.toPersianDigits(result.missingLocalImagesCount.toString())} تصویر گم‌شده)"
+                } else ""
+                statusMessage = "فایل پشتیبان ZIP$missingInfo (${ZipBackupManager.formatBytesPersian(result.totalZipBytes)}) آماده اشتراک‌گذاری شد."
+            } catch (_: CancellationException) {
+                statusMessage = "تهیه فایل پشتیبان لغو شد."
+            } catch (ex: ZipBackupManager.MissingBackupImagesException) {
+                pendingMissingImagesConfirm = PendingMissingImagesExport(
+                    isShare = true,
+                    destUri = null,
+                    missingCount = ex.missingCount
+                )
+            } catch (ex: Exception) {
+                val err = ex.localizedMessage ?: "خطا در تهیه فایل پشتیبان ZIP"
+                statusMessage = err
+                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+            } finally {
+                isProcessing = false
+                isCancelling = false
+                progressState = null
+                activeOperationKind = null
+                activeJob = null
+            }
+        }
+    }
+
+    // Launcher برای ذخیره مستقیم فایل ZIP در حافظه (SAF CreateDocument)
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri == null || isBusy) return@rememberLauncherForActivityResult
+        runExportToUri(uri = uri, allowIncompleteBackup = false)
     }
 
     // Launcher برای انتخاب و باز کردن فایل پشتیبان (ZIP یا JSON قدیمی)
     val openDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        activeJob?.cancel()
+        if (uri == null || isBusy) return@rememberLauncherForActivityResult
         clearPreviousInspected()
         isProcessing = true
+        activeOperationKind = "inspect"
         parseError = null
         statusMessage = null
         progressState = ZipBackupManager.BackupProgress("در حال خواندن و بررسی صحت فایل پشتیبان...", 10)
@@ -251,7 +348,9 @@ fun UnifiedBackupRestoreModalDialog(
                 statusMessage = "بررسی فایل پشتیبان لغو شد."
             } finally {
                 isProcessing = false
+                isCancelling = false
                 progressState = null
+                activeOperationKind = null
                 activeJob = null
             }
         }
@@ -259,15 +358,15 @@ fun UnifiedBackupRestoreModalDialog(
 
     Dialog(
         onDismissRequest = {
-            if (!isProcessing) {
+            if (!isBusy) {
                 clearPreviousInspected()
                 onDismiss()
             }
         },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
-            dismissOnBackPress = !isProcessing,
-            dismissOnClickOutside = !isProcessing
+            dismissOnBackPress = !isBusy,
+            dismissOnClickOutside = !isBusy
         )
     ) {
         Surface(
@@ -292,12 +391,12 @@ fun UnifiedBackupRestoreModalDialog(
                 ) {
                     IconButton(
                         onClick = {
-                            if (!isProcessing) {
+                            if (!isBusy) {
                                 clearPreviousInspected()
                                 onDismiss()
                             }
                         },
-                        enabled = !isProcessing,
+                        enabled = !isBusy,
                         modifier = Modifier
                             .size(36.dp)
                             .clip(CircleShape)
@@ -351,8 +450,8 @@ fun UnifiedBackupRestoreModalDialog(
                     modifier = Modifier.padding(vertical = 12.dp)
                 )
 
-                // کارت پیشرفت عملیات با دکمه لغو امن
-                if (isProcessing && progressState != null) {
+                // کارت پیشرفت عملیات با دکمه لغو امن و انتظار برای پایان واقعی
+                if (isBusy && progressState != null) {
                     val prog = progressState!!
                     Column(
                         modifier = Modifier
@@ -398,21 +497,30 @@ fun UnifiedBackupRestoreModalDialog(
                         ) {
                             OutlinedButton(
                                 onClick = { cancelActiveOperation() },
+                                enabled = !isCancelling,
                                 border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.7f)),
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier
                                     .height(36.dp)
                                     .testTag("backup_cancel_button")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Cancel,
-                                    contentDescription = "لغو عملیات",
-                                    tint = Color(0xFFEF4444),
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                if (isCancelling) {
+                                    CircularProgressIndicator(
+                                        color = Color(0xFFEF4444),
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Cancel,
+                                        contentDescription = "لغو عملیات",
+                                        tint = Color(0xFFEF4444),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                                 Spacer(modifier = Modifier.size(4.dp))
                                 Text(
-                                    text = "لغو امن عملیات",
+                                    text = if (isCancelling) "در حال توقف امن..." else "لغو امن عملیات",
                                     color = Color(0xFFEF4444),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
@@ -430,7 +538,7 @@ fun UnifiedBackupRestoreModalDialog(
                 }
 
                 // پیام وضعیت عملیات قبلی
-                if (!statusMessage.isNullOrBlank() && !isProcessing) {
+                if (!statusMessage.isNullOrBlank() && !isBusy) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -670,6 +778,31 @@ fun UnifiedBackupRestoreModalDialog(
                                     )
                                 }
 
+                                if (est.missingLocalImagesCount > 0) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xFFF59E0B).copy(alpha = 0.14f))
+                                            .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                            .padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.WarningAmber,
+                                            contentDescription = null,
+                                            tint = Color(0xFFF59E0B),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "هشدار: ${PersianFormatters.toPersianDigits(est.missingLocalImagesCount.toString())} تصویر ارجاع‌شده روی حافظه دستگاه یافت نشد. پیش از ساخت بکاپ ناقص از شما تأیید گرفته می‌شود.",
+                                            color = colors.textPrimary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+
                                 if (!est.hasEnoughSpace) {
                                     Row(
                                         modifier = Modifier
@@ -769,38 +902,8 @@ fun UnifiedBackupRestoreModalDialog(
                         ) {
                             // دکمه اشتراک‌گذاری و ارسال فایل پشتیبان ZIP
                             Button(
-                                onClick = {
-                                    activeJob?.cancel()
-                                    statusMessage = null
-                                    isProcessing = true
-                                    progressState = ZipBackupManager.BackupProgress("در حال آماده‌سازی Snapshot پشتیبان...", 5)
-
-                                    activeJob = scope.launch {
-                                        try {
-                                            val dataBundle = viewModel.getAllDataForBackup()
-                                            if (!hasBackupableData(dataBundle)) {
-                                                Toast.makeText(context, "اطلاعاتی برای پشتیبان‌گیری وجود ندارد", Toast.LENGTH_SHORT).show()
-                                                return@launch
-                                            }
-                                            val result = viewModel.exportZipBackupToFile(
-                                                onProgress = { p -> progressState = p }
-                                            )
-                                            ZipBackupManager.shareZipBackupFile(context, result.zipFile)
-                                            statusMessage = "فایل پشتیبان ZIP (${ZipBackupManager.formatBytesPersian(result.totalZipBytes)}) آماده اشتراک‌گذاری شد."
-                                        } catch (_: CancellationException) {
-                                            statusMessage = "تهیه فایل پشتیبان لغو شد."
-                                        } catch (ex: Exception) {
-                                            val err = ex.localizedMessage ?: "خطا در تهیه فایل پشتیبان ZIP"
-                                            statusMessage = err
-                                            Toast.makeText(context, err, Toast.LENGTH_LONG).show()
-                                        } finally {
-                                            isProcessing = false
-                                            progressState = null
-                                            activeJob = null
-                                        }
-                                    }
-                                },
-                                enabled = !isProcessing,
+                                onClick = { runShareExport(allowIncompleteBackup = false) },
+                                enabled = !isBusy,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
@@ -823,6 +926,7 @@ fun UnifiedBackupRestoreModalDialog(
                             // دکمه ذخیره مستقیم فایل ZIP در حافظه گوشی
                             Button(
                                 onClick = {
+                                    if (isBusy) return@Button
                                     scope.launch {
                                         val dataBundle = viewModel.getAllDataForBackup()
                                         if (!hasBackupableData(dataBundle)) {
@@ -835,7 +939,7 @@ fun UnifiedBackupRestoreModalDialog(
                                         createDocumentLauncher.launch(defaultFileName)
                                     }
                                 },
-                                enabled = !isProcessing,
+                                enabled = !isBusy,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
@@ -916,7 +1020,7 @@ fun UnifiedBackupRestoreModalDialog(
                                     )
                                 )
                             },
-                            enabled = !isProcessing,
+                            enabled = !isBusy,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
@@ -1119,13 +1223,13 @@ fun UnifiedBackupRestoreModalDialog(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
-                                            .clickable(enabled = !isProcessing) { replaceExistingData = false }
+                                            .clickable(enabled = !isBusy) { replaceExistingData = false }
                                             .padding(vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         RadioButton(
                                             selected = !replaceExistingData,
-                                            onClick = { if (!isProcessing) replaceExistingData = false },
+                                            onClick = { if (!isBusy) replaceExistingData = false },
                                             colors = RadioButtonDefaults.colors(selectedColor = GoldPrimary)
                                         )
                                         Column {
@@ -1147,13 +1251,13 @@ fun UnifiedBackupRestoreModalDialog(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
-                                            .clickable(enabled = !isProcessing) { replaceExistingData = true }
+                                            .clickable(enabled = !isBusy) { replaceExistingData = true }
                                             .padding(vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         RadioButton(
                                             selected = replaceExistingData,
-                                            onClick = { if (!isProcessing) replaceExistingData = true },
+                                            onClick = { if (!isBusy) replaceExistingData = true },
                                             colors = RadioButtonDefaults.colors(selectedColor = Color(0xFFEF4444))
                                         )
                                         Column {
@@ -1177,23 +1281,33 @@ fun UnifiedBackupRestoreModalDialog(
                                 // دکمه قطعی بازیابی
                                 Button(
                                     onClick = {
+                                        if (isBusy) return@Button
+                                        statusMessage = null
                                         isProcessing = true
+                                        activeOperationKind = "restore"
+                                        restorePhase = GoldCalculatorViewModel.RestorePhase.BEFORE_COMMIT
                                         progressState = ZipBackupManager.BackupProgress("در حال آغاز بازیابی ایمن اطلاعات...", 5)
                                         activeJob = viewModel.restoreBackup(
                                             payload = payload,
                                             replaceExisting = replaceExistingData,
                                             stagedZipBackup = zipInspect,
-                                            onProgress = { p -> progressState = p }
+                                            onProgress = { p -> progressState = p },
+                                            onPhaseChange = { phase -> restorePhase = phase }
                                         ) { success, msg ->
+                                            statusMessage = msg
                                             isProcessing = false
+                                            isCancelling = false
                                             progressState = null
+                                            restorePhase = null
+                                            activeOperationKind = null
                                             activeJob = null
                                             if (success) {
                                                 inspectedBackup = null
                                                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                                onDismiss()
+                                                if (!msg.contains("لغو شد")) {
+                                                    onDismiss()
+                                                }
                                             } else {
-                                                statusMessage = msg
                                                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                             }
                                         }
@@ -1207,9 +1321,9 @@ fun UnifiedBackupRestoreModalDialog(
                                         containerColor = if (replaceExistingData) Color(0xFFDC2626) else Color(0xFF059669),
                                         contentColor = Color.White
                                     ),
-                                    enabled = !isProcessing
+                                    enabled = !isBusy
                                 ) {
-                                    if (isProcessing) {
+                                    if (isBusy) {
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(20.dp),
                                             color = Color.White,
@@ -1260,4 +1374,67 @@ fun UnifiedBackupRestoreModalDialog(
             }
         }
     }
+
+    pendingMissingImagesConfirm?.let { pending ->
+        AlertDialog(
+            onDismissRequest = {
+                pendingMissingImagesConfirm = null
+                statusMessage = "تهیه فایل پشتیبان به دلیل نبود ${PersianFormatters.toPersianDigits(pending.missingCount.toString())} تصویر متوقف شد."
+            },
+            containerColor = colors.cardElevated,
+            title = {
+                Text(
+                    text = "هشدار: تصاویر گم‌شده یا خراب",
+                    color = Color(0xFFF59E0B),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "تعداد ${PersianFormatters.toPersianDigits(pending.missingCount.toString())} تصویر ارجاع‌شده در انبار یا فاکتورها روی حافظه دستگاه یافت نشد یا خراب است.\n\nاگر ادامه دهید، فایل پشتیبان به‌صورت «بکاپ ناقص» (بدون این تصاویر و با ثبت فهرست تصاویر گم‌شده در manifest) تهیه می‌شود و داده‌های زنده برنامه دست‌نخورده باقی می‌مانند.",
+                    color = colors.textPrimary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 20.sp
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingMissingImagesConfirm = null
+                        statusMessage = "تهیه فایل پشتیبان به دلیل نبود ${PersianFormatters.toPersianDigits(pending.missingCount.toString())} تصویر متوقف شد."
+                    },
+                    modifier = Modifier.testTag("backup_missing_images_stop_button")
+                ) {
+                    Text("توقف عملیات", color = colors.textSecondary, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val action = pending
+                        pendingMissingImagesConfirm = null
+                        if (action.isShare) {
+                            runShareExport(allowIncompleteBackup = true)
+                        } else if (action.destUri != null) {
+                            runExportToUri(uri = action.destUri, allowIncompleteBackup = true)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFF59E0B),
+                        contentColor = Color.Black
+                    ),
+                    modifier = Modifier.testTag("backup_missing_images_continue_button")
+                ) {
+                    Text("ادامه و تهیه بکاپ ناقص", fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
 }
+
+private data class PendingMissingImagesExport(
+    val isShare: Boolean,
+    val destUri: android.net.Uri?,
+    val missingCount: Int
+)

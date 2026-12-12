@@ -3955,6 +3955,17 @@ private fun AddGoldItemDialog(
     var barcodeInput by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
     var imageUri by remember { mutableStateOf("") }
+    val unsavedAddImageToken = remember { "form_add_gold_${java.util.UUID.randomUUID()}" }
+    androidx.compose.runtime.DisposableEffect(imageUri) {
+        if (imageUri.isNotBlank()) {
+            com.example.data.util.ProductImageStorage.protectImages(unsavedAddImageToken, listOf(imageUri))
+        } else {
+            com.example.data.util.ProductImageStorage.unprotectImages(unsavedAddImageToken)
+        }
+        onDispose {
+            com.example.data.util.ProductImageStorage.unprotectImages(unsavedAddImageToken)
+        }
+    }
     var manufacturers by remember { mutableStateOf(listOf("تهران", "اصفهان", "یزد", "تبریز", "مشهد", "کارگاه تابان", "طلاسازی آریا", "متفرقه")) }
     var selectedManufacturer by remember { mutableStateOf("") }
     var showManageManufacturersDialog by remember { mutableStateOf(false) }
@@ -3992,7 +4003,11 @@ private fun AddGoldItemDialog(
         if (success && capturedUri != null) {
             isCompressingImage = true
             imageScope.launch {
-                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(context, capturedUri)
+                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(
+                    context = context,
+                    sourceUri = capturedUri,
+                    protectToken = unsavedAddImageToken
+                )
                 if (savedInternalUri != null) {
                     imageUri = savedInternalUri
                 }
@@ -4007,7 +4022,11 @@ private fun AddGoldItemDialog(
         if (uri != null) {
             isCompressingImage = true
             imageScope.launch {
-                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(context, uri)
+                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(
+                    context = context,
+                    sourceUri = uri,
+                    protectToken = unsavedAddImageToken
+                )
                 if (savedInternalUri != null) {
                     imageUri = savedInternalUri
                 }
@@ -7120,6 +7139,17 @@ private fun OldEditDialogUnused(
     var barcodeInput by remember { mutableStateOf(item.barcode) }
     var notes by remember { mutableStateOf(item.notes) }
     var imageUri by remember { mutableStateOf(item.imageUri) }
+    val unsavedEditImageToken = remember { "form_edit_gold_${java.util.UUID.randomUUID()}" }
+    androidx.compose.runtime.DisposableEffect(imageUri) {
+        if (imageUri.isNotBlank()) {
+            com.example.data.util.ProductImageStorage.protectImages(unsavedEditImageToken, listOf(imageUri))
+        } else {
+            com.example.data.util.ProductImageStorage.unprotectImages(unsavedEditImageToken)
+        }
+        onDispose {
+            com.example.data.util.ProductImageStorage.unprotectImages(unsavedEditImageToken)
+        }
+    }
 
     val caratFocusRequester = remember { FocusRequester() }
     val quantityFocusRequester = remember { FocusRequester() }
@@ -7146,7 +7176,11 @@ private fun OldEditDialogUnused(
         if (success && capturedUri != null) {
             isCompressingImage = true
             imageScope.launch {
-                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(context, capturedUri)
+                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(
+                    context = context,
+                    sourceUri = capturedUri,
+                    protectToken = unsavedEditImageToken
+                )
                 if (savedInternalUri != null) {
                     imageUri = savedInternalUri
                 }
@@ -7161,7 +7195,11 @@ private fun OldEditDialogUnused(
         if (uri != null) {
             isCompressingImage = true
             imageScope.launch {
-                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(context, uri)
+                val savedInternalUri = com.example.data.util.ImageCompressorUtil.compressAndSaveImageAsync(
+                    context = context,
+                    sourceUri = uri,
+                    protectToken = unsavedEditImageToken
+                )
                 if (savedInternalUri != null) {
                     imageUri = savedInternalUri
                 }

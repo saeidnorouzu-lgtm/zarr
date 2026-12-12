@@ -10,15 +10,22 @@ import com.example.data.db.CustomerCreditEntity
 import com.example.data.db.GoldItemEntity
 import com.example.data.db.SalesInvoiceEntity
 import com.example.data.model.InvoiceGoldItem
+import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.CRC32
 
 /**
@@ -41,16 +48,27 @@ object ProductImageStorage {
     const val THUMB_WEBP_QUALITY = 75
 
     const val MAX_SINGLE_IMAGE_BYTES = 25L * 1024L * 1024L
+    const val MAX_IMPORT_IMAGE_DIMENSION = 4096
+    const val MAX_IMPORT_IMAGE_PIXELS = 16_777_216L // 16 مگاپیکسل (4096x4096)
+    private const val VALIDATION_DECODE_MAX_SIDE = 512
 
     private val SAFE_IMAGE_FILENAME_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]*\\.(webp|png|jpg|jpeg)$", RegexOption.IGNORE_CASE)
     private val CONTENT_ADDRESSED_FILENAME_REGEX = Regex("^img_[0-9a-f]{64}\\.webp$")
 
+    // هماهنگی سراسری میان پاک‌سازی تصاویر، ثبت ارجاعات و بازیابی (ترتیب قفل: financialMutex -> imageCoordinationMutex -> fileMutationLock)
+    val imageCoordinationMutex = Mutex()
+
     // قفل ارجاعات فعال برای محافظت از تصاویر در حین تهیه هم‌زمان فایل پشتیبان
     private val activeBackupPinnedRefs = ConcurrentHashMap<String, Set<String>>()
-    // ردیابی پوشه‌های Staging و عملیات بازیابی فعال در فرآیند جاری (جلوگیری از حذف توسط Recovery هم‌زمان)
+    // محافظت موقت از تصاویر فرم‌های ذخیره‌نشده، تصاویر در حال ثبت و تصاویر منتقل‌شده پیش از Commit بازیابی
+    private val activeProtectedImageRefs = ConcurrentHashMap<String, Set<String>>()
+    // ردیابی پوشه‌های Staging و اسلات یکتای بازیابی فعال در فرآیند جاری (جلوگیری از Restore هم‌زمان و تداخل Recovery)
     private val activeStagingDirNames = ConcurrentHashMap.newKeySet<String>()
-    private val activeRestoreOperationIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeRestoreSlot = AtomicReference<String?>(null)
     private val fileMutationLock = Any()
+
+    @VisibleForTesting
+    internal var atomicMoveOverrideForTest: ((File, File) -> Boolean)? = null
 
     fun registerActiveStagingDir(dir: File) {
         activeStagingDirNames.add(dir.name)
@@ -60,12 +78,26 @@ object ProductImageStorage {
         activeStagingDirNames.remove(dir.name)
     }
 
-    fun registerActiveRestoreOperation(operationId: String) {
-        activeRestoreOperationIds.add(operationId)
+    fun tryAcquireRestoreSlot(operationId: String): Boolean =
+        activeRestoreSlot.compareAndSet(null, operationId)
+
+    fun releaseRestoreSlot(operationId: String) {
+        activeRestoreSlot.compareAndSet(operationId, null)
     }
 
-    fun unregisterActiveRestoreOperation(operationId: String) {
-        activeRestoreOperationIds.remove(operationId)
+    fun isRestoreInProgress(): Boolean = activeRestoreSlot.get() != null
+
+    fun protectImages(token: String, rawRefs: Collection<String>) {
+        val normalized = rawRefs.mapNotNull { normalizeToCanonicalRef(it) }.toSet()
+        if (normalized.isEmpty()) {
+            activeProtectedImageRefs.remove(token)
+        } else {
+            activeProtectedImageRefs[token] = normalized
+        }
+    }
+
+    fun unprotectImages(token: String) {
+        activeProtectedImageRefs.remove(token)
     }
 
     fun getImagesDir(context: Context): File =
@@ -233,11 +265,14 @@ object ProductImageStorage {
                                 return null
                             }
                             out.flush()
+                            runCatching { out.fd.sync() }
                         }
-                        if (!tempFile.renameTo(targetThumbFile)) {
-                            tempFile.copyTo(targetThumbFile, overwrite = true)
-                            tempFile.delete()
-                        }
+                        atomicMoveToDestination(
+                            tempFile = tempFile,
+                            destFile = targetThumbFile,
+                            expectedSha256 = null,
+                            preserveExistingIfValid = false
+                        )
                         if (targetThumbFile.exists() && targetThumbFile.length() > 0L) targetThumbFile else null
                     } catch (e: Exception) {
                         tempFile.delete()
@@ -284,7 +319,8 @@ object ProductImageStorage {
     fun saveWebpBytesContentAddressed(
         context: Context,
         webpBytes: ByteArray,
-        createThumbnail: Boolean = true
+        createThumbnail: Boolean = true,
+        protectToken: String? = null
     ): String {
         require(webpBytes.isNotEmpty() && webpBytes.size <= MAX_SINGLE_IMAGE_BYTES) {
             "حجم فایل تصویر نامعتبر است."
@@ -294,6 +330,10 @@ object ProductImageStorage {
         val canonicalRef = "$IMAGES_DIR_NAME/$fileName"
 
         synchronized(fileMutationLock) {
+            // ثبت محافظت موقت به صورت اتمی پیش از قابل مشاهده شدن فایل روی دیسک (حذف کامل پنجره Race)
+            if (!protectToken.isNullOrBlank()) {
+                protectImages(protectToken, listOf(canonicalRef))
+            }
             val dir = getImagesDir(context)
             val destFile = File(dir, fileName)
             val alreadyValid = destFile.exists() &&
@@ -307,11 +347,14 @@ object ProductImageStorage {
                     FileOutputStream(tmp).use { fos ->
                         fos.write(webpBytes)
                         fos.flush()
+                        runCatching { fos.fd.sync() }
                     }
-                    if (!tmp.renameTo(destFile)) {
-                        tmp.copyTo(destFile, overwrite = true)
-                        tmp.delete()
-                    }
+                    atomicMoveToDestination(
+                        tempFile = tmp,
+                        destFile = destFile,
+                        expectedSha256 = sha256,
+                        preserveExistingIfValid = true
+                    )
                 } catch (e: Exception) {
                     tmp.delete()
                     throw e
@@ -326,7 +369,8 @@ object ProductImageStorage {
     }
 
     /**
-     * ذخیره یک فایل تصویر معتبر موجود (مثلاً از staging) به‌صورت Content-Addressed.
+     * ذخیره یک فایل تصویر معتبر موجود (مثلاً از staging) به‌صورت Content-Addressed و کاملاً اتمی.
+     * در صورت شکست انتقال اتمی، فایل قبلی مقصد دست‌نخورده باقی می‌ماند و فایل موقت پاک می‌شود.
      * بازگشتی: (canonicalRef, wasNewlyCreated)
      */
     fun commitStagedImageFile(
@@ -360,12 +404,15 @@ object ProductImageStorage {
                     FileOutputStream(tmp).use { output ->
                         input.copyTo(output, bufferSize = 16 * 1024)
                         output.flush()
+                        runCatching { output.fd.sync() }
                     }
                 }
-                if (!tmp.renameTo(destFile)) {
-                    tmp.copyTo(destFile, overwrite = true)
-                    tmp.delete()
-                }
+                atomicMoveToDestination(
+                    tempFile = tmp,
+                    destFile = destFile,
+                    expectedSha256 = cleanSha,
+                    preserveExistingIfValid = true
+                )
             } catch (e: Exception) {
                 tmp.delete()
                 throw e
@@ -375,35 +422,243 @@ object ProductImageStorage {
     }
 
     /**
-     * اعتبارسنجی سلامت فایل تصویر (اندازه معتبر، هدر WebP/تصویر سالم و قابلیت دکود ابعاد)
+     * انتقال اتمی فایل موقت به مسیر مقصد در همان فایل‌سیستم بدون بازنویسی مستقیم فایل معتبر:
+     * - هرگز از copyTo(overwrite = true) استفاده نمی‌کند.
+     * - روی API 26+ از Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING) و روی API 24-25 از renameTo هم‌فایل‌سیستم استفاده می‌کند.
+     * - پس از انتقال، در صورت ارائه expectedSha256، صحت کامل فایل نهایی را بررسی می‌کند.
      */
-    fun isValidImageFile(file: File): Boolean {
-        if (!file.exists() || !file.isFile) return false
-        val len = file.length()
-        if (len < 12L || len > MAX_SINGLE_IMAGE_BYTES) return false
+    internal fun atomicMoveToDestination(
+        tempFile: File,
+        destFile: File,
+        expectedSha256: String? = null,
+        preserveExistingIfValid: Boolean = true
+    ) {
+        val tempParent = tempFile.parentFile?.canonicalFile
+        val destParent = destFile.parentFile?.canonicalFile
+        if (tempParent == null || destParent == null || tempParent != destParent) {
+            tempFile.delete()
+            throw IOException("فایل موقت باید در همان پوشه/فایل‌سیستم فایل مقصد قرار داشته باشد.")
+        }
 
-        // بررسی هدر معتبر فایل (WebP / PNG / JPEG)
-        val header = ByteArray(12)
-        val read = try {
+        if (preserveExistingIfValid && expectedSha256 != null &&
+            destFile.exists() && destFile.isFile &&
+            computeSha256(destFile).equals(expectedSha256, ignoreCase = true)
+        ) {
+            tempFile.delete()
+            return
+        }
+
+        val overrideHook = atomicMoveOverrideForTest
+        val moved = if (overrideHook != null) {
+            overrideHook.invoke(tempFile, destFile)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                Files.move(
+                    tempFile.toPath(),
+                    destFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+                true
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            tempFile.renameTo(destFile)
+        }
+
+        if (!moved) {
+            tempFile.delete()
+            throw IOException("انتقال اتمی فایل «${destFile.name}» به مقصد با شکست مواجه شد.")
+        }
+
+        if (expectedSha256 != null) {
+            if (!destFile.exists() || !destFile.isFile || !computeSha256(destFile).equals(expectedSha256, ignoreCase = true)) {
+                throw IOException("صحت SHA-256 فایل نهایی «${destFile.name}» پس از انتقال اتمی تأیید نشد.")
+            }
+        }
+    }
+
+    data class ImageValidationResult(
+        val isValid: Boolean,
+        val reason: String? = null,
+        val width: Int = 0,
+        val height: Int = 0
+    )
+
+    /**
+     * اعتبارسنجی کامل سلامت فایل تصویر:
+     * ۱) بررسی حجم مجاز و ساختار واقعی کانتینر (WebP RIFF کامل / PNG با IEND / JPEG با EOI) برای کشف فایل‌های ناقص.
+     * ۲) بررسی ابعاد و سقف مجاز پیکسل‌ها (حداکثر ۴۰۹۶ پیکسل در هر ضلع و ۱۶ مگاپیکسل کل) برای جلوگیری از Pixel Bomb.
+     * ۳) Decode کامل و کنترل‌شده در محدوده حافظه ایمن (inSampleSize تا حداکثر ۵۱۲px) و recycle فوری Bitmap.
+     */
+    fun validateImageFile(file: File): ImageValidationResult {
+        if (!file.exists() || !file.isFile) {
+            return ImageValidationResult(false, "فایل تصویر وجود ندارد.")
+        }
+        val len = file.length()
+        if (len < 12L || len > MAX_SINGLE_IMAGE_BYTES) {
+            return ImageValidationResult(false, "حجم فایل تصویر خارج از محدوده مجاز است.")
+        }
+
+        val header = ByteArray(20)
+        val headerRead = try {
             FileInputStream(file).use { it.read(header) }
         } catch (_: Exception) {
-            return false
+            return ImageValidationResult(false, "امکان خواندن هدر تصویر وجود ندارد.")
         }
-        if (read < 12) return false
+        if (headerRead < 12) {
+            return ImageValidationResult(false, "فایل تصویر ناقص است.")
+        }
 
         val isWebp = header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
             header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
             header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte() &&
             header[10] == 'B'.code.toByte() && header[11] == 'P'.code.toByte()
         val isPng = header[0] == 0x89.toByte() && header[1] == 0x50.toByte() &&
-            header[2] == 0x4E.toByte() && header[3] == 0x47.toByte()
+            header[2] == 0x4E.toByte() && header[3] == 0x47.toByte() &&
+            header[4] == 0x0D.toByte() && header[5] == 0x0A.toByte() &&
+            header[6] == 0x1A.toByte() && header[7] == 0x0A.toByte()
         val isJpeg = header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()
-        if (!isWebp && !isPng && !isJpeg) return false
 
+        if (!isWebp && !isPng && !isJpeg) {
+            return ImageValidationResult(false, "فرمت فایل تصویر معتبر نیست (فقط WebP/PNG/JPEG مجاز است).")
+        }
+
+        // بررسی ساختار واقعی و کامل بودن فایل برای کشف تصاویر بریده‌شده (Truncated) با هدر ظاهراً سالم
+        when {
+            isWebp -> {
+                if (headerRead < 20) {
+                    return ImageValidationResult(false, "هدر ساختار WebP ناقص است.")
+                }
+                val riffSize = ((header[4].toLong() and 0xFFL)) or
+                    ((header[5].toLong() and 0xFFL) shl 8) or
+                    ((header[6].toLong() and 0xFFL) shl 16) or
+                    ((header[7].toLong() and 0xFFL) shl 24)
+                val chunkTag = String(header, 12, 4, Charsets.US_ASCII)
+                val validChunk = chunkTag == "VP8 " || chunkTag == "VP8L" || chunkTag == "VP8X"
+                if (!validChunk || riffSize < 12L || len < riffSize + 8L) {
+                    return ImageValidationResult(false, "ساختار داخلی فایل WebP ناقص یا بریده شده است.")
+                }
+                val chunkSize = ((header[16].toLong() and 0xFFL)) or
+                    ((header[17].toLong() and 0xFFL) shl 8) or
+                    ((header[18].toLong() and 0xFFL) shl 16) or
+                    ((header[19].toLong() and 0xFFL) shl 24)
+                if (chunkSize <= 0L || 20L + chunkSize > len) {
+                    return ImageValidationResult(false, "داده تصویر WebP ناقص است.")
+                }
+            }
+            isPng -> {
+                if (len < 33L || !hasPngIendTrailer(file, len)) {
+                    return ImageValidationResult(false, "ساختار فایل PNG ناقص است (پایان‌بندی IEND یافت نشد).")
+                }
+            }
+            isJpeg -> {
+                if (len < 20L || !hasJpegEoiTrailer(file, len)) {
+                    return ImageValidationResult(false, "ساختار فایل JPEG ناقص است (پایان‌بندی EOI یافت نشد).")
+                }
+            }
+        }
+
+        // بررسی ابعاد و سقف تعداد پیکسل‌ها پیش از Decode واقعی
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        try {
+            BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+        } catch (_: Exception) {
+            return ImageValidationResult(false, "خطا در خواندن ابعاد تصویر.")
+        }
+
+        val width = boundsOpts.outWidth
+        val height = boundsOpts.outHeight
+        if (width <= 0 || height <= 0) {
+            return ImageValidationResult(false, "ابعاد تصویر نامعتبر یا غیرقابل خواندن است.")
+        }
+        if (width > MAX_IMPORT_IMAGE_DIMENSION || height > MAX_IMPORT_IMAGE_DIMENSION) {
+            return ImageValidationResult(
+                false,
+                "ابعاد تصویر (${width}×${height}) از حداکثر مجاز (${MAX_IMPORT_IMAGE_DIMENSION} پیکسل) بیشتر است."
+            )
+        }
+        val totalPixels = width.toLong() * height.toLong()
+        if (totalPixels > MAX_IMPORT_IMAGE_PIXELS) {
+            return ImageValidationResult(false, "تعداد پیکسل‌های تصویر از سقف ایمن حافظه فراتر رفته است.")
+        }
+        val mime = boundsOpts.outMimeType?.lowercase()
+        if (mime != null && mime != "image/webp" && mime != "image/png" && mime != "image/jpeg") {
+            return ImageValidationResult(false, "نوع MIME تصویر ($mime) مجاز نیست.")
+        }
+
+        // Decode کامل و کنترل‌شده در محدوده حافظه ایمن (حداکثر ۵۱۲px در هر ضلع)
+        var sampleSize = 1
+        while ((width / (sampleSize * 2)) >= VALIDATION_DECODE_MAX_SIDE ||
+            (height / (sampleSize * 2)) >= VALIDATION_DECODE_MAX_SIDE
+        ) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
         return try {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(file.absolutePath, opts)
-            opts.outWidth > 0 && opts.outHeight > 0
+            val bitmap = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+                ?: return ImageValidationResult(false, "محتوای تصویر خراب یا غیرقابل Decode است.")
+            try {
+                if (bitmap.width <= 0 || bitmap.height <= 0) {
+                    ImageValidationResult(false, "بیت‌مپ استخراج‌شده از تصویر نامعتبر است.")
+                } else {
+                    ImageValidationResult(true, null, width, height)
+                }
+            } finally {
+                bitmap.recycle()
+            }
+        } catch (_: OutOfMemoryError) {
+            ImageValidationResult(false, "تصویر بیش از حد سنگین است و در حافظه ایمن قابل پردازش نیست.")
+        } catch (_: Exception) {
+            ImageValidationResult(false, "خطا در Decode کامل محتوای تصویر.")
+        }
+    }
+
+    fun isValidImageFile(file: File): Boolean = validateImageFile(file).isValid
+
+    private fun hasPngIendTrailer(file: File, len: Long): Boolean {
+        val tailLen = minOf(len, 64L).toInt()
+        val tail = ByteArray(tailLen)
+        return try {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(len - tailLen)
+                raf.readFully(tail)
+            }
+            // الگوی استاندارد پایان‌بندی PNG: طول 0 (00 00 00 00) + IEND (49 45 4E 44) + CRC (4 بایت)
+            for (i in 0..(tail.size - 12)) {
+                if (tail[i] == 0.toByte() && tail[i + 1] == 0.toByte() &&
+                    tail[i + 2] == 0.toByte() && tail[i + 3] == 0.toByte() &&
+                    tail[i + 4] == 'I'.code.toByte() && tail[i + 5] == 'E'.code.toByte() &&
+                    tail[i + 6] == 'N'.code.toByte() && tail[i + 7] == 'D'.code.toByte()
+                ) {
+                    return true
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun hasJpegEoiTrailer(file: File, len: Long): Boolean {
+        val tailLen = minOf(len, 64L).toInt()
+        val tail = ByteArray(tailLen)
+        return try {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(len - tailLen)
+                raf.readFully(tail)
+            }
+            for (i in (tail.size - 2) downTo 0) {
+                if (tail[i] == 0xFF.toByte() && tail[i + 1] == 0xD9.toByte()) {
+                    return true
+                }
+            }
+            false
         } catch (_: Exception) {
             false
         }
@@ -608,86 +863,114 @@ object ProductImageStorage {
         return pinned
     }
 
+    fun getAllProtectedImageRefs(): Set<String> {
+        val protectedSet = HashSet<String>()
+        for (set in activeBackupPinnedRefs.values) {
+            protectedSet.addAll(set)
+        }
+        for (set in activeProtectedImageRefs.values) {
+            protectedSet.addAll(set)
+        }
+        return protectedSet
+    }
+
     /**
      * حذف امن یک یا چند تصویر صرفاً در صورتی که هیچ ارجاعی در انبار، فاکتورها، مرجوعی‌ها،
-     * اعتبارات و بکاپ‌های در حال اجرا نداشته باشند.
+     * اعتبارات، فرم‌های ذخیره‌نشده، Restore در حال انتقال و بکاپ‌های فعال نداشته باشند.
+     * خواندن دیتابیس و حذف فایل به‌صورت هماهنگ زیر dbLock (در صورت ارسال) و imageCoordinationMutex انجام می‌شود
+     * تا بین خواندن دیتابیس و حذف فایل هیچ Race Condition رخ ندهد.
      */
     suspend fun deleteImagesIfUnreferenced(
         context: Context,
         db: AppDatabase,
-        candidateRefs: Collection<String>
+        candidateRefs: Collection<String>,
+        dbLock: Mutex? = null
     ): Int = withContext(Dispatchers.IO) {
         val normalizedCandidates = candidateRefs.mapNotNull { normalizeToCanonicalRef(it) }.distinct()
         if (normalizedCandidates.isEmpty()) return@withContext 0
 
-        val liveRefs = collectAllReferencedImageRefs(
-            inventory = db.inventoryDao().getAllInventoryList(),
-            invoices = db.salesInvoiceDao().getAllInvoicesList(),
-            customerCredits = db.customerCreditDao().getAllCreditsList()
-        )
-        val protectedRefs = liveRefs + getAllPinnedBackupRefs()
-
-        var deletedCount = 0
-        synchronized(fileMutationLock) {
-            val recheckedPinned = getAllPinnedBackupRefs()
-            val finalProtected = protectedRefs + recheckedPinned
-            for (ref in normalizedCandidates) {
-                if (ref !in finalProtected) {
-                    if (deleteImageAndThumbFilesLocked(context, ref)) {
-                        deletedCount++
-                    }
-                }
-            }
-        }
-        deletedCount
-    }
-
-    /**
-     * پاک‌سازی فایل‌های تصویر بدون ارجاع در پوشه `product_images` و Thumbnailهای یتیم
-     */
-    suspend fun sweepUnreferencedImages(
-        context: Context,
-        db: AppDatabase,
-        extraProtectedRefs: Set<String> = emptySet()
-    ): Int = withContext(Dispatchers.IO) {
-        val liveRefs = collectAllReferencedImageRefs(
-            inventory = db.inventoryDao().getAllInventoryList(),
-            invoices = db.salesInvoiceDao().getAllInvoicesList(),
-            customerCredits = db.customerCreditDao().getAllCreditsList()
-        )
-        val protectedRefs = liveRefs + getAllPinnedBackupRefs() + extraProtectedRefs
-        var deletedCount = 0
-        synchronized(fileMutationLock) {
-            val allProtected = protectedRefs + getAllPinnedBackupRefs()
-            val imagesDir = getImagesDir(context)
-            imagesDir.listFiles()?.forEach { f ->
-                if (f.isFile) {
-                    if (f.name.endsWith(".tmp")) {
-                        f.delete()
-                    } else if (isSafeFileName(f.name)) {
-                        val ref = "$IMAGES_DIR_NAME/${f.name}"
-                        if (ref !in allProtected) {
-                            if (deleteImageAndThumbFilesLocked(context, ref)) {
-                                deletedCount++
-                            }
+        suspend fun runLocked(): Int = imageCoordinationMutex.withLock {
+            val liveRefs = collectAllReferencedImageRefs(
+                inventory = db.inventoryDao().getAllInventoryList(),
+                invoices = db.salesInvoiceDao().getAllInvoicesList(),
+                customerCredits = db.customerCreditDao().getAllCreditsList()
+            )
+            var deletedCount = 0
+            synchronized(fileMutationLock) {
+                val finalProtected = liveRefs + getAllProtectedImageRefs()
+                for (ref in normalizedCandidates) {
+                    if (ref !in finalProtected) {
+                        if (deleteImageAndThumbFilesLocked(context, ref)) {
+                            deletedCount++
                         }
                     }
                 }
             }
-            // پاک‌سازی تامبنیل‌های بدون فایل اصلی
-            val thumbsDir = getThumbsDir(context)
-            val existingOriginalThumbNames = imagesDir.listFiles()
-                ?.filter { it.isFile && isSafeFileName(it.name) }
-                ?.map { thumbnailFileNameFor(it.name) }
-                ?.toSet()
-                ?: emptySet()
-            thumbsDir.listFiles()?.forEach { tf ->
-                if (tf.isFile && (tf.name.endsWith(".tmp") || tf.name !in existingOriginalThumbNames)) {
-                    tf.delete()
+            deletedCount
+        }
+
+        if (dbLock != null) {
+            dbLock.withLock { runLocked() }
+        } else {
+            runLocked()
+        }
+    }
+
+    /**
+     * پاک‌سازی هماهنگ فایل‌های تصویر بدون ارجاع در پوشه `product_images` و Thumbnailهای یتیم
+     * با رعایت کامل قفل دیتابیس، محافظت موقت فرم‌ها/بازیابی و پین‌های بکاپ.
+     */
+    suspend fun sweepUnreferencedImages(
+        context: Context,
+        db: AppDatabase,
+        extraProtectedRefs: Set<String> = emptySet(),
+        dbLock: Mutex? = null
+    ): Int = withContext(Dispatchers.IO) {
+        suspend fun runLocked(): Int = imageCoordinationMutex.withLock {
+            val liveRefs = collectAllReferencedImageRefs(
+                inventory = db.inventoryDao().getAllInventoryList(),
+                invoices = db.salesInvoiceDao().getAllInvoicesList(),
+                customerCredits = db.customerCreditDao().getAllCreditsList()
+            )
+            var deletedCount = 0
+            synchronized(fileMutationLock) {
+                val allProtected = liveRefs + getAllProtectedImageRefs() + extraProtectedRefs
+                val imagesDir = getImagesDir(context)
+                imagesDir.listFiles()?.forEach { f ->
+                    if (f.isFile) {
+                        if (f.name.endsWith(".tmp")) {
+                            f.delete()
+                        } else if (isSafeFileName(f.name)) {
+                            val ref = "$IMAGES_DIR_NAME/${f.name}"
+                            if (ref !in allProtected) {
+                                if (deleteImageAndThumbFilesLocked(context, ref)) {
+                                    deletedCount++
+                                }
+                            }
+                        }
+                    }
+                }
+                // پاک‌سازی تامبنیل‌های بدون فایل اصلی
+                val thumbsDir = getThumbsDir(context)
+                val existingOriginalThumbNames = imagesDir.listFiles()
+                    ?.filter { it.isFile && isSafeFileName(it.name) }
+                    ?.map { thumbnailFileNameFor(it.name) }
+                    ?.toSet()
+                    ?: emptySet()
+                thumbsDir.listFiles()?.forEach { tf ->
+                    if (tf.isFile && (tf.name.endsWith(".tmp") || tf.name !in existingOriginalThumbNames)) {
+                        tf.delete()
+                    }
                 }
             }
+            deletedCount
         }
-        deletedCount
+
+        if (dbLock != null) {
+            dbLock.withLock { runLocked() }
+        } else {
+            runLocked()
+        }
     }
 
     private fun deleteImageAndThumbFilesLocked(context: Context, canonicalRef: String): Boolean {
@@ -719,25 +1002,35 @@ object ProductImageStorage {
         operationId: String,
         state: String,
         addedCanonicalRefs: Collection<String>,
-        replaceExisting: Boolean
+        replaceExisting: Boolean,
+        plannedCanonicalRefs: Collection<String> = emptyList()
     ) {
         val root = getStagingRootDir(context)
         val journalFile = File(root, RESTORE_JOURNAL_FILE)
-        val tmp = File(root, "$RESTORE_JOURNAL_FILE.tmp")
+        val tmp = File(root, "$RESTORE_JOURNAL_FILE.${System.nanoTime()}.tmp")
         val json = JSONObject().apply {
             put("operationId", operationId)
             put("state", state)
             put("replaceExisting", replaceExisting)
             put("timestamp", System.currentTimeMillis())
+            put("plannedRefs", JSONArray(plannedCanonicalRefs.distinct()))
             put("addedRefs", JSONArray(addedCanonicalRefs.distinct()))
         }
-        FileOutputStream(tmp).use { fos ->
-            fos.write(json.toString().toByteArray(Charsets.UTF_8))
-            fos.flush()
-        }
-        if (!tmp.renameTo(journalFile)) {
-            tmp.copyTo(journalFile, overwrite = true)
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(json.toString().toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            atomicMoveToDestination(
+                tempFile = tmp,
+                destFile = journalFile,
+                expectedSha256 = null,
+                preserveExistingIfValid = false
+            )
+        } catch (e: Exception) {
             tmp.delete()
+            throw e
         }
     }
 
@@ -748,14 +1041,16 @@ object ProductImageStorage {
 
     /**
      * اجرای بازیابی ایمن پس از شروع مجدد برنامه:
-     * - اگر بازیابی قبلی قبل از Commit دیتابیس قطع شده باشد (`STAGING` یا `COMMITTING`)،
-     *   فقط فایل‌های تازه اضافه‌شده بدون ارجاع حذف می‌شوند و داده‌ها و تصاویر قبلی حفظ می‌مانند.
+     * - اگر بازیابی قبلی قبل یا در میانه انتقال تصاویر/پیش از Commit قطع شده باشد (`STAGING` یا `COMMITTING`)،
+     *   اتحاد فهرست فایل‌های برنامه‌ریزی‌شده (`plannedRefs`) و اضافه‌شده (`addedRefs`) با ارجاعات واقعی دیتابیس
+     *   مقایسه می‌شود تا هر فایلِ بلااستفاده پاک و هر تصویرِ دارای ارجاع معتبر حفظ گردد.
      * - اگر بازیابی بعد از Commit دیتابیس قطع شده باشد (`COMMITTED`)،
      *   پاک‌سازی فایل‌های بی‌ارجاع قدیمی و پاک‌سازی پوشه‌های موقت انجام می‌شود.
      */
     suspend fun recoverInterruptedOperations(
         context: Context,
-        db: AppDatabase
+        db: AppDatabase,
+        dbLock: Mutex? = null
     ): RecoverySummary = withContext(Dispatchers.IO) {
         var cleanedStagingDirs = 0
         var cleanedOrphanImages = 0
@@ -764,12 +1059,20 @@ object ProductImageStorage {
         val stagingRoot = getStagingRootDir(context)
         val journalFile = File(stagingRoot, RESTORE_JOURNAL_FILE)
 
-        if (activeRestoreOperationIds.isEmpty() && journalFile.exists() && journalFile.isFile) {
+        if (!isRestoreInProgress() && journalFile.exists() && journalFile.isFile) {
             try {
                 val obj = JSONObject(journalFile.readText(Charsets.UTF_8))
                 val state = obj.optString("state", "")
                 val replaceExisting = obj.optBoolean("replaceExisting", false)
                 recoveredState = state
+                val plannedRefs = buildList {
+                    val arr = obj.optJSONArray("plannedRefs")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            arr.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
+                        }
+                    }
+                }
                 val addedRefs = buildList {
                     val arr = obj.optJSONArray("addedRefs")
                     if (arr != null) {
@@ -778,15 +1081,25 @@ object ProductImageStorage {
                         }
                     }
                 }
+                val rollbackCandidates = (plannedRefs + addedRefs).distinct()
                 when (state) {
                     JOURNAL_STATE_STAGING, JOURNAL_STATE_COMMITTING -> {
-                        // تراکنش دیتابیس انجام نشده یا نامشخص بوده: فقط فایل‌های جدیدِ بی‌ارجاع را پاک کن
-                        cleanedOrphanImages = deleteImagesIfUnreferenced(context, db, addedRefs)
+                        // تراکنش دیتابیس انجام نشده یا در میانه انتقال قطع شده: فقط فایل‌های بدون ارجاع واقعی در دیتابیس پاک شوند
+                        cleanedOrphanImages = deleteImagesIfUnreferenced(
+                            context = context,
+                            db = db,
+                            candidateRefs = rollbackCandidates,
+                            dbLock = dbLock
+                        )
                     }
                     JOURNAL_STATE_COMMITTED -> {
                         // دیتابیس با موفقیت Commit شده: در صورت Replace، فایل‌های بی‌ارجاع قدیمی را پاک‌سازی کن
                         if (replaceExisting) {
-                            cleanedOrphanImages = sweepUnreferencedImages(context, db)
+                            cleanedOrphanImages = sweepUnreferencedImages(
+                                context = context,
+                                db = db,
+                                dbLock = dbLock
+                            )
                         }
                     }
                 }

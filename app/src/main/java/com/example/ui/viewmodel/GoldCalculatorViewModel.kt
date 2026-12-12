@@ -275,7 +275,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 inventoryDao.unlockAllInSaleItems()
                 inventoryDao.normalizeLegacyZeroQuantityWeightedItems()
                 inventoryDao.normalizeLegacyReturnedLocations()
-                com.example.data.util.ProductImageStorage.recoverInterruptedOperations(application, db)
+                com.example.data.util.ProductImageStorage.recoverInterruptedOperations(application, db, dbLock = financialMutex)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1592,146 +1592,159 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         burnedExpense: Long = 0L,
         assayNumber: String = ""
     ) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val count = quantity.coerceAtLeast(1)
-            val allItems = inventoryDao.getAllInventoryList()
-            val existingBarcodes = allItems
-                .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
-                .toSet()
-
-            val cleanedCustom = customBarcode?.let { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it) }
-            val isPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
-                categoryOrGoldType = category.ifBlank { goldType },
-                title = title,
-                barcode = cleanedCustom.orEmpty()
-            )
-            if (!cleanedCustom.isNullOrBlank()) {
-                val customConflict = com.example.data.util.GoldBarcodeUtil.findBarcodeOrSerialConflict(
-                    candidateBaseBarcode = cleanedCustom,
-                    quantity = count,
-                    isPackaged = isPackaged,
-                    otherBarcodes = existingBarcodes
-                )
-                if (customConflict != null) {
-                    _toastEvents.emit("❌ بارکد یا سریال «$customConflict» قبلاً در انبار ثبت شده است و امکان ثبت تکراری وجود ندارد.")
-                    return@launch
-                }
+        val imageProtectToken = if (imageUri.isNotBlank()) {
+            "add_inv_${java.util.UUID.randomUUID()}".also { token ->
+                com.example.data.util.ProductImageStorage.protectImages(token, listOf(imageUri))
             }
-            val barcode = if (!cleanedCustom.isNullOrBlank()) {
-                cleanedCustom
-            } else if (parentId > 0L) {
-                val familyBatches = allItems.filter {
-                    (if (it.parentId > 0L) it.parentId else it.id) == parentId
-                }
-                val nextPart = com.example.data.util.GoldBarcodeUtil.computeNextPartNumber(
-                    familyBarcodes = familyBatches.map { it.barcode },
-                    nonReturnBatchCount = familyBatches.count { !it.barcode.contains("-RET", ignoreCase = true) },
-                    parentId = parentId
-                )
-                var candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
-                    category = category,
-                    title = title,
-                    parentId = parentId,
-                    partNumber = nextPart,
-                    existingBarcodes = existingBarcodes
-                )
-                if (isPackaged && count > 1) {
-                    var offset = 0
-                    while (offset < 200 && com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(candidate, count).any { existingBarcodes.contains(it) }) {
-                        offset++
-                        candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+        } else null
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val toastMessage = financialMutex.withLock {
+                    val count = quantity.coerceAtLeast(1)
+                    val allItems = inventoryDao.getAllInventoryList()
+                    val existingBarcodes = allItems
+                        .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
+                        .toSet()
+
+                    val cleanedCustom = customBarcode?.let { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it) }
+                    val isPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
+                        categoryOrGoldType = category.ifBlank { goldType },
+                        title = title,
+                        barcode = cleanedCustom.orEmpty()
+                    )
+                    if (!cleanedCustom.isNullOrBlank()) {
+                        val customConflict = com.example.data.util.GoldBarcodeUtil.findBarcodeOrSerialConflict(
+                            candidateBaseBarcode = cleanedCustom,
+                            quantity = count,
+                            isPackaged = isPackaged,
+                            otherBarcodes = existingBarcodes
+                        )
+                        if (customConflict != null) {
+                            return@withLock "❌ بارکد یا سریال «$customConflict» قبلاً در انبار ثبت شده است و امکان ثبت تکراری وجود ندارد."
+                        }
+                    }
+                    val barcode = if (!cleanedCustom.isNullOrBlank()) {
+                        cleanedCustom
+                    } else if (parentId > 0L) {
+                        val familyBatches = allItems.filter {
+                            (if (it.parentId > 0L) it.parentId else it.id) == parentId
+                        }
+                        val nextPart = com.example.data.util.GoldBarcodeUtil.computeNextPartNumber(
+                            familyBarcodes = familyBatches.map { it.barcode },
+                            nonReturnBatchCount = familyBatches.count { !it.barcode.contains("-RET", ignoreCase = true) },
+                            parentId = parentId
+                        )
+                        var candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
                             category = category,
                             title = title,
                             parentId = parentId,
-                            partNumber = nextPart + offset,
+                            partNumber = nextPart,
                             existingBarcodes = existingBarcodes
                         )
-                    }
-                }
-                candidate
-            } else {
-                val nextModelId = (allItems.maxOfOrNull { it.id } ?: 0L) + 1L
-                var candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
-                    category = category,
-                    title = title,
-                    parentId = nextModelId,
-                    partNumber = 1,
-                    existingBarcodes = existingBarcodes
-                )
-                if (isPackaged && count > 1) {
-                    var offset = 0
-                    while (offset < 200 && com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(candidate, count).any { existingBarcodes.contains(it) }) {
-                        offset++
-                        candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                        if (isPackaged && count > 1) {
+                            var offset = 0
+                            while (offset < 200 && com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(candidate, count).any { existingBarcodes.contains(it) }) {
+                                offset++
+                                candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                                    category = category,
+                                    title = title,
+                                    parentId = parentId,
+                                    partNumber = nextPart + offset,
+                                    existingBarcodes = existingBarcodes
+                                )
+                            }
+                        }
+                        candidate
+                    } else {
+                        val nextModelId = (allItems.maxOfOrNull { it.id } ?: 0L) + 1L
+                        var candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
                             category = category,
                             title = title,
                             parentId = nextModelId,
-                            partNumber = 1 + offset,
+                            partNumber = 1,
                             existingBarcodes = existingBarcodes
                         )
+                        if (isPackaged && count > 1) {
+                            var offset = 0
+                            while (offset < 200 && com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(candidate, count).any { existingBarcodes.contains(it) }) {
+                                offset++
+                                candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                                    category = category,
+                                    title = title,
+                                    parentId = nextModelId,
+                                    partNumber = 1 + offset,
+                                    existingBarcodes = existingBarcodes
+                                )
+                            }
+                        }
+                        candidate
+                    }
+
+                    val finalIsPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
+                        categoryOrGoldType = goldType.ifBlank { category },
+                        title = title,
+                        barcode = barcode
+                    ) || isPackaged
+                    val generatedSerialsList = if (finalIsPackaged) {
+                        com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(barcode, count)
+                    } else {
+                        emptyList()
+                    }
+                    val initialSerialBarcodes = if (finalIsPackaged) {
+                        com.example.data.util.GoldBarcodeUtil.serializeSerialList(generatedSerialsList)
+                    } else {
+                        ""
+                    }
+
+                    val inheritedActive = if (parentId > 0L) {
+                        val famBatches = allItems.filter { (if (it.parentId > 0L) it.parentId else it.id) == parentId }
+                        if (famBatches.isNotEmpty()) famBatches.any { it.isActive } else true
+                    } else {
+                        true
+                    }
+
+                    val item = com.example.data.db.GoldItemEntity(
+                        parentId = parentId,
+                        barcode = barcode,
+                        title = title.trim().ifBlank { category.ifBlank { "مصنوع طلا" } },
+                        goldType = goldType,
+                        weight = weight,
+                        carat = carat,
+                        stoneWeight = stoneWeight,
+                        netWeight = (weight - stoneWeight).coerceAtLeast(0.0),
+                        wagePercent = wagePercent,
+                        wageAmount = wageAmount,
+                        purchasePricePerGram = purchasePricePerGram,
+                        status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                        createdAt = System.currentTimeMillis(),
+                        notes = notes.trim(),
+                        imageUri = imageUri,
+                        profitPercent = profitPercent,
+                        quantity = count,
+                        accessories = accessories.trim(),
+                        location = location.trim().ifBlank { com.example.data.db.GoldItemEntity.LOCATION_SHOWCASE },
+                        meltingFee = meltingFee.coerceAtLeast(0L),
+                        burnedExpense = burnedExpense.coerceAtLeast(0L),
+                        assayNumber = assayNumber.trim(),
+                        isActive = inheritedActive,
+                        serialBarcodes = initialSerialBarcodes,
+                        soldSerialBarcodes = ""
+                    )
+                    inventoryDao.insertItem(item)
+
+                    if (finalIsPackaged && count > 1 && generatedSerialsList.size > 1) {
+                        "$count عدد «$title» با بارکدهای سریالی ${generatedSerialsList.first()} تا ${generatedSerialsList.last()} در انبار ($location) ثبت گردید."
+                    } else if (count > 1) {
+                        "$count قطعه «$title» به انبار ($location) اضافه گردید."
+                    } else {
+                        "«$title» با بارکد $barcode در انبار ($location) ثبت گردید."
                     }
                 }
-                candidate
-            }
-
-            val finalIsPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
-                categoryOrGoldType = goldType.ifBlank { category },
-                title = title,
-                barcode = barcode
-            ) || isPackaged
-            val generatedSerialsList = if (finalIsPackaged) {
-                com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(barcode, count)
-            } else {
-                emptyList()
-            }
-            val initialSerialBarcodes = if (finalIsPackaged) {
-                com.example.data.util.GoldBarcodeUtil.serializeSerialList(generatedSerialsList)
-            } else {
-                ""
-            }
-
-            val inheritedActive = if (parentId > 0L) {
-                val famBatches = allItems.filter { (if (it.parentId > 0L) it.parentId else it.id) == parentId }
-                if (famBatches.isNotEmpty()) famBatches.any { it.isActive } else true
-            } else {
-                true
-            }
-
-            val item = com.example.data.db.GoldItemEntity(
-                parentId = parentId,
-                barcode = barcode,
-                title = title.trim().ifBlank { category.ifBlank { "مصنوع طلا" } },
-                goldType = goldType,
-                weight = weight,
-                carat = carat,
-                stoneWeight = stoneWeight,
-                netWeight = (weight - stoneWeight).coerceAtLeast(0.0),
-                wagePercent = wagePercent,
-                wageAmount = wageAmount,
-                purchasePricePerGram = purchasePricePerGram,
-                status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
-                createdAt = System.currentTimeMillis(),
-                notes = notes.trim(),
-                imageUri = imageUri,
-                profitPercent = profitPercent,
-                quantity = count,
-                accessories = accessories.trim(),
-                location = location.trim().ifBlank { com.example.data.db.GoldItemEntity.LOCATION_SHOWCASE },
-                meltingFee = meltingFee.coerceAtLeast(0L),
-                burnedExpense = burnedExpense.coerceAtLeast(0L),
-                assayNumber = assayNumber.trim(),
-                isActive = inheritedActive,
-                serialBarcodes = initialSerialBarcodes,
-                soldSerialBarcodes = ""
-            )
-            inventoryDao.insertItem(item)
-
-            if (finalIsPackaged && count > 1 && generatedSerialsList.size > 1) {
-                _toastEvents.emit("$count عدد «$title» با بارکدهای سریالی ${generatedSerialsList.first()} تا ${generatedSerialsList.last()} در انبار ($location) ثبت گردید.")
-            } else if (count > 1) {
-                _toastEvents.emit("$count قطعه «$title» به انبار ($location) اضافه گردید.")
-            } else {
-                _toastEvents.emit("«$title» با بارکد $barcode در انبار ($location) ثبت گردید.")
+                _toastEvents.emit(toastMessage)
+            } finally {
+                if (imageProtectToken != null) {
+                    com.example.data.util.ProductImageStorage.unprotectImages(imageProtectToken)
+                }
             }
         }
     }
@@ -1836,7 +1849,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
                                 context = getApplication(),
                                 db = db,
-                                candidateRefs = listOf(ref)
+                                candidateRefs = listOf(ref),
+                                dbLock = financialMutex
                             )
                         }
                     }
@@ -1926,6 +1940,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun updateInventoryItem(item: com.example.data.db.GoldItemEntity) {
+        val imageProtectToken = if (item.imageUri.isNotBlank()) {
+            "upd_inv_${java.util.UUID.randomUUID()}".also { token ->
+                com.example.data.util.ProductImageStorage.protectImages(token, listOf(item.imageUri))
+            }
+        } else null
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val updateResult = financialMutex.withLock {
@@ -2028,7 +2047,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
                             context = getApplication(),
                             db = db,
-                            candidateRefs = listOf(replacedImageCandidate)
+                            candidateRefs = listOf(replacedImageCandidate),
+                            dbLock = financialMutex
                         )
                     }
                 }
@@ -2038,6 +2058,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "updateInventoryItem failed: ${e::class.java.simpleName}")
                 _toastEvents.emit("⛔ خطا در به‌روزرسانی کالا؛ تغییرات لغو شد.")
+            } finally {
+                if (imageProtectToken != null) {
+                    com.example.data.util.ProductImageStorage.unprotectImages(imageProtectToken)
+                }
             }
         }
     }
@@ -2053,6 +2077,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         newUnitWeight: Double? = null,
         hasInvoiceHistoryHint: Boolean = false
     ) {
+        val imageProtectToken = if (newImageUri.isNotBlank()) {
+            "upd_fam_${java.util.UUID.randomUUID()}".also { token ->
+                com.example.data.util.ProductImageStorage.protectImages(token, listOf(newImageUri))
+            }
+        } else null
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 data class FamilyUpdateOutcome(
@@ -2253,7 +2282,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
                             context = getApplication(),
                             db = db,
-                            candidateRefs = pendingObsoleteFamilyImages
+                            candidateRefs = pendingObsoleteFamilyImages,
+                            dbLock = financialMutex
                         )
                     }
                 }
@@ -2280,6 +2310,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "updateModelFamilyDetails failed: ${e::class.java.simpleName}")
                 _toastEvents.emit("⛔ خطا در به‌روزرسانی مشخصات مدل؛ تغییرات لغو شد.")
+            } finally {
+                if (imageProtectToken != null) {
+                    com.example.data.util.ProductImageStorage.unprotectImages(imageProtectToken)
+                }
             }
         }
     }
@@ -6653,6 +6687,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      */
     suspend fun exportZipBackupToFile(
         outputFile: java.io.File? = null,
+        allowIncompleteBackup: Boolean = false,
         onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit = {}
     ): com.example.data.backup.ZipBackupManager.ExportResult {
         val opId = "vm_zip_export_${java.util.UUID.randomUUID()}"
@@ -6670,11 +6705,18 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 storeSettings = snapshot.storeSettings,
                 outputFile = outputFile,
                 alreadyPinnedOperationId = opId,
+                allowIncompleteBackup = allowIncompleteBackup,
                 onProgress = onProgress
             )
         } finally {
             com.example.data.util.ProductImageStorage.unpinImagesForBackup(opId)
         }
+    }
+
+    enum class RestorePhase {
+        BEFORE_COMMIT,
+        COMMITTING_DB,
+        AFTER_COMMIT
     }
 
     @androidx.annotation.VisibleForTesting
@@ -6683,23 +6725,41 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     @androidx.annotation.VisibleForTesting
     internal var onAfterRestoreCommitForTest: (() -> Unit)? = null
 
+    @androidx.annotation.VisibleForTesting
+    internal var onAfterImageTransferIndexForTest: ((Int, String) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var onDuringPostCommitForTest: (suspend () -> Unit)? = null
+
     /**
      * بازیابی کامل و یکپارچه تمامی داده‌ها از فایل پشتیبان (ZIP یا JSON قدیمی) همراه با نگاشت دقیق شناسه‌های رابطه‌ای،
-     * Staging ایمن تصاویر، ژورنال بازیابی پس از کرش و بازسازی Thumbnailها پس از Commit قطعی.
+     * اجرای تک‌مسیره (Single-Flight)، ثبت ژورنال پیش از انتقال تصاویر، محافظت هم‌زمان و تفکیک کامل لغو پیش و پس از Commit.
      */
     fun restoreBackup(
         payload: com.example.data.backup.DataBackupManager.BackupPayload,
         replaceExisting: Boolean,
         stagedZipBackup: com.example.data.backup.ZipBackupManager.InspectedBackup.ZipBackup? = null,
         onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit = {},
+        onPhaseChange: (RestorePhase) -> Unit = {},
         onComplete: (Boolean, String) -> Unit
     ): kotlinx.coroutines.Job {
         return viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val restoreOpId = "restore_${java.util.UUID.randomUUID()}"
-            com.example.data.util.ProductImageStorage.registerActiveRestoreOperation(restoreOpId)
+            if (!com.example.data.util.ProductImageStorage.tryAcquireRestoreSlot(restoreOpId)) {
+                val busyMsg = "⛔ عملیات بازیابی دیگری در حال اجرا است؛ لطفاً تا پایان کامل آن صبر کنید."
+                _toastEvents.emit(busyMsg)
+                withContext(Dispatchers.Main) {
+                    onComplete(false, busyMsg)
+                }
+                return@launch
+            }
             val newlyAddedImageRefs = mutableListOf<String>()
+            var plannedCanonicalRefs: List<String> = emptyList()
+            var dbCommitted = false
+            var postCommitSweepDone = !replaceExisting || stagedZipBackup == null
             try {
+                onPhaseChange(RestorePhase.BEFORE_COMMIT)
 
             // نرمال‌سازی مسیرهای تصاویر در تمام موجودیت‌ها به مسیر نسبی پایدار (مستقل از گوشی)
             val (normInventory, normInvoices, normCredits) =
@@ -6778,14 +6838,21 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     strictReferentialIntegrity = replaceExisting
                 )
 
-                // مرحله ۱ (در بکاپ ZIP): انتقال امن تصاویر از Staging به product_images بدون حذف تصاویر قبلی
+                // مرحله ۱ (در بکاپ ZIP): ثبت فهرست کامل تصاویر برنامه‌ریزی‌شده در ژورنال + محافظت موقت پیش از انتقال اولین تصویر
                 if (stagedZipBackup != null) {
                     val entries = stagedZipBackup.manifest.images
+                    plannedCanonicalRefs = entries
+                        .mapNotNull { com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(it.path) }
+                        .distinct()
+                    if (plannedCanonicalRefs.isNotEmpty()) {
+                        com.example.data.util.ProductImageStorage.protectImages(restoreOpId, plannedCanonicalRefs)
+                    }
                     com.example.data.util.ProductImageStorage.writeRestoreJournal(
                         context = context,
                         operationId = restoreOpId,
                         state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_STAGING,
                         addedCanonicalRefs = emptyList(),
+                        plannedCanonicalRefs = plannedCanonicalRefs,
                         replaceExisting = replaceExisting
                     )
                     entries.forEachIndexed { idx, imgMeta ->
@@ -6803,6 +6870,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         if (wasNew) {
                             newlyAddedImageRefs.add(canonicalRef)
                         }
+                        onAfterImageTransferIndexForTest?.invoke(idx, canonicalRef)
                         if (entries.isNotEmpty() && (idx % 25 == 0 || idx == entries.lastIndex)) {
                             val pct = 15 + ((idx + 1) * 35 / entries.size)
                             onProgress(
@@ -6820,11 +6888,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         operationId = restoreOpId,
                         state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTING,
                         addedCanonicalRefs = newlyAddedImageRefs,
+                        plannedCanonicalRefs = plannedCanonicalRefs,
                         replaceExisting = replaceExisting
                     )
                 }
 
                 coroutineContext.ensureActive()
+                onPhaseChange(RestorePhase.COMMITTING_DB)
                 onProgress(
                     com.example.data.backup.ZipBackupManager.BackupProgress(
                         "ثبت اتمی اطلاعات در پایگاه داده...",
@@ -7414,28 +7484,38 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }
                 }
             } catch (e: CancellationException) {
-                // پاک‌سازی فایل‌های جدیدِ بی‌ارجاع در صورت لغو پیش از Commit دیتابیس (بدون آسیب به فایل‌های قبلی)
-                if (newlyAddedImageRefs.isNotEmpty()) {
-                    withContext(kotlinx.coroutines.NonCancellable) {
+                // لغو پیش از Commit دیتابیس: پاک‌سازی امن فایل‌های جدیدِ بی‌ارجاع بدون آسیب به داده‌ها و تصاویر فعلی
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
+                    val cleanupCandidates = (newlyAddedImageRefs + plannedCanonicalRefs).distinct()
+                    if (cleanupCandidates.isNotEmpty()) {
                         runCatching {
                             com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
                                 context = context,
                                 db = db,
-                                candidateRefs = newlyAddedImageRefs
+                                candidateRefs = cleanupCandidates,
+                                dbLock = financialMutex
                             )
                         }
-                        com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                    }
+                    com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                    stagedZipBackup?.cleanupStaging()
+                    val cancelMsg = "عملیات بازیابی پیش از ثبت نهایی لغو شد؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
+                    withContext(Dispatchers.Main) {
+                        onComplete(false, cancelMsg)
                     }
                 }
-                stagedZipBackup?.cleanupStaging()
                 throw e
             } catch (e: IllegalArgumentException) {
-                if (newlyAddedImageRefs.isNotEmpty()) {
+                com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
+                val cleanupCandidates = (newlyAddedImageRefs + plannedCanonicalRefs).distinct()
+                if (cleanupCandidates.isNotEmpty()) {
                     runCatching {
                         com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
                             context = context,
                             db = db,
-                            candidateRefs = newlyAddedImageRefs
+                            candidateRefs = cleanupCandidates,
+                            dbLock = financialMutex
                         )
                     }
                 }
@@ -7449,12 +7529,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 return@launch
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "restoreBackup DB transaction failed: ${e::class.java.simpleName}")
-                if (newlyAddedImageRefs.isNotEmpty()) {
+                com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
+                val cleanupCandidates = (newlyAddedImageRefs + plannedCanonicalRefs).distinct()
+                if (cleanupCandidates.isNotEmpty()) {
                     runCatching {
                         com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
                             context = context,
                             db = db,
-                            candidateRefs = newlyAddedImageRefs
+                            candidateRefs = cleanupCandidates,
+                            dbLock = financialMutex
                         )
                     }
                 }
@@ -7468,22 +7551,32 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 return@launch
             }
 
-            // ثبت وضعیت COMMITTED در ژورنال پیش از پاک‌سازی تصاویر قدیمی و عملیات جانبی
+            // تراکنش دیتابیس با موفقیت قطعی Commit شد
+            dbCommitted = true
+            com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
+            onPhaseChange(RestorePhase.AFTER_COMMIT)
+
+            // ثبت وضعیت COMMITTED در ژورنال پیش از پاک‌سازی تصاویر قدیمی و عملیات جانبی (تحت NonCancellable)
             if (stagedZipBackup != null) {
-                runCatching {
-                    com.example.data.util.ProductImageStorage.writeRestoreJournal(
-                        context = context,
-                        operationId = restoreOpId,
-                        state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTED,
-                        addedCanonicalRefs = newlyAddedImageRefs,
-                        replaceExisting = replaceExisting
-                    )
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching {
+                        com.example.data.util.ProductImageStorage.writeRestoreJournal(
+                            context = context,
+                            operationId = restoreOpId,
+                            state = com.example.data.util.ProductImageStorage.JOURNAL_STATE_COMMITTED,
+                            addedCanonicalRefs = newlyAddedImageRefs,
+                            plannedCanonicalRefs = plannedCanonicalRefs,
+                            replaceExisting = replaceExisting
+                        )
+                    }
                 }
             }
 
             // عملیات جانبی (هشدارها، چک‌ها، SharedPreferences، پاک‌سازی تصاویر بی‌ارجاع و بازسازی Thumbnail) صرفاً پس از موفقیت قطعی تراکنش
             try {
                 onAfterRestoreCommitForTest?.invoke()
+                onDuringPostCommitForTest?.invoke()
+                coroutineContext.ensureActive()
                 if (replaceExisting) {
                     _uiState.update {
                         it.copy(
@@ -7616,32 +7709,33 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     )
                     if (replaceExisting) {
                         runCatching {
-                            com.example.data.util.ProductImageStorage.sweepUnreferencedImages(context, db)
+                            com.example.data.util.ProductImageStorage.sweepUnreferencedImages(
+                                context = context,
+                                db = db,
+                                dbLock = financialMutex
+                            )
                         }
                     }
+                    postCommitSweepDone = true
                     runCatching {
                         coil.Coil.imageLoader(context).memoryCache?.clear()
                     }
                     val imagePathsToThumb = stagedZipBackup.manifest.images.map { it.path }
                     restoredImagesCount = imagePathsToThumb.size
-                    try {
-                        imagePathsToThumb.forEachIndexed { idx, imgPath ->
-                            coroutineContext.ensureActive()
-                            com.example.data.util.ProductImageStorage.ensureThumbnailExists(context, imgPath)
-                            if (imagePathsToThumb.isNotEmpty() && (idx % 25 == 0 || idx == imagePathsToThumb.lastIndex)) {
-                                val pct = 80 + ((idx + 1) * 18 / imagePathsToThumb.size)
-                                onProgress(
-                                    com.example.data.backup.ZipBackupManager.BackupProgress(
-                                        "بازسازی تصاویر بندانگشتی (${idx + 1}/${imagePathsToThumb.size})...",
-                                        pct,
-                                        idx + 1,
-                                        imagePathsToThumb.size
-                                    )
+                    imagePathsToThumb.forEachIndexed { idx, imgPath ->
+                        coroutineContext.ensureActive()
+                        com.example.data.util.ProductImageStorage.ensureThumbnailExists(context, imgPath)
+                        if (imagePathsToThumb.isNotEmpty() && (idx % 25 == 0 || idx == imagePathsToThumb.lastIndex)) {
+                            val pct = 80 + ((idx + 1) * 18 / imagePathsToThumb.size)
+                            onProgress(
+                                com.example.data.backup.ZipBackupManager.BackupProgress(
+                                    "بازسازی تصاویر بندانگشتی (${idx + 1}/${imagePathsToThumb.size})...",
+                                    pct,
+                                    idx + 1,
+                                    imagePathsToThumb.size
                                 )
-                            }
+                            )
                         }
-                    } catch (_: CancellationException) {
-                        // دیتابیس و تصاویر اصلی کاملاً ثبت شده‌اند؛ تامبنیل‌های باقی‌مانده در زمان نمایش خودکار ساخته می‌شوند
                     }
                     stagedZipBackup.cleanupStaging()
                     com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
@@ -7687,11 +7781,26 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     onComplete(true, msg)
                 }
             } catch (e: CancellationException) {
-                stagedZipBackup?.cleanupStaging()
+                // دیتابیس و تصاویر اصلی قبلاً با موفقیت Commit شده‌اند؛ هرگز نباید پیام «بدون تغییر» نمایش داده شود
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    stagedZipBackup?.cleanupStaging()
+                    if (postCommitSweepDone) {
+                        com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                    }
+                    val postCommitCancelMsg =
+                        "✅ بازیابی اصلی اطلاعات و تصاویر با موفقیت ثبت شد، اما عملیات جانبی پس از بازیابی (تنظیمات یا بازسازی تصاویر بندانگشتی) لغو شد."
+                    _toastEvents.emit(postCommitCancelMsg)
+                    withContext(Dispatchers.Main) {
+                        onComplete(true, postCommitCancelMsg)
+                    }
+                }
                 throw e
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "restoreBackup post-commit side effects failed: ${e::class.java.simpleName}")
                 stagedZipBackup?.cleanupStaging()
+                if (postCommitSweepDone) {
+                    com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
+                }
                 val partialErr = "⚠️ اطلاعات دیتابیس با موفقیت بازیابی و ثبت شد، اما در اجرای عملیات جانبی پس از بازیابی (تنظیمات فروشگاه یا زمان‌بندی هشدارها) خطا رخ داد."
                 _toastEvents.emit(partialErr)
                 withContext(Dispatchers.Main) {
@@ -7699,7 +7808,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 }
             }
             } finally {
-                com.example.data.util.ProductImageStorage.unregisterActiveRestoreOperation(restoreOpId)
+                com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
+                com.example.data.util.ProductImageStorage.releaseRestoreSlot(restoreOpId)
             }
         }
     }
