@@ -46,7 +46,55 @@ data class InventoryProtectionSnapshot(
     val blockedDeleteItemIds: Set<Long> = emptySet()
 )
 
+/**
+ * کلید ورودی‌های مؤثر در محاسبه وضعیت محافظت حذف/سبد انبار جهت تشخیص آنی کهنه‌شدن نتیجه (Fail-Safe).
+ */
+data class InventoryProtectionKey(
+    val allInventory: List<GoldItemEntity>,
+    val activeInvoiceCartItems: List<InvoiceGoldItem>,
+    val allSalesInvoices: List<SalesInvoiceEntity>
+)
+
+/**
+ * کلید ورودی‌های مؤثر در بررسی سابقه فاکتور مدل برای EditGoldItemDialog جهت ریست آنی Fail-Safe با هر تغییر کلید.
+ */
+data class InventoryEditHistoryKey(
+    val targetModel: GoldItemEntity,
+    val allInventory: List<GoldItemEntity>,
+    val allSalesInvoices: List<SalesInvoiceEntity>
+)
+
 object InventoryListProcessor {
+
+    /**
+     * ارزیابی Fail-Safe مسدودیت حذف:
+     * در بارگذاری اولیه یا هنگام هرگونه تغییر ورودی تا پیش از پایان محاسبه جدید (validatedKey != currentKey)،
+     * وضعیت «مسدود/محافظت‌شده» (true) برگردانده می‌شود و نتیجه قبلی معتبر تلقی نمی‌شود.
+     */
+    fun resolveFailSafeDeleteBlocked(
+        itemId: Long,
+        currentKey: InventoryProtectionKey,
+        validatedKey: InventoryProtectionKey?,
+        snapshot: InventoryProtectionSnapshot
+    ): Boolean {
+        if (validatedKey == null || validatedKey != currentKey) return true
+        return itemId in snapshot.blockedDeleteItemIds
+    }
+
+    /**
+     * ارزیابی Fail-Safe سابقه فاکتور مدل:
+     * در بارگذاری اولیه و در هر تغییر کلید (targetModel / allInventory / allSalesInvoices)،
+     * تا پیش از تکمیل بررسی جدید (validatedKey != currentKey یا resolvedValue == null)،
+     * مقدار امن true (قفل فیلدهای حساس) برقرار می‌ماند.
+     */
+    fun resolveFailSafeHasInvoiceHistory(
+        currentKey: InventoryEditHistoryKey,
+        validatedKey: InventoryEditHistoryKey?,
+        resolvedValue: Boolean?
+    ): Boolean {
+        if (validatedKey == null || validatedKey != currentKey || resolvedValue == null) return true
+        return resolvedValue
+    }
 
     fun matchesInventoryStatusFilter(item: GoldItemEntity, filter: String): Boolean {
         return when (filter) {

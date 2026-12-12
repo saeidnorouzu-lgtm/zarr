@@ -9,10 +9,15 @@ import com.example.data.model.InvoiceGoldItem
 import com.example.data.model.InvoiceInstallment
 import com.example.data.model.RefundReceipt
 import com.example.data.model.SalesDetailedReportSummary
+import com.example.data.util.InventoryEditHistoryKey
 import com.example.data.util.InventoryListProcessor
+import com.example.data.util.InventoryProtectionKey
+import com.example.data.util.InventoryProtectionSnapshot
 import com.example.data.util.InventoryReportUtil
 import com.example.data.util.InventoryStockChecker
 import com.example.data.util.SellerInvoicesListProcessor
+import com.example.ui.components.GoldBalanceComputationCoordinator
+import com.example.ui.components.GoldBalanceCoreRequestKey
 import com.example.ui.components.PersianFormatters
 import com.example.ui.components.calculateGoldBalance
 import com.example.ui.components.computeGoldBalanceDialogSnapshot
@@ -25,6 +30,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -120,10 +127,12 @@ class ZarNegarPhase1OptimizationVerificationTest {
     }
 
     /**
-     * اندازه‌گیری دقیق زمان مسدودسازی Main Thread (زمانی که Caller صرف ارسال کار به Dispatchers.Default می‌کند)
-     * در برابر زمان کل اجرای کار در ترد پس‌زمینه (Total Time).
+     * اندازه‌گیری سربار ارسال کار به Coroutine روی Dispatchers.Default (Coroutine Dispatch Overhead)
+     * در برابر زمان کل اجرای کار در ترد پس‌زمینه (Total Worker Time).
+     * توجه: این معیار صرفاً هزینه Dispatch در محیط JVM/Robolectric است و جایگزین اندازه‌گیری
+     * قطعی اشغال Main Thread، FPS یا Jank روی دستگاه واقعی نیست.
      */
-    private fun measureMainThreadDispatchVsTotal(
+    private fun measureCoroutineDispatchOverheadVsTotal(
         name: String,
         warmup: Int = 1,
         iterations: Int = 5,
@@ -131,41 +140,40 @@ class ZarNegarPhase1OptimizationVerificationTest {
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val mainDispatchSamples = DoubleArray(iterations)
+            val dispatchOverheadSamples = DoubleArray(iterations)
             val totalSamples = DoubleArray(iterations)
-            var coldMainMs = 0.0
+            var coldDispatchMs = 0.0
             var coldTotalMs = 0.0
 
             val totalRuns = warmup + iterations
             for (runIdx in 0 until totalRuns) {
                 val done = CompletableDeferred<Double>()
                 val startNs = System.nanoTime()
-                // دقیقاً معادل زمان کار روی Main Thread هنگام اجرای LaunchedEffect(Dispatchers.Default)
                 scope.launch {
                     asyncBlock()
                     done.complete((System.nanoTime() - startNs) / 1_000_000.0)
                 }
-                val mainDispatchMs = (System.nanoTime() - startNs) / 1_000_000.0
+                val dispatchOverheadMs = (System.nanoTime() - startNs) / 1_000_000.0
                 val totalMs = runBlocking { done.await() }
 
                 if (runIdx == 0) {
-                    coldMainMs = mainDispatchMs
+                    coldDispatchMs = dispatchOverheadMs
                     coldTotalMs = totalMs
                 }
                 if (runIdx >= warmup) {
                     val idx = runIdx - warmup
-                    mainDispatchSamples[idx] = mainDispatchMs
+                    dispatchOverheadSamples[idx] = dispatchOverheadMs
                     totalSamples[idx] = totalMs
                 }
             }
 
-            mainDispatchSamples.sort()
+            dispatchOverheadSamples.sort()
             totalSamples.sort()
             val p95Idx = (ceil(iterations * 0.95).toInt() - 1).coerceIn(0, iterations - 1)
             println(
                 String.format(
                     Locale.US,
-                    "PHASE1_BENCH | %-50s | W=%d N=%d | cold=%8.2f ms | median=%8.2f ms | p95=%8.2f ms | max=%8.2f ms | mainThreadBlockMedian=%6.3f ms (cold=%6.3f ms)",
+                    "PHASE1_BENCH | %-50s | W=%d N=%d | cold=%8.2f ms | median=%8.2f ms | p95=%8.2f ms | max=%8.2f ms | coroutineDispatchOverheadMedian=%6.3f ms (cold=%6.3f ms)",
                     name,
                     warmup,
                     iterations,
@@ -173,8 +181,8 @@ class ZarNegarPhase1OptimizationVerificationTest {
                     totalSamples[iterations / 2],
                     totalSamples[p95Idx],
                     totalSamples[iterations - 1],
-                    mainDispatchSamples[iterations / 2],
-                    coldMainMs
+                    dispatchOverheadSamples[iterations / 2],
+                    coldDispatchMs
                 )
             )
         } finally {
@@ -824,20 +832,73 @@ class ZarNegarPhase1OptimizationVerificationTest {
             fallback18kMarketPrice = 8_500_000L
         )
 
-        // تطبیق دقیق با GOLDEN_BAL_A ثبت‌شده قبل از بهینه‌سازی
+        // مرجع مستقیم محاسباتی (بدون تغییر در فرمول‌های حسابداری) جهت تطبیق ۱۰۰٪ تمام ۵۸ فیلد GoldBalanceCalculation
+        val directRefBalA = calculateGoldBalance(
+            invoices = ds.invoices.filter { it.invoiceType != "BUY" },
+            includeWageInProfit = true,
+            onlyVoided = false,
+            meltBatches = ds.meltBatches,
+            includeMeltPnLInProfit = true,
+            manualAbshodehItems = manualAbshodeh,
+            directClosedCredits = ds.credits,
+            fallback18kMarketPrice = 6_000_000L
+        )
+        assertEquals("تمام ۵۸ فیلد GoldBalanceCalculation باید ۱۰۰٪ برابر نسخه مرجع باشند", directRefBalA, snapA1.calc)
+        assertEquals("خروجی sync و async باید کاملاً یکسان باشد", snapA1.calc, snapA2.calc)
+
+        // تطبیق دقیق فیلدهای اصلی و تکمیلی با مقادیر مرجع GOLDEN_BAL_A
         assertEquals(5, snapA1.calc.invoicesCount)
         assertEquals(3, snapA1.calc.activeInvoicesCount)
         assertEquals(3, snapA1.calc.voidedInvoicesCount)
+        assertEquals(17.5, snapA1.calc.grossWeightTotal, 0.0001)
+        assertEquals(0.0, snapA1.calc.stoneDeductionTotal, 0.0001)
         assertEquals(17.5, snapA1.calc.netGoldWeightTotal, 0.0001)
+        assertEquals(directRefBalA.mesghal18kEquivalent, snapA1.calc.mesghal18kEquivalent, 0.00001)
+        assertEquals(directRefBalA.mesghal17kEquivalent, snapA1.calc.mesghal17kEquivalent, 0.00001)
+        assertEquals(directRefBalA.rawGoldValueTotal, snapA1.calc.rawGoldValueTotal)
+        assertEquals(6_240_000L, snapA1.calc.weightedAvgPricePerGram)
+        assertEquals(directRefBalA.voidedGrossWeightTotal, snapA1.calc.voidedGrossWeightTotal, 0.0001)
+        assertEquals(directRefBalA.voidedStoneDeductionTotal, snapA1.calc.voidedStoneDeductionTotal, 0.0001)
+        assertEquals(directRefBalA.voidedNetGoldWeightTotal, snapA1.calc.voidedNetGoldWeightTotal, 0.0001)
+        assertEquals(directRefBalA.voidedProfitTotal, snapA1.calc.voidedProfitTotal)
+        assertEquals(directRefBalA.voidedWageTotal, snapA1.calc.voidedWageTotal)
+        assertEquals(directRefBalA.voidedRevenueTotal, snapA1.calc.voidedRevenueTotal)
+        assertEquals(directRefBalA.voidedRefundTotal, snapA1.calc.voidedRefundTotal)
+        assertEquals(directRefBalA.voidedCreditIssuedTotal, snapA1.calc.voidedCreditIssuedTotal)
+        assertEquals(directRefBalA.voidedDebtOffsetTotal, snapA1.calc.voidedDebtOffsetTotal)
+        assertEquals(directRefBalA.totalInitialGrossWeight, snapA1.calc.totalInitialGrossWeight, 0.0001)
+        assertEquals(directRefBalA.totalInitialNetWeight, snapA1.calc.totalInitialNetWeight, 0.0001)
+        assertEquals(directRefBalA.totalInitialRevenue, snapA1.calc.totalInitialRevenue)
+        assertEquals(directRefBalA.profitAmountTotal, snapA1.calc.profitAmountTotal)
+        assertEquals(directRefBalA.wageAmountTotal, snapA1.calc.wageAmountTotal)
+        assertEquals(directRefBalA.taxAmountTotal, snapA1.calc.taxAmountTotal)
+        assertEquals(directRefBalA.accessoriesTotal, snapA1.calc.accessoriesTotal)
+        assertEquals(directRefBalA.discountTotal, snapA1.calc.discountTotal)
+        assertEquals(directRefBalA.grossOperatingProfit, snapA1.calc.grossOperatingProfit)
+        assertEquals(16_412_680L, snapA1.calc.netOperatingProfit)
+        assertEquals(2.6302, snapA1.calc.netProfitGoldWeightEquivalent, 0.0001)
         assertEquals(129_689_471L, snapA1.calc.totalRevenue)
         assertEquals(109_689_471L, snapA1.calc.totalCollected)
         assertEquals(20_000_000L, snapA1.calc.totalReceivable)
-        assertEquals(16_412_680L, snapA1.calc.netOperatingProfit)
-        assertEquals(2.6302, snapA1.calc.netProfitGoldWeightEquivalent, 0.0001)
-        assertEquals(6_240_000L, snapA1.calc.weightedAvgPricePerGram)
+        assertEquals(directRefBalA.collectionRatePercent, snapA1.calc.collectionRatePercent, 0.0001)
+        assertEquals(directRefBalA.settledInvoicesCount, snapA1.calc.settledInvoicesCount)
+        assertEquals(directRefBalA.unsettledInvoicesCount, snapA1.calc.unsettledInvoicesCount)
+        assertEquals(directRefBalA.appliedCreditTotal, snapA1.calc.appliedCreditTotal)
+        assertEquals(directRefBalA.cashCollectedTotal, snapA1.calc.cashCollectedTotal)
+        assertEquals(directRefBalA.creditSurplusRefundedTotal, snapA1.calc.creditSurplusRefundedTotal)
+        assertEquals(directRefBalA.directCreditCashRefundTotal, snapA1.calc.directCreditCashRefundTotal)
+        assertEquals(directRefBalA.meltBatchesCount, snapA1.calc.meltBatchesCount)
+        assertEquals(directRefBalA.inMeltingBatchesCount, snapA1.calc.inMeltingBatchesCount)
+        assertEquals(directRefBalA.completedMeltingBatchesCount, snapA1.calc.completedMeltingBatchesCount)
+        assertEquals(directRefBalA.meltNetProfitOrLossTotal, snapA1.calc.meltNetProfitOrLossTotal)
+        assertEquals(1, snapA1.calc.manualAbshodehCount)
+        assertEquals(350_000L, snapA1.calc.manualAbshodehMeltingFeeTotal)
+        assertEquals(150_000L, snapA1.calc.manualAbshodehBurnedExpenseTotal)
+        assertEquals(directRefBalA.coinsCountTotal, snapA1.calc.coinsCountTotal)
+        assertEquals(directRefBalA.voidedCoinsCountTotal, snapA1.calc.voidedCoinsCountTotal)
+        assertEquals(directRefBalA.unbarcodedItems, snapA1.calc.unbarcodedItems)
         // وقتی avgPrice > 0 است، نرخ لحظه‌ای هیچ نقشی ندارد و dependsOnFallback18kPrice باید false باشد
         assertFalse("نباید به نرخ لحظه‌ای ۱۸ عیار وابسته باشد وقتی avgPrice > 0 است", snapA1.dependsOnFallback18kPrice)
-        assertEquals(snapA1.calc, snapA2.calc)
 
         // حالت بحرانی: بدون فاکتور و بدون پارت ذوب، فقط آبشده دستی -> dependsOnFallback18kPrice باید true باشد
         val snapFallback1 = computeGoldBalanceDialogSnapshotAsync(
@@ -868,12 +929,23 @@ class ZarNegarPhase1OptimizationVerificationTest {
             includeMeltPnLInProfit = true,
             fallback18kMarketPrice = 8_500_000L
         )
+        val directRefFallback1 = calculateGoldBalance(
+            invoices = emptyList(),
+            includeWageInProfit = true,
+            onlyVoided = false,
+            meltBatches = emptyList(),
+            includeMeltPnLInProfit = true,
+            manualAbshodehItems = manualAbshodeh,
+            directClosedCredits = emptyList(),
+            fallback18kMarketPrice = 6_000_000L
+        )
+        assertEquals(directRefFallback1, snapFallback1.calc)
         assertTrue("در نبود فاکتور و پارت ذوب، وابستگی به نرخ لحظه‌ای باید حفظ شود", snapFallback1.dependsOnFallback18kPrice)
         assertEquals(-500_000L, snapFallback1.calc.netOperatingProfit)
         assertEquals(-0.0833, snapFallback1.calc.netProfitGoldWeightEquivalent, 0.0001)
         assertEquals(-0.0588, snapFallback2.calc.netProfitGoldWeightEquivalent, 0.0001)
 
-        // تطبیق دقیق با GOLDEN_SALES ثبت‌شده قبل از بهینه‌سازی
+        // تطبیق دقیق تمام ۳۰ فیلد SalesDetailedReportSummary با نسخه مرجع و GOLDEN_SALES
         val salesSnap = SellerInvoicesListProcessor.computeSalesReportSnapshotAsync(
             allInvoices = ds.invoices,
             allCustomerCredits = ds.credits,
@@ -883,12 +955,30 @@ class ZarNegarPhase1OptimizationVerificationTest {
             startOf30DaysMs = 0L,
             includeWageInProfit = true
         )
+        val directRefSales = SalesDetailedReportSummary.calculate(
+            invoices = ds.invoices,
+            includeWageInProfit = true,
+            directClosedCredits = ds.credits
+        )
+        assertEquals("تمام ۳۰ فیلد SalesDetailedReportSummary باید ۱۰۰٪ برابر نسخه مرجع باشند", directRefSales, salesSnap.summary)
         assertEquals(3, salesSnap.summary.totalCount)
         assertEquals(129_689_471L, salesSnap.summary.totalSales)
         assertEquals(109_689_471L, salesSnap.summary.totalPaid)
         assertEquals(20_000_000L, salesSnap.summary.totalDebt)
         assertEquals(18_797_680L, salesSnap.summary.netOperatingProfit)
         assertEquals(17.5, salesSnap.summary.totalNetWeightAll, 0.0001)
+        assertEquals(17.5, salesSnap.summary.totalPureGoldWeight, 0.0001)
+        assertEquals(17.5, salesSnap.summary.gold18kWeight, 0.0001)
+        assertEquals(directRefSales.totalWage, salesSnap.summary.totalWage)
+        assertEquals(directRefSales.totalProfit, salesSnap.summary.totalProfit)
+        assertEquals(directRefSales.totalTax, salesSnap.summary.totalTax)
+        assertEquals(directRefSales.totalAccessories, salesSnap.summary.totalAccessories)
+        assertEquals(directRefSales.totalDiscount, salesSnap.summary.totalDiscount)
+        assertEquals(directRefSales.totalCashCollected, salesSnap.summary.totalCashCollected)
+        assertEquals(directRefSales.totalCreditApplied, salesSnap.summary.totalCreditApplied)
+        assertEquals(directRefSales.directCreditCashRefundTotal, salesSnap.summary.directCreditCashRefundTotal)
+        assertEquals(directRefSales.coinsList, salesSnap.summary.coinsList)
+        assertEquals(directRefSales.unbarcodedItems, salesSnap.summary.unbarcodedItems)
     }
 
     /**
@@ -1091,7 +1181,7 @@ class ZarNegarPhase1OptimizationVerificationTest {
         measureBench("PERF01_InventoryReport_100x500_Sync", warmup = 1, iterations = 5, trackHeap = true) {
             InventoryReportUtil.buildInventoryReport(inv100, fac500, null, false, 1403)
         }
-        measureMainThreadDispatchVsTotal("PERF01_InventoryReport_100x500_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF01_InventoryReport_100x500_Async", warmup = 1, iterations = 5) {
             InventoryReportUtil.buildInventoryReportAsync(inv100, fac500, null, false, 1403)
         }
 
@@ -1100,7 +1190,7 @@ class ZarNegarPhase1OptimizationVerificationTest {
         measureBench("PERF01_InventoryReport_1000x5000_Sync", warmup = 1, iterations = 5, trackHeap = true) {
             InventoryReportUtil.buildInventoryReport(inv1k, fac5k, null, false, 1403)
         }
-        measureMainThreadDispatchVsTotal("PERF01_InventoryReport_1000x5000_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF01_InventoryReport_1000x5000_Async", warmup = 1, iterations = 5) {
             InventoryReportUtil.buildInventoryReportAsync(inv1k, fac5k, null, false, 1403)
         }
 
@@ -1109,7 +1199,7 @@ class ZarNegarPhase1OptimizationVerificationTest {
         measureBench("PERF01_InventoryReport_2000x10000_Sync", warmup = 1, iterations = 5, trackHeap = true) {
             InventoryReportUtil.buildInventoryReport(inv2k, fac10k, null, false, 1403)
         }
-        measureMainThreadDispatchVsTotal("PERF01_InventoryReport_2000x10000_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF01_InventoryReport_2000x10000_Async", warmup = 1, iterations = 5) {
             InventoryReportUtil.buildInventoryReportAsync(inv2k, fac10k, null, false, 1403)
         }
 
@@ -1118,12 +1208,12 @@ class ZarNegarPhase1OptimizationVerificationTest {
         measureBench("PERF01_InventoryReport_10000x50000_Sync", warmup = 1, iterations = 3, trackHeap = true) {
             InventoryReportUtil.buildInventoryReport(inv10k, fac50k, null, false, 1403)
         }
-        measureMainThreadDispatchVsTotal("PERF01_InventoryReport_10000x50000_Async", warmup = 1, iterations = 3) {
+        measureCoroutineDispatchOverheadVsTotal("PERF01_InventoryReport_10000x50000_Async", warmup = 1, iterations = 3) {
             InventoryReportUtil.buildInventoryReportAsync(inv10k, fac50k, null, false, 1403)
         }
 
         // --- PERF-05: Financial Reports Off Main Thread ---
-        measureMainThreadDispatchVsTotal("PERF05_GoldBalance_Light_500_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF05_GoldBalance_Light_500_Async", warmup = 1, iterations = 5) {
             computeGoldBalanceDialogSnapshotAsync(
                 allInvoices = fac500, allMeltBatches = emptyList(), allInventory = inv100,
                 allCustomerCredits = emptyList(), selectedTimeframe = 0,
@@ -1131,7 +1221,7 @@ class ZarNegarPhase1OptimizationVerificationTest {
                 includeWageInProfit = true, includeMeltPnLInProfit = true, fallback18kMarketPrice = 6_200_000L
             )
         }
-        measureMainThreadDispatchVsTotal("PERF05_GoldBalance_Medium_5k_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF05_GoldBalance_Medium_5k_Async", warmup = 1, iterations = 5) {
             computeGoldBalanceDialogSnapshotAsync(
                 allInvoices = fac5k, allMeltBatches = emptyList(), allInventory = inv1k,
                 allCustomerCredits = emptyList(), selectedTimeframe = 0,
@@ -1139,7 +1229,7 @@ class ZarNegarPhase1OptimizationVerificationTest {
                 includeWageInProfit = true, includeMeltPnLInProfit = true, fallback18kMarketPrice = 6_200_000L
             )
         }
-        measureMainThreadDispatchVsTotal("PERF05_GoldBalance_Heavy_50k_Async", warmup = 1, iterations = 3) {
+        measureCoroutineDispatchOverheadVsTotal("PERF05_GoldBalance_Heavy_50k_Async", warmup = 1, iterations = 3) {
             computeGoldBalanceDialogSnapshotAsync(
                 allInvoices = fac50k, allMeltBatches = emptyList(), allInventory = inv10k,
                 allCustomerCredits = emptyList(), selectedTimeframe = 0,
@@ -1148,19 +1238,19 @@ class ZarNegarPhase1OptimizationVerificationTest {
             )
         }
 
-        measureMainThreadDispatchVsTotal("PERF05_SalesSummary_Light_500_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF05_SalesSummary_Light_500_Async", warmup = 1, iterations = 5) {
             SellerInvoicesListProcessor.computeSalesReportSnapshotAsync(
                 allInvoices = fac500, allCustomerCredits = emptyList(), selectedTimeframe = 0,
                 startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, includeWageInProfit = true
             )
         }
-        measureMainThreadDispatchVsTotal("PERF05_SalesSummary_Medium_5k_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF05_SalesSummary_Medium_5k_Async", warmup = 1, iterations = 5) {
             SellerInvoicesListProcessor.computeSalesReportSnapshotAsync(
                 allInvoices = fac5k, allCustomerCredits = emptyList(), selectedTimeframe = 0,
                 startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, includeWageInProfit = true
             )
         }
-        measureMainThreadDispatchVsTotal("PERF05_SalesSummary_Heavy_50k_Async", warmup = 1, iterations = 3) {
+        measureCoroutineDispatchOverheadVsTotal("PERF05_SalesSummary_Heavy_50k_Async", warmup = 1, iterations = 3) {
             SellerInvoicesListProcessor.computeSalesReportSnapshotAsync(
                 allInvoices = fac50k, allCustomerCredits = emptyList(), selectedTimeframe = 0,
                 startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, includeWageInProfit = true
@@ -1168,33 +1258,33 @@ class ZarNegarPhase1OptimizationVerificationTest {
         }
 
         // --- PERF-10: Inventory Active-View-Only + Protection + Edit History ---
-        measureMainThreadDispatchVsTotal("PERF10_InvMasterView_Light_100_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF10_InvMasterView_Light_100_Async", warmup = 1, iterations = 5) {
             InventoryListProcessor.computeActiveViewAsync(inv100, "", "موجود", "همه", "همه", isDetailedPartView = false)
         }
-        measureMainThreadDispatchVsTotal("PERF10_InvMasterView_Medium_1k_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF10_InvMasterView_Medium_1k_Async", warmup = 1, iterations = 5) {
             InventoryListProcessor.computeActiveViewAsync(inv1k, "", "موجود", "همه", "همه", isDetailedPartView = false)
         }
-        measureMainThreadDispatchVsTotal("PERF10_InvMasterView_Heavy_10k_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF10_InvMasterView_Heavy_10k_Async", warmup = 1, iterations = 5) {
             InventoryListProcessor.computeActiveViewAsync(inv10k, "", "موجود", "همه", "همه", isDetailedPartView = false)
         }
-        measureMainThreadDispatchVsTotal("PERF10_InvDetailView_Heavy_10k_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF10_InvDetailView_Heavy_10k_Async", warmup = 1, iterations = 5) {
             InventoryListProcessor.computeActiveViewAsync(inv10k, "", "موجود", "همه", "همه", isDetailedPartView = true)
         }
-        measureMainThreadDispatchVsTotal("PERF10_InvProtection_Heavy_10kx50k_Async", warmup = 1, iterations = 3) {
+        measureCoroutineDispatchOverheadVsTotal("PERF10_InvProtection_Heavy_10kx50k_Async", warmup = 1, iterations = 3) {
             InventoryListProcessor.computeProtectionSetsAsync(inv10k, emptyList(), fac50k)
         }
-        measureMainThreadDispatchVsTotal("PERF10_InvEditHistory_Heavy_10kx50k_Async", warmup = 1, iterations = 3) {
+        measureCoroutineDispatchOverheadVsTotal("PERF10_InvEditHistory_Heavy_10kx50k_Async", warmup = 1, iterations = 3) {
             InventoryListProcessor.computeHasInvoiceHistoryForModelAsync(inv10k.last(), inv10k, fac50k)
         }
 
         // --- PERF-15: Invoice Cards Preprocess vs Scroll Re-parse ---
-        measureMainThreadDispatchVsTotal("PERF15_InvoicesList_Light_500_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF15_InvoicesList_Light_500_Async", warmup = 1, iterations = 5) {
             SellerInvoicesListProcessor.computeSellerInvoicesListSnapshotAsync(fac500, "", 0, "ALL")
         }
-        measureMainThreadDispatchVsTotal("PERF15_InvoicesList_Medium_5k_Async", warmup = 1, iterations = 5) {
+        measureCoroutineDispatchOverheadVsTotal("PERF15_InvoicesList_Medium_5k_Async", warmup = 1, iterations = 5) {
             SellerInvoicesListProcessor.computeSellerInvoicesListSnapshotAsync(fac5k, "", 0, "ALL")
         }
-        measureMainThreadDispatchVsTotal("PERF15_InvoicesList_Heavy_50k_Async", warmup = 1, iterations = 3) {
+        measureCoroutineDispatchOverheadVsTotal("PERF15_InvoicesList_Heavy_50k_Async", warmup = 1, iterations = 3) {
             SellerInvoicesListProcessor.computeSellerInvoicesListSnapshotAsync(fac50k, "", 0, "ALL")
         }
 
@@ -1226,5 +1316,261 @@ class ZarNegarPhase1OptimizationVerificationTest {
         val heapAfter50k = usedHeapKb()
         println("PHASE1_MEM | SellerInvoicesListSnapshot(50k) | items=${snap50k.items.size} | retainedHeapDelta=${heapAfter50k - heapBefore50k} KB")
         assertEquals(50_000, snap50k.items.size)
+    }
+
+    /**
+     * ۶) تست ضد-Race-Condition و تغییر سریع هم‌زمان قیمت، بازه زمانی، فاکتورها و تنظیمات سود
+     * در GoldBalanceComputationCoordinator با پایان یافتن خارج از ترتیب (Out-of-Order Completion).
+     */
+    @Test
+    fun race06_goldBalanceCoordinatorPreventsStaleOverwriteAndPreservesPriceGating() = runBlocking {
+        val ds = buildRichEdgeCaseDataset()
+        val coordinator = GoldBalanceComputationCoordinator()
+
+        val keyTf0 = GoldBalanceCoreRequestKey(
+            allInvoices = ds.invoices,
+            allMeltBatches = ds.meltBatches,
+            allInventory = ds.items,
+            allCustomerCredits = ds.credits,
+            selectedTimeframe = 0, // همه
+            startOfTodayMs = 0L,
+            startOf7DaysMs = 0L,
+            startOf30DaysMs = 0L,
+            startOf90DaysMs = 0L,
+            includeWageInProfit = true,
+            includeMeltPnLInProfit = true
+        )
+        val keyTf5Unsettled = keyTf0.copy(selectedTimeframe = 5) // اقساطی باز
+        val keyTf5NoWage = keyTf5Unsettled.copy(includeWageInProfit = false)
+        val keyTf5UpdatedInvoices = keyTf5NoWage.copy(allInvoices = ds.invoices.filter { it.id != 101L })
+
+        // ۱) درخواست ۱ (بازه همه) شروع می‌شود ولی هنوز تمام نشده -> هم‌زمان بازه به ۵ (اقساطی باز) و قیمت تغییر می‌کند
+        val seq1 = coordinator.requestComputation(keyTf0, 6_000_000L)
+        assertNotNull(seq1)
+        assertFalse("تا پیش از انتشار نتیجه، خروجی نباید معتبر باشد", coordinator.isResultValidFor(keyTf0, 6_000_000L))
+
+        val seq2 = coordinator.requestComputation(keyTf5Unsettled, 6_500_000L)
+        assertNotNull(seq2)
+        assertTrue(seq2!! > seq1!!)
+
+        // محاسبه جدید (seq2) زودتر از محاسبه قدیمی (seq1) تمام می‌شود
+        val snapTf5 = computeGoldBalanceDialogSnapshotAsync(
+            allInvoices = keyTf5Unsettled.allInvoices,
+            allMeltBatches = keyTf5Unsettled.allMeltBatches,
+            allInventory = keyTf5Unsettled.allInventory,
+            allCustomerCredits = keyTf5Unsettled.allCustomerCredits,
+            selectedTimeframe = keyTf5Unsettled.selectedTimeframe,
+            startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, startOf90DaysMs = 0L,
+            includeWageInProfit = keyTf5Unsettled.includeWageInProfit,
+            includeMeltPnLInProfit = keyTf5Unsettled.includeMeltPnLInProfit,
+            fallback18kMarketPrice = 6_500_000L
+        )
+        val snapTf0Stale = computeGoldBalanceDialogSnapshotAsync(
+            allInvoices = keyTf0.allInvoices,
+            allMeltBatches = keyTf0.allMeltBatches,
+            allInventory = keyTf0.allInventory,
+            allCustomerCredits = keyTf0.allCustomerCredits,
+            selectedTimeframe = keyTf0.selectedTimeframe,
+            startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, startOf90DaysMs = 0L,
+            includeWageInProfit = keyTf0.includeWageInProfit,
+            includeMeltPnLInProfit = keyTf0.includeMeltPnLInProfit,
+            fallback18kMarketPrice = 6_000_000L
+        )
+
+        val pub2 = coordinator.tryPublish(seq2, keyTf5Unsettled, snapTf5)
+        assertTrue("آخرین درخواست معتبر باید پذیرفته شود", pub2.accepted)
+        assertNull(pub2.followUpRequestSeq)
+        assertTrue(coordinator.isResultValidFor(keyTf5Unsettled, 6_500_000L))
+        assertEquals(1, coordinator.publishedSnapshot!!.calc.invoicesCount) // فقط INV-101 اقساطی باز
+
+        // ۲) حالا محاسبه قدیمی seq1 با تأخیر می‌رسد (Out-of-Order) -> باید قاطعانه رد شود و نتیجه seq2 را بازنویسی نکند!
+        val pub1Stale = coordinator.tryPublish(seq1, keyTf0, snapTf0Stale)
+        assertFalse("محاسبه قدیمی (Out-of-Order) نباید اجازه بازنویسی نتیجه جدید را داشته باشد", pub1Stale.accepted)
+        assertEquals(keyTf5Unsettled, coordinator.publishedCoreKey)
+        assertEquals(1, coordinator.publishedSnapshot!!.calc.invoicesCount)
+        assertTrue(coordinator.isResultValidFor(keyTf5Unsettled, 6_500_000L))
+
+        // ۳) تیک قیمت لحظه‌ای وقتی dependsOnFallback18kPrice == false است -> هیچ بازمحاسبه‌ای شروع نمی‌شود و وضعیت همچنان معتبر است
+        assertFalse(coordinator.publishedSnapshot!!.dependsOnFallback18kPrice)
+        val skippedSeq = coordinator.requestComputation(keyTf5Unsettled, 7_200_000L)
+        assertNull("در صورت عدم وابستگی به نرخ لحظه‌ای نباید بازمحاسبه انجام شود", skippedSeq)
+        assertTrue(coordinator.isResultValidFor(keyTf5Unsettled, 7_200_000L))
+
+        // ۴) تغییر سریع پشت سر هم تنظیمات سود (includeWageInProfit) و لیست فاکتورها
+        val seq3 = coordinator.requestComputation(keyTf5NoWage, 7_200_000L)
+        val seq4 = coordinator.requestComputation(keyTf5UpdatedInvoices, 7_300_000L)
+        assertNotNull(seq3)
+        assertNotNull(seq4)
+        assertFalse("هنگام تغییر فیلتر/فاکتور، دکمه‌های PDF/Excel باید غیرفعال (نامعتبر) باشند", coordinator.isResultValidFor(keyTf5UpdatedInvoices, 7_300_000L))
+
+        val snap4 = computeGoldBalanceDialogSnapshotAsync(
+            allInvoices = keyTf5UpdatedInvoices.allInvoices,
+            allMeltBatches = keyTf5UpdatedInvoices.allMeltBatches,
+            allInventory = keyTf5UpdatedInvoices.allInventory,
+            allCustomerCredits = keyTf5UpdatedInvoices.allCustomerCredits,
+            selectedTimeframe = keyTf5UpdatedInvoices.selectedTimeframe,
+            startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, startOf90DaysMs = 0L,
+            includeWageInProfit = keyTf5UpdatedInvoices.includeWageInProfit,
+            includeMeltPnLInProfit = keyTf5UpdatedInvoices.includeMeltPnLInProfit,
+            fallback18kMarketPrice = 7_300_000L
+        )
+        assertFalse("seq3 منقضی‌شده باید رد شود", coordinator.tryPublish(seq3!!, keyTf5NoWage, snapTf5).accepted)
+        assertTrue("seq4 معتبر باید پذیرفته شود", coordinator.tryPublish(seq4!!, keyTf5UpdatedInvoices, snap4).accepted)
+        assertEquals(0, coordinator.publishedSnapshot!!.calc.invoicesCount)
+        assertTrue(coordinator.isResultValidFor(keyTf5UpdatedInvoices, 7_300_000L))
+
+        // ۵) سناریوی وابستگی واقعی به fallback18kMarketPrice (فقط آبشده دستی بدون فاکتور و بدون پارت ذوب):
+        // تغییر قیمت حین اجرای محاسبه باید یک درخواست تکمیلی هماهنگ تولید کند و تا پایان آن نتیجه نهایی معتبر اعلام نشود
+        val manualAbshodehOnlyKey = GoldBalanceCoreRequestKey(
+            allInvoices = emptyList(),
+            allMeltBatches = emptyList(),
+            allInventory = listOf(ds.items.first { it.id == 14L }),
+            allCustomerCredits = emptyList(),
+            selectedTimeframe = 0,
+            startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, startOf90DaysMs = 0L,
+            includeWageInProfit = true,
+            includeMeltPnLInProfit = true
+        )
+        val seqFb1 = coordinator.requestComputation(manualAbshodehOnlyKey, 6_000_000L)
+        assertNotNull(seqFb1)
+        // در حین محاسبه، نرخ لحظه‌ای به 8,500,000 تغییر می‌کند
+        val midFlightTick = coordinator.requestComputation(manualAbshodehOnlyKey, 8_500_000L)
+        assertNull("محاسبه هم‌کلید در حال اجرا لغو نمی‌شود بلکه پس از اتمام نرخ جدید بررسی می‌شود", midFlightTick)
+
+        val snapFb1 = computeGoldBalanceDialogSnapshotAsync(
+            allInvoices = emptyList(), allMeltBatches = emptyList(),
+            allInventory = manualAbshodehOnlyKey.allInventory, allCustomerCredits = emptyList(),
+            selectedTimeframe = 0, startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, startOf90DaysMs = 0L,
+            includeWageInProfit = true, includeMeltPnLInProfit = true, fallback18kMarketPrice = 6_000_000L
+        )
+        val pubFb1 = coordinator.tryPublish(seqFb1!!, manualAbshodehOnlyKey, snapFb1)
+        assertTrue(pubFb1.accepted)
+        assertNotNull("چون خروجی به نرخ لحظه‌ای وابسته است و نرخ حین محاسبه عوض شده، باید follow-up ثبت شود", pubFb1.followUpRequestSeq)
+        assertEquals(8_500_000L, pubFb1.followUpFallbackPrice)
+        assertFalse("تا اتمام follow-up با نرخ 8.5M، خروجی نباید معتبر تلقی شود", coordinator.isResultValidFor(manualAbshodehOnlyKey, 8_500_000L))
+
+        val snapFb2 = computeGoldBalanceDialogSnapshotAsync(
+            allInvoices = emptyList(), allMeltBatches = emptyList(),
+            allInventory = manualAbshodehOnlyKey.allInventory, allCustomerCredits = emptyList(),
+            selectedTimeframe = 0, startOfTodayMs = 0L, startOf7DaysMs = 0L, startOf30DaysMs = 0L, startOf90DaysMs = 0L,
+            includeWageInProfit = true, includeMeltPnLInProfit = true, fallback18kMarketPrice = pubFb1.followUpFallbackPrice
+        )
+        val pubFb2 = coordinator.tryPublish(pubFb1.followUpRequestSeq!!, manualAbshodehOnlyKey, snapFb2)
+        assertTrue(pubFb2.accepted)
+        assertNull(pubFb2.followUpRequestSeq)
+        assertTrue(coordinator.isResultValidFor(manualAbshodehOnlyKey, 8_500_000L))
+        assertEquals(-0.0588, coordinator.publishedSnapshot!!.calc.netProfitGoldWeightEquivalent, 0.0001)
+    }
+
+    /**
+     * ۷) تست رفتار Fail-Safe محافظت حذف (blockedDeleteItemIds) و سابقه فاکتور (hasInvoiceHistoryForModel)
+     * در بارگذاری اولیه و در هر تغییر کلید بعدی (بدون اعتماد به نتیجه کهنه پیش از تکمیل محاسبه جدید).
+     */
+    @Test
+    fun race07_inventoryProtectionAndEditHistoryFailSafeOnInitialAndKeyChanges() = runBlocking {
+        val ds = buildRichEdgeCaseDataset()
+        val cleanCoin = ds.items.first { it.id == 13L } // سکه بانکی بدون سابقه فاکتور
+
+        // --- الف) محافظت حذف (blockedDeleteItemIds) ---
+        val key1 = InventoryProtectionKey(ds.items, ds.activeCart, ds.invoices)
+        val emptyInitialSnap = InventoryProtectionSnapshot()
+
+        // ۱) پیش از تکمیل اولین محاسبه (validatedKey == null): حتی کالای آزاد باید Fail-Safe مسدود (true) باشد
+        assertTrue(
+            "در بارگذاری اولیه پیش از اتمام محاسبه، حذف باید Fail-Safe مسدود باشد",
+            InventoryListProcessor.resolveFailSafeDeleteBlocked(
+                itemId = cleanCoin.id,
+                currentKey = key1,
+                validatedKey = null,
+                snapshot = emptyInitialSnap
+            )
+        )
+
+        // ۲) پس از تکمیل محاسبه برای key1: کالای آزاد (13) مجاز و کالای دارای فاکتور (1) مسدود است
+        val snap1 = InventoryListProcessor.computeProtectionSetsAsync(ds.items, ds.activeCart, ds.invoices)
+        assertFalse(
+            InventoryListProcessor.resolveFailSafeDeleteBlocked(cleanCoin.id, key1, key1, snap1)
+        )
+        assertTrue(
+            InventoryListProcessor.resolveFailSafeDeleteBlocked(1L, key1, key1, snap1)
+        )
+
+        // ۳) کلید تغییر می‌کند (کالای 13 به سبد فروش اضافه می‌شود) -> تا پیش از پایان محاسبه key2،
+        // نتیجه قبلی (snap1 که validatedKey آن key1 است) نباید معتبر تلقی شود و باید فوری Fail-Safe = true شود!
+        val updatedCart = ds.activeCart + InvoiceGoldItem(
+            id = "CM-13_1", title = cleanCoin.title, barcode = cleanCoin.barcode, count = 1
+        )
+        val key2 = InventoryProtectionKey(ds.items, updatedCart, ds.invoices)
+        assertTrue(
+            "بلافاصله پس از تغییر کلید و پیش از اتمام محاسبه جدید، نتیجه قدیمی نباید اجازه حذف بدهد",
+            InventoryListProcessor.resolveFailSafeDeleteBlocked(
+                itemId = cleanCoin.id,
+                currentKey = key2,
+                validatedKey = key1, // نتیجه کهنه!
+                snapshot = snap1
+            )
+        )
+
+        // ۴) پس از اتمام محاسبه key2، مسدودیت واقعی کالای 13 اعمال می‌شود
+        val snap2 = InventoryListProcessor.computeProtectionSetsAsync(ds.items, updatedCart, ds.invoices)
+        assertTrue(
+            InventoryListProcessor.resolveFailSafeDeleteBlocked(cleanCoin.id, key2, key2, snap2)
+        )
+
+        // --- ب) بررسی سابقه فاکتور مدل در EditGoldItemDialog (hasInvoiceHistoryForModel) ---
+        val editKey1 = InventoryEditHistoryKey(cleanCoin, ds.items, ds.invoices)
+
+        // ۱) پیش از اتمام اولین بررسی -> Fail-Safe قفل (true)
+        assertTrue(
+            InventoryListProcessor.resolveFailSafeHasInvoiceHistory(
+                currentKey = editKey1,
+                validatedKey = null,
+                resolvedValue = null
+            )
+        )
+
+        // ۲) پس از اتمام بررسی برای کالای تمیز 13 -> false (مجاز به ویرایش)
+        val resolved1 = InventoryListProcessor.computeHasInvoiceHistoryForModelAsync(cleanCoin, ds.items, ds.invoices)
+        assertFalse(resolved1)
+        assertFalse(
+            InventoryListProcessor.resolveFailSafeHasInvoiceHistory(
+                currentKey = editKey1,
+                validatedKey = editKey1,
+                resolvedValue = resolved1
+            )
+        )
+
+        // ۳) با تغییر کلید (مثلاً ثبت یک فاکتور جدید یا تغییر مدل هدف به کالای 1):
+        // نتیجه قبلی (resolved1 = false با validatedKey = editKey1) بلافاصله بی‌اعتبار و Fail-Safe = true می‌شود!
+        val newInvoiceForCoin = ds.invoices.first().copy(
+            id = 999L,
+            invoiceNumber = "INV-999",
+            itemTitle = cleanCoin.title,
+            itemsJson = InvoiceGoldItem.listToJson(
+                listOf(InvoiceGoldItem(id = "CM-13_1", title = cleanCoin.title, barcode = cleanCoin.barcode, count = 1))
+            )
+        )
+        val editKey2 = InventoryEditHistoryKey(cleanCoin, ds.items, ds.invoices + newInvoiceForCoin)
+        assertTrue(
+            "با هر تغییر کلید در دیالوگ ویرایش، تا تکمیل بررسی جدید باید بلافاصله وضعیت نامشخص و قفل Fail-Safe (true) برقرار شود",
+            InventoryListProcessor.resolveFailSafeHasInvoiceHistory(
+                currentKey = editKey2,
+                validatedKey = editKey1, // نتیجه قبلی false!
+                resolvedValue = resolved1
+            )
+        )
+
+        // ۴) پس از تکمیل بررسی جدید، نتیجه واقعی true برگردانده می‌شود
+        val resolved2 = InventoryListProcessor.computeHasInvoiceHistoryForModelAsync(
+            cleanCoin, ds.items, ds.invoices + newInvoiceForCoin
+        )
+        assertTrue(resolved2)
+        assertTrue(
+            InventoryListProcessor.resolveFailSafeHasInvoiceHistory(
+                currentKey = editKey2,
+                validatedKey = editKey2,
+                resolvedValue = resolved2
+            )
+        )
     }
 }

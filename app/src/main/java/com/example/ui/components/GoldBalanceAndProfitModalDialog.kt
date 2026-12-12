@@ -52,7 +52,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -925,6 +928,107 @@ internal suspend fun computeGoldBalanceDialogSnapshotAsync(
     )
 }
 
+internal data class GoldBalanceCoreRequestKey(
+    val allInvoices: List<SalesInvoiceEntity>,
+    val allMeltBatches: List<MeltBatchEntity>,
+    val allInventory: List<GoldItemEntity>,
+    val allCustomerCredits: List<CustomerCreditEntity>,
+    val selectedTimeframe: Int,
+    val startOfTodayMs: Long,
+    val startOf7DaysMs: Long,
+    val startOf30DaysMs: Long,
+    val startOf90DaysMs: Long,
+    val includeWageInProfit: Boolean,
+    val includeMeltPnLInProfit: Boolean
+)
+
+internal data class GoldBalancePublishResult(
+    val accepted: Boolean,
+    val followUpRequestSeq: Long? = null,
+    val followUpFallbackPrice: Long = 0L
+)
+
+/**
+ * هماهنگ‌کننده تک‌مسیره محاسبات ترازنامه و سود (جلوگیری از Race Condition بین فیلترها، داده‌های مالی و نرخ لحظه‌ای طلا).
+ * - فقط آخرین درخواست معتبر (requestSeq == latestRequestSeq) اجازه انتشار نتیجه در UI را دارد.
+ * - شرط بهینه‌سازی وابستگی به fallback18kMarketPrice کاملاً حفظ می‌شود.
+ */
+internal class GoldBalanceComputationCoordinator {
+    var latestRequestSeq: Long = 0L
+        private set
+    var latestCoreKey: GoldBalanceCoreRequestKey? = null
+        private set
+    var latestObservedFallbackPrice: Long = 0L
+        private set
+    var publishedSnapshot: GoldBalanceDialogSnapshot? = null
+        private set
+    var publishedCoreKey: GoldBalanceCoreRequestKey? = null
+        private set
+    var publishedRequestSeq: Long = 0L
+        private set
+
+    fun requestComputation(
+        coreKey: GoldBalanceCoreRequestKey,
+        fallback18kMarketPrice: Long
+    ): Long? {
+        latestObservedFallbackPrice = fallback18kMarketPrice
+        val sameCore = (coreKey == latestCoreKey)
+        val hasFreshPublishedForCore =
+            publishedSnapshot != null &&
+                publishedCoreKey == coreKey &&
+                publishedRequestSeq == latestRequestSeq
+
+        if (sameCore) {
+            if (hasFreshPublishedForCore) {
+                val snap = publishedSnapshot!!
+                if (!snap.dependsOnFallback18kPrice || snap.fallback18kMarketPriceUsed == fallback18kMarketPrice) {
+                    return null
+                }
+            } else {
+                // محاسبه برای همین coreKey هم‌اکنون در حال اجراست؛ در tryPublish وابستگی به نرخ جدید بررسی می‌شود
+                return null
+            }
+        }
+
+        latestRequestSeq += 1L
+        latestCoreKey = coreKey
+        return latestRequestSeq
+    }
+
+    fun tryPublish(
+        requestSeq: Long,
+        coreKey: GoldBalanceCoreRequestKey,
+        snapshot: GoldBalanceDialogSnapshot
+    ): GoldBalancePublishResult {
+        if (requestSeq != latestRequestSeq || coreKey != latestCoreKey) {
+            return GoldBalancePublishResult(accepted = false)
+        }
+        publishedSnapshot = snapshot
+        publishedCoreKey = coreKey
+        publishedRequestSeq = requestSeq
+
+        if (snapshot.dependsOnFallback18kPrice && snapshot.fallback18kMarketPriceUsed != latestObservedFallbackPrice) {
+            latestRequestSeq += 1L
+            return GoldBalancePublishResult(
+                accepted = true,
+                followUpRequestSeq = latestRequestSeq,
+                followUpFallbackPrice = latestObservedFallbackPrice
+            )
+        }
+        return GoldBalancePublishResult(accepted = true)
+    }
+
+    fun isResultValidFor(
+        coreKey: GoldBalanceCoreRequestKey,
+        fallback18kMarketPrice: Long
+    ): Boolean {
+        val snap = publishedSnapshot ?: return false
+        if (publishedCoreKey != coreKey || publishedRequestSeq != latestRequestSeq) return false
+        if (snap.dependsOnFallback18kPrice && snap.fallback18kMarketPriceUsed != fallback18kMarketPrice) return false
+        return true
+    }
+}
+
 /**
  * دیالوگ رسمی و پیشرفته ترازنامه وزنی طلا و گزارش سود و زیان (Gold Balance & Profit)
  */
@@ -963,23 +1067,20 @@ fun GoldBalanceAndProfitModalDialog(
         else -> "ترازنامه جامع وزنی و سود طلا"
     }
 
-    val latestFallback18kPrice by rememberUpdatedState(fallback18kMarketPrice)
-    var computedSnapshot by remember { mutableStateOf<GoldBalanceDialogSnapshot?>(null) }
-    var isComputing by remember { mutableStateOf(true) }
-
-    // محاسبه اصلی روی Dispatchers.Default با لغو خودکار نتایج قدیمی (Stale) هنگام تغییر سریع فیلترها
-    LaunchedEffect(
+    val currentCoreKey = remember(
         allInvoices,
         allMeltBatches,
         allInventory,
         allCustomerCredits,
         selectedTimeframe,
         startOfTodayMs,
+        startOf7DaysMs,
+        startOf30DaysMs,
+        startOf90DaysMs,
         includeWageInProfit,
         includeMeltPnLInProfit
     ) {
-        isComputing = true
-        val result = computeGoldBalanceDialogSnapshotAsync(
+        GoldBalanceCoreRequestKey(
             allInvoices = allInvoices,
             allMeltBatches = allMeltBatches,
             allInventory = allInventory,
@@ -990,41 +1091,95 @@ fun GoldBalanceAndProfitModalDialog(
             startOf30DaysMs = startOf30DaysMs,
             startOf90DaysMs = startOf90DaysMs,
             includeWageInProfit = includeWageInProfit,
-            includeMeltPnLInProfit = includeMeltPnLInProfit,
-            fallback18kMarketPrice = latestFallback18kPrice
+            includeMeltPnLInProfit = includeMeltPnLInProfit
         )
-        computedSnapshot = result
-        isComputing = false
     }
 
-    // بازمحاسبه در اثر تغییر نرخ لحظه‌ای ۱۸ عیار صرفاً در حالتی که نرخ fallback واقعاً در خروجی مالی مؤثر باشد
-    LaunchedEffect(fallback18kMarketPrice, computedSnapshot?.dependsOnFallback18kPrice) {
-        val current = computedSnapshot ?: return@LaunchedEffect
-        if (current.dependsOnFallback18kPrice && current.fallback18kMarketPriceUsed != fallback18kMarketPrice) {
-            isComputing = true
-            val updated = computeGoldBalanceDialogSnapshotAsync(
-                allInvoices = allInvoices,
-                allMeltBatches = allMeltBatches,
-                allInventory = allInventory,
-                allCustomerCredits = allCustomerCredits,
-                selectedTimeframe = selectedTimeframe,
-                startOfTodayMs = startOfTodayMs,
-                startOf7DaysMs = startOf7DaysMs,
-                startOf30DaysMs = startOf30DaysMs,
-                startOf90DaysMs = startOf90DaysMs,
-                includeWageInProfit = includeWageInProfit,
-                includeMeltPnLInProfit = includeMeltPnLInProfit,
-                fallback18kMarketPrice = fallback18kMarketPrice
-            )
-            computedSnapshot = updated
-            isComputing = false
+    val latestCoreKeyState = rememberUpdatedState(currentCoreKey)
+    val latestFallback18kPriceState = rememberUpdatedState(fallback18kMarketPrice)
+    val coordinator = remember { GoldBalanceComputationCoordinator() }
+
+    var computedSnapshot by remember { mutableStateOf<GoldBalanceDialogSnapshot?>(null) }
+    var publishedCoreKey by remember { mutableStateOf<GoldBalanceCoreRequestKey?>(null) }
+    var publishedRequestSeq by remember { mutableStateOf(0L) }
+    var latestRequestSeq by remember { mutableStateOf(0L) }
+
+    // مسیر واحد و هماهنگ محاسبه روی Dispatchers.Default:
+    // هم تغییر فیلترها/داده‌ها و هم تغییر نرخ لحظه‌ای طلا از طریق یک Coordinator با شماره درخواست یکنواخت مدیریت می‌شوند
+    LaunchedEffect(Unit) {
+        var activeJob: Job? = null
+
+        fun launchCoordinatedComputation(
+            requestSeq: Long,
+            requestCoreKey: GoldBalanceCoreRequestKey,
+            requestFallbackPrice: Long
+        ) {
+            activeJob?.cancel()
+            latestRequestSeq = coordinator.latestRequestSeq
+            activeJob = launch {
+                val result = computeGoldBalanceDialogSnapshotAsync(
+                    allInvoices = requestCoreKey.allInvoices,
+                    allMeltBatches = requestCoreKey.allMeltBatches,
+                    allInventory = requestCoreKey.allInventory,
+                    allCustomerCredits = requestCoreKey.allCustomerCredits,
+                    selectedTimeframe = requestCoreKey.selectedTimeframe,
+                    startOfTodayMs = requestCoreKey.startOfTodayMs,
+                    startOf7DaysMs = requestCoreKey.startOf7DaysMs,
+                    startOf30DaysMs = requestCoreKey.startOf30DaysMs,
+                    startOf90DaysMs = requestCoreKey.startOf90DaysMs,
+                    includeWageInProfit = requestCoreKey.includeWageInProfit,
+                    includeMeltPnLInProfit = requestCoreKey.includeMeltPnLInProfit,
+                    fallback18kMarketPrice = requestFallbackPrice
+                )
+                val publishOutcome = coordinator.tryPublish(
+                    requestSeq = requestSeq,
+                    coreKey = requestCoreKey,
+                    snapshot = result
+                )
+                if (publishOutcome.accepted) {
+                    computedSnapshot = result
+                    publishedCoreKey = requestCoreKey
+                    publishedRequestSeq = requestSeq
+                    latestRequestSeq = coordinator.latestRequestSeq
+                    val followUpSeq = publishOutcome.followUpRequestSeq
+                    if (followUpSeq != null) {
+                        launchCoordinatedComputation(
+                            requestSeq = followUpSeq,
+                            requestCoreKey = requestCoreKey,
+                            requestFallbackPrice = publishOutcome.followUpFallbackPrice
+                        )
+                    }
+                }
+            }
         }
+
+        snapshotFlow { latestCoreKeyState.value to latestFallback18kPriceState.value }
+            .collect { (coreKey, price) ->
+                val seq = coordinator.requestComputation(coreKey, price)
+                if (seq != null) {
+                    launchCoordinatedComputation(
+                        requestSeq = seq,
+                        requestCoreKey = coreKey,
+                        requestFallbackPrice = price
+                    )
+                }
+            }
     }
 
-    val filteredInvoices = computedSnapshot?.filteredInvoices ?: emptyList()
-    val filteredMeltBatches = computedSnapshot?.filteredMeltBatches ?: emptyList()
-    val filteredManualAbshodehItems = computedSnapshot?.filteredManualAbshodehItems ?: emptyList()
-    val calc = computedSnapshot?.calc
+    val isSnapshotValidForCurrentRequest = computedSnapshot != null &&
+        publishedCoreKey == currentCoreKey &&
+        publishedRequestSeq == latestRequestSeq &&
+        (!computedSnapshot!!.dependsOnFallback18kPrice ||
+            computedSnapshot!!.fallback18kMarketPriceUsed == fallback18kMarketPrice)
+    val isComputing = !isSnapshotValidForCurrentRequest
+    // هرگز اعداد متعلق به یک بازه زمانی قدیمی را زیر عنوان بازه زمانی جدید نمایش نده
+    val hasSnapshotForCurrentTimeframe = computedSnapshot != null &&
+        publishedCoreKey?.selectedTimeframe == selectedTimeframe
+
+    val filteredInvoices = if (hasSnapshotForCurrentTimeframe) computedSnapshot?.filteredInvoices ?: emptyList() else emptyList()
+    val filteredMeltBatches = if (hasSnapshotForCurrentTimeframe) computedSnapshot?.filteredMeltBatches ?: emptyList() else emptyList()
+    val filteredManualAbshodehItems = if (hasSnapshotForCurrentTimeframe) computedSnapshot?.filteredManualAbshodehItems ?: emptyList() else emptyList()
+    val calc = if (hasSnapshotForCurrentTimeframe) computedSnapshot?.calc else null
     val weightFmt = remember { DecimalFormat("#,##0.000") }
 
     Dialog(
@@ -1167,6 +1322,7 @@ fun GoldBalanceAndProfitModalDialog(
                             // Export PDF Button
                             Button(
                                 onClick = {
+                                    if (!isSnapshotValidForCurrentRequest) return@Button
                                     val readyCalc = calc ?: return@Button
                                     if (filteredInvoices.isEmpty() && filteredMeltBatches.isEmpty() && filteredManualAbshodehItems.isEmpty()) {
                                         Toast.makeText(context, "داده یا فاکتوری برای گزارش وجود ندارد", Toast.LENGTH_SHORT).show()
@@ -1179,7 +1335,7 @@ fun GoldBalanceAndProfitModalDialog(
                                         )
                                     }
                                 },
-                                enabled = !isComputing && calc != null,
+                                enabled = isSnapshotValidForCurrentRequest,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(42.dp),
@@ -1201,6 +1357,7 @@ fun GoldBalanceAndProfitModalDialog(
                             // Export Excel Button
                             Button(
                                 onClick = {
+                                    if (!isSnapshotValidForCurrentRequest) return@Button
                                     val readyCalc = calc ?: return@Button
                                     if (filteredInvoices.isEmpty() && filteredMeltBatches.isEmpty() && filteredManualAbshodehItems.isEmpty()) {
                                         Toast.makeText(context, "داده یا فاکتوری برای خروجی اکسل وجود ندارد", Toast.LENGTH_SHORT).show()
@@ -1213,7 +1370,7 @@ fun GoldBalanceAndProfitModalDialog(
                                         )
                                     }
                                 },
-                                enabled = !isComputing && calc != null,
+                                enabled = isSnapshotValidForCurrentRequest,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(42.dp),

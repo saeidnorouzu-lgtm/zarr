@@ -178,12 +178,13 @@ import com.example.data.model.GoldType
 import com.example.data.model.InvoiceGoldItem
 import com.example.data.util.GoldBarcodeUtil
 import com.example.data.util.InventoryActiveViewSnapshot
+import com.example.data.util.InventoryEditHistoryKey
 import com.example.data.util.InventoryListProcessor
+import com.example.data.util.InventoryProtectionKey
 import com.example.data.util.InventoryProtectionSnapshot
 import com.example.data.util.InventoryStatsSnapshot
 import com.example.data.util.InventoryStockChecker
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import com.example.ui.components.BarcodeScannerModal
 import com.example.ui.components.ProductImageViewerDialog
@@ -378,15 +379,26 @@ fun InventoryBottomSheet(
         )
     }
 
-    // محاسبه O(N + M) اقلام داخل سبد فروش و مسدودیت حذف روی Dispatchers.Default
-    var protectionSnapshot by remember { mutableStateOf(InventoryProtectionSnapshot()) }
-    LaunchedEffect(allInventory, uiState.invoiceGoldItems, allSalesInvoices) {
-        protectionSnapshot = InventoryListProcessor.computeProtectionSetsAsync(
+    // محاسبه O(N + M) اقلام داخل سبد فروش و مسدودیت حذف روی Dispatchers.Default با رفتار Fail-Safe در بارگذاری اولیه و هر تغییر ورودی
+    val currentProtectionKey = remember(allInventory, uiState.invoiceGoldItems, allSalesInvoices) {
+        InventoryProtectionKey(
             allInventory = allInventory,
             activeInvoiceCartItems = uiState.invoiceGoldItems,
             allSalesInvoices = allSalesInvoices
         )
     }
+    var protectionSnapshot by remember { mutableStateOf(InventoryProtectionSnapshot()) }
+    var validatedProtectionKey by remember { mutableStateOf<InventoryProtectionKey?>(null) }
+    LaunchedEffect(currentProtectionKey) {
+        val result = InventoryListProcessor.computeProtectionSetsAsync(
+            allInventory = currentProtectionKey.allInventory,
+            activeInvoiceCartItems = currentProtectionKey.activeInvoiceCartItems,
+            allSalesInvoices = currentProtectionKey.allSalesInvoices
+        )
+        protectionSnapshot = result
+        validatedProtectionKey = currentProtectionKey
+    }
+    val isProtectionReadyForCurrentState = validatedProtectionKey == currentProtectionKey
 
     val physicallyPresentItems = statsSnapshot.physicallyPresentItems
     val inactiveCount = statsSnapshot.inactiveCount
@@ -395,7 +407,7 @@ fun InventoryBottomSheet(
     val returnedUnitCount = statsSnapshot.returnedUnitCount
     val inMeltingCount = statsSnapshot.inMeltingCount
     val inMeltingUnitCount = statsSnapshot.inMeltingUnitCount
-    val inCartItemIds = protectionSnapshot.inCartItemIds
+    val inCartItemIds = if (isProtectionReadyForCurrentState) protectionSnapshot.inCartItemIds else emptySet()
     val blockedDeleteItemIds = protectionSnapshot.blockedDeleteItemIds
     val availableCount = statsSnapshot.availableCount
     val inRepairCount = statsSnapshot.inRepairCount
@@ -1164,10 +1176,16 @@ fun InventoryBottomSheet(
                         InventoryItemCard(
                             item = item,
                             isInActiveCart = item.id in inCartItemIds || item.status == GoldItemEntity.STATUS_IN_SALE,
-                            isDeleteBlocked = item.id in blockedDeleteItemIds,
+                            isDeleteBlocked = InventoryListProcessor.resolveFailSafeDeleteBlocked(
+                                itemId = item.id,
+                                currentKey = currentProtectionKey,
+                                validatedKey = validatedProtectionKey,
+                                snapshot = protectionSnapshot
+                            ),
+                            isDeleteProtectionPending = !isProtectionReadyForCurrentState,
                             onShowBarcode = { selectedItemForBarcodeView = item },
                             onEdit = { itemToEdit = item },
-                            onDelete = { itemToDelete = item },
+                            onDelete = { if (isProtectionReadyForCurrentState) itemToDelete = item },
                             onChangeLocation = { newLoc -> viewModel.updateInventoryItemLocation(item.id, newLoc) },
                             onViewInvoices = {
                                 invoiceHistoryIncludeFamily = false
@@ -1204,6 +1222,7 @@ fun InventoryBottomSheet(
                             group = group,
                             inCartItemIds = inCartItemIds,
                             blockedDeleteItemIds = blockedDeleteItemIds,
+                            isDeleteProtectionPending = !isProtectionReadyForCurrentState,
                             onShowBarcode = {
                                 if (group.batches.size == 1) {
                                     selectedItemForBarcodeView = group.batches.first()
@@ -1229,6 +1248,7 @@ fun InventoryBottomSheet(
                                 }
                             },
                             onDelete = {
+                                if (!isProtectionReadyForCurrentState) return@MasterInventoryItemCard
                                 if (group.batches.size == 1) {
                                     // حذف مستقیم تک‌پارت منطبق با فیلتر جاری (بدون هدف‌گیری اشتباه پارت ریشه)
                                     itemToDelete = group.batches.first()
@@ -1256,7 +1276,7 @@ fun InventoryBottomSheet(
                                 itemToCancelMelting = group.batches.firstOrNull { it.status == GoldItemEntity.STATUS_IN_MELTING } ?: group.rootItem
                             },
                             onEditBatch = { batch -> openEditForBatch(batch) },
-                            onDeleteBatch = { batch -> itemToDelete = batch },
+                            onDeleteBatch = { batch -> if (isProtectionReadyForCurrentState) itemToDelete = batch },
                             onShowBatchBarcode = { batch -> selectedItemForBarcodeView = batch },
                             onOpenFullImage = { uri, title, subtitle ->
                                 fullScreenProductImage = Triple(uri, title, subtitle)
@@ -1422,22 +1442,33 @@ fun InventoryBottomSheet(
     // دیالوگ ویرایش مشخصات مدل اصلی (عکس، دسته‌بندی، عنوان مدل، سازنده، توضیحات)
     if (itemToEdit != null) {
         val targetModel = itemToEdit!!
-        // بررسی تاریخچه فاکتور مدل خارج از Main Thread با رفتار Fail-Safe:
-        // تا زمان پایان بررسی در Dispatchers.Default مقدار پیش‌فرض true (قفل امن) نگه داشته می‌شود
-        // تا امکان تغییر غیرمجاز فیلدهای حساس پیش از تکمیل بررسی وجود نداشته باشد.
-        val hasInvoiceHistoryResolved by produceState<Boolean?>(
-            initialValue = null,
-            key1 = targetModel,
-            key2 = allInventory,
-            key3 = allSalesInvoices
-        ) {
-            value = InventoryListProcessor.computeHasInvoiceHistoryForModelAsync(
+        // بررسی تاریخچه فاکتور مدل خارج از Main Thread با رفتار Fail-Safe روی بارگذاری اولیه و هر تغییر کلید:
+        // با هر تغییر targetModel/allInventory/allSalesInvoices، بلافاصله historyValidation?.first != historyKey
+        // برقرار شده و تا تکمیل بررسی جدید در Dispatchers.Default مقدار امن true (قفل فیلدهای حساس) اعمال می‌شود.
+        val historyCheckKey = remember(targetModel, allInventory, allSalesInvoices) {
+            InventoryEditHistoryKey(
                 targetModel = targetModel,
                 allInventory = allInventory,
                 allSalesInvoices = allSalesInvoices
             )
         }
-        val hasInvoiceHistoryForModel = hasInvoiceHistoryResolved ?: true
+        var historyValidation by remember {
+            mutableStateOf<Pair<InventoryEditHistoryKey, Boolean>?>(null)
+        }
+        LaunchedEffect(historyCheckKey) {
+            historyValidation = null
+            val resolved = InventoryListProcessor.computeHasInvoiceHistoryForModelAsync(
+                targetModel = historyCheckKey.targetModel,
+                allInventory = historyCheckKey.allInventory,
+                allSalesInvoices = historyCheckKey.allSalesInvoices
+            )
+            historyValidation = historyCheckKey to resolved
+        }
+        val hasInvoiceHistoryForModel = InventoryListProcessor.resolveFailSafeHasInvoiceHistory(
+            currentKey = historyCheckKey,
+            validatedKey = historyValidation?.first,
+            resolvedValue = historyValidation?.second
+        )
 
         val targetFamilyId = remember(targetModel) {
             if (targetModel.parentId > 0L) targetModel.parentId else targetModel.id
@@ -1826,9 +1857,11 @@ fun InventoryBottomSheet(
                 confirmButton = {
                     Button(
                         onClick = {
+                            if (!isProtectionReadyForCurrentState) return@Button
                             viewModel.deleteInventoryItem(targetDel.id)
                             itemToDelete = null
                         },
+                        enabled = isProtectionReadyForCurrentState,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
                     ) {
                         Text("حذف قطعی", color = Color.White)
@@ -2093,6 +2126,7 @@ private fun MasterInventoryItemCard(
     group: MasterInventoryGroup,
     inCartItemIds: Set<Long> = emptySet(),
     blockedDeleteItemIds: Set<Long> = emptySet(),
+    isDeleteProtectionPending: Boolean = false,
     onShowBarcode: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -2110,7 +2144,8 @@ private fun MasterInventoryItemCard(
     val colors = LocalAppColors.current
     var isExpanded by remember { mutableStateOf(false) }
     val hasInActiveCart = group.batches.any { it.id in inCartItemIds || it.status == GoldItemEntity.STATUS_IN_SALE }
-    val isSingleBatchDeleteBlocked = group.batches.size == 1 && (group.batches.first().id in blockedDeleteItemIds)
+    val isSingleBatchDeleteBlocked = isDeleteProtectionPending ||
+        (group.batches.size == 1 && (group.batches.first().id in blockedDeleteItemIds))
 
     val statusBadgeColor = when (group.masterStatus) {
         GoldItemEntity.STATUS_AVAILABLE -> EmeraldGlow
@@ -2800,9 +2835,10 @@ private fun MasterInventoryItemCard(
                                             modifier = Modifier.size(14.dp)
                                         )
                                     }
-                                    val isBatchDelBlocked = batch.id in blockedDeleteItemIds
+                                    val isBatchDelBlocked = isDeleteProtectionPending || (batch.id in blockedDeleteItemIds)
                                     IconButton(
                                         onClick = { onDeleteBatch(batch) },
+                                        enabled = !isDeleteProtectionPending,
                                         modifier = Modifier.size(26.dp)
                                     ) {
                                         Icon(
@@ -2872,7 +2908,11 @@ private fun MasterInventoryItemCard(
                 }
                 Spacer(modifier = Modifier.width(6.dp))
                 // دکمه حذف
-                IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+                IconButton(
+                    onClick = onDelete,
+                    enabled = !isDeleteProtectionPending,
+                    modifier = Modifier.size(28.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Delete,
                         contentDescription = "حذف قطعه از انبار",
@@ -2890,6 +2930,7 @@ private fun InventoryItemCard(
     item: GoldItemEntity,
     isInActiveCart: Boolean = false,
     isDeleteBlocked: Boolean = false,
+    isDeleteProtectionPending: Boolean = false,
     onShowBarcode: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -3363,7 +3404,11 @@ private fun InventoryItemCard(
                     )
                 }
                 Spacer(modifier = Modifier.width(6.dp))
-                IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+                IconButton(
+                    onClick = onDelete,
+                    enabled = !isDeleteProtectionPending,
+                    modifier = Modifier.size(28.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Delete,
                         contentDescription = "حذف",
