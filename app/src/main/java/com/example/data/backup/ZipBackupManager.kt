@@ -127,6 +127,17 @@ object ZipBackupManager {
             val stagedImageFilesByPath: Map<String, File>,
             override val archiveSizeBytes: Long
         ) : InspectedBackup() {
+            val missingImagesCount: Int
+                get() = maxOf(manifest.missingImagesCount, manifest.missingImages.size)
+
+            val missingImages: List<String>
+                get() = manifest.missingImages
+
+            fun hasIntactStaging(): Boolean {
+                if (stagedImageFilesByPath.isEmpty()) return stagingDir.exists()
+                return stagingDir.exists() && stagedImageFilesByPath.values.all { it.exists() && it.isFile }
+            }
+
             fun cleanupStaging() {
                 ProductImageStorage.unregisterActiveStagingDir(stagingDir)
                 runCatching { stagingDir.deleteRecursively() }
@@ -1104,6 +1115,8 @@ object ZipBackupManager {
             }
         }
 
+        val effectiveMissingCount = maxOf(missingCount, missingList.size)
+
         return BackupManifest(
             format = format,
             formatVersion = formatVersion,
@@ -1113,7 +1126,7 @@ object ZipBackupManager {
             backupJsonSize = backupJsonSize,
             backupJsonSha256 = backupJsonSha256,
             images = images,
-            missingImagesCount = missingCount,
+            missingImagesCount = effectiveMissingCount,
             missingImages = missingList
         )
     }

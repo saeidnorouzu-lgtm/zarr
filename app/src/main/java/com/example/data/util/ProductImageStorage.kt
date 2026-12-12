@@ -50,7 +50,7 @@ object ProductImageStorage {
     const val MAX_SINGLE_IMAGE_BYTES = 25L * 1024L * 1024L
     const val MAX_IMPORT_IMAGE_DIMENSION = 4096
     const val MAX_IMPORT_IMAGE_PIXELS = 16_777_216L // 16 مگاپیکسل (4096x4096)
-    private const val VALIDATION_DECODE_MAX_SIDE = 512
+    internal const val VALIDATION_DECODE_MAX_SIDE = 512
 
     private val SAFE_IMAGE_FILENAME_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]*\\.(webp|png|jpg|jpeg)$", RegexOption.IGNORE_CASE)
     private val CONTENT_ADDRESSED_FILENAME_REGEX = Regex("^img_[0-9a-f]{64}\\.webp$")
@@ -483,8 +483,31 @@ object ProductImageStorage {
         val isValid: Boolean,
         val reason: String? = null,
         val width: Int = 0,
-        val height: Int = 0
+        val height: Int = 0,
+        val decodedWidth: Int = 0,
+        val decodedHeight: Int = 0,
+        val decodeSampleSize: Int = 1
     )
+
+    /**
+     * محاسبه دقیق توان ۲ برای inSampleSize به‌گونه‌ای که هر دو ضلع تصویر Decodeشده
+     * (حتی با گرد کردن روبه‌بالای کدک‌های WebP/JPEG) اکیداً از maxSide (۵۱۲ پیکسل) بیشتر نشود
+     * و نسبت ابعاد تصویر کاملاً حفظ گردد.
+     */
+    internal fun computeValidationDecodeSampleSize(
+        width: Int,
+        height: Int,
+        maxSide: Int = VALIDATION_DECODE_MAX_SIDE
+    ): Int {
+        if (width <= 0 || height <= 0 || maxSide <= 0) return 1
+        var sampleSize = 1
+        while ((width + sampleSize - 1) / sampleSize > maxSide ||
+            (height + sampleSize - 1) / sampleSize > maxSide
+        ) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
 
     /**
      * اعتبارسنجی کامل سلامت فایل تصویر:
@@ -588,13 +611,12 @@ object ProductImageStorage {
             return ImageValidationResult(false, "نوع MIME تصویر ($mime) مجاز نیست.")
         }
 
-        // Decode کامل و کنترل‌شده در محدوده حافظه ایمن (حداکثر ۵۱۲px در هر ضلع)
-        var sampleSize = 1
-        while ((width / (sampleSize * 2)) >= VALIDATION_DECODE_MAX_SIDE ||
-            (height / (sampleSize * 2)) >= VALIDATION_DECODE_MAX_SIDE
-        ) {
-            sampleSize *= 2
-        }
+        // Decode کامل و کنترل‌شده در محدوده حافظه ایمن (اکیداً حداکثر ۵۱۲px در هر ضلع با حفظ نسبت ابعاد)
+        val sampleSize = computeValidationDecodeSampleSize(
+            width = width,
+            height = height,
+            maxSide = VALIDATION_DECODE_MAX_SIDE
+        )
 
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
@@ -607,7 +629,15 @@ object ProductImageStorage {
                 if (bitmap.width <= 0 || bitmap.height <= 0) {
                     ImageValidationResult(false, "بیت‌مپ استخراج‌شده از تصویر نامعتبر است.")
                 } else {
-                    ImageValidationResult(true, null, width, height)
+                    ImageValidationResult(
+                        isValid = true,
+                        reason = null,
+                        width = width,
+                        height = height,
+                        decodedWidth = bitmap.width,
+                        decodedHeight = bitmap.height,
+                        decodeSampleSize = sampleSize
+                    )
                 }
             } finally {
                 bitmap.recycle()

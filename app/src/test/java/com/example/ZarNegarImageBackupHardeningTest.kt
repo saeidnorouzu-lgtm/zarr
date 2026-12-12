@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.backup.ZipBackupManager
 import com.example.data.db.AppDatabase
@@ -89,6 +90,8 @@ class ZarNegarImageBackupHardeningTest {
             vm.onAfterRestoreCommitForTest = null
             vm.onAfterImageTransferIndexForTest = null
             vm.onDuringPostCommitForTest = null
+            vm.onJustBeforeRoomTransactionCommitForTest = null
+            vm.onRightAfterRoomTransactionCommitForTest = null
         }
         if (::db.isInitialized) {
             runCatching { clearDbTables() }
@@ -1000,5 +1003,216 @@ class ZarNegarImageBackupHardeningTest {
             )
             zipOut.delete()
         }
+    }
+
+    // =========================================================================
+    // تست ۱۱: رعایت دقیق سقف ۵۱۲ پیکسل در محاسبه inSampleSize و حفظ نسبت ابعاد
+    // =========================================================================
+    @Test
+    fun test11_validationDecodeSampleSize_strictlyRespects512pxAcrossEdgeDimensionsAndPreservesAspectRatio() {
+        val edgeDimensions = listOf(
+            512 to 512,
+            513 to 512,
+            1000 to 800,
+            1023 to 768,
+            1024 to 768,
+            1025 to 768,
+            1500 to 1000,
+            2048 to 1536,
+            3000 to 2000,
+            4096 to 4096
+        )
+        for ((w, h) in edgeDimensions) {
+            val s = ProductImageStorage.computeValidationDecodeSampleSize(w, h, ProductImageStorage.VALIDATION_DECODE_MAX_SIDE)
+            assertTrue("sampleSize must be a positive power of two for ${w}x${h}", s >= 1 && (s and (s - 1)) == 0)
+            val ceilDecodedW = (w + s - 1) / s
+            val ceilDecodedH = (h + s - 1) / s
+            assertTrue(
+                "Decoded width ($ceilDecodedW) for ${w}x${h} with sampleSize=$s MUST be <= 512",
+                ceilDecodedW <= ProductImageStorage.VALIDATION_DECODE_MAX_SIDE
+            )
+            assertTrue(
+                "Decoded height ($ceilDecodedH) for ${w}x${h} with sampleSize=$s MUST be <= 512",
+                ceilDecodedH <= ProductImageStorage.VALIDATION_DECODE_MAX_SIDE
+            )
+        }
+
+        // بررسی عملی روی فایل‌های واقعی WebP با ابعادی که در فرمول قبلی از ۵۱۲ پیکسل عبور می‌کردند (1000x800، 1023x768، 1500x1000)
+        val tmpDir = File(app.cacheDir, "test11_sample_size").apply { mkdirs() }
+        val realCases = listOf(1000 to 800, 1023 to 768, 1500 to 1000)
+        try {
+            realCases.forEachIndexed { idx, (w, h) ->
+                val bytes = createDistinctWebpBytes(seed = 5100 + idx, width = w, height = h)
+                val f = File(tmpDir, "edge_${w}x${h}.webp").apply { writeBytes(bytes) }
+                val res = ProductImageStorage.validateImageFile(f)
+                assertTrue("Valid ${w}x${h} WebP must pass validation: ${res.reason}", res.isValid)
+                assertEquals(w, res.width)
+                assertEquals(h, res.height)
+                assertTrue(
+                    "Actual decodedWidth (${res.decodedWidth}) for ${w}x${h} MUST be <= 512",
+                    res.decodedWidth in 1..ProductImageStorage.VALIDATION_DECODE_MAX_SIDE
+                )
+                assertTrue(
+                    "Actual decodedHeight (${res.decodedHeight}) for ${w}x${h} MUST be <= 512",
+                    res.decodedHeight in 1..ProductImageStorage.VALIDATION_DECODE_MAX_SIDE
+                )
+                val origRatio = w.toDouble() / h.toDouble()
+                val decodedRatio = res.decodedWidth.toDouble() / res.decodedHeight.toDouble()
+                assertTrue(
+                    "Aspect ratio must be preserved for ${w}x${h} (orig=$origRatio, decoded=$decodedRatio)",
+                    kotlin.math.abs(origRatio - decodedRatio) < 0.03
+                )
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    // =========================================================================
+    // تست ۱۲: لغو دقیقاً در مرز Commit دیتابیس (قبل از Commit = Rollback / بعد از Commit = ثبت قطعی)
+    // =========================================================================
+    @Test
+    fun test12_restoreCancellationAtExactCommitBoundary_reportsActualTransactionOutcome(): Unit = runBlocking {
+        // تهیه یک بکاپ ZIP معتبر با تصویر یکتا
+        val newRef = saveWebpAndReturnCanonical(1201)
+        db.inventoryDao().insertItem(makeInventoryItem("کالای مرز کامیت", "T12-NEW", newRef))
+        val zipOut = File(app.cacheDir, "test12_boundary.zip")
+        vm.exportZipBackupToFile(outputFile = zipOut)
+
+        // --- الف) لغو دقیقاً یک لحظه پیش از SQLite COMMIT (درون db.withTransaction، پیش از setTransactionSuccessful) ---
+        clearDbTables()
+        clearAppStorage()
+        val oldRefA = saveWebpAndReturnCanonical(1202)
+        db.inventoryDao().insertItem(makeInventoryItem("کالای فعلی الف", "T12-OLD-A", oldRefA))
+
+        val inspA = ZipBackupManager.inspectBackupFile(app, zipOut).getOrThrow() as ZipBackupManager.InspectedBackup.ZipBackup
+        val slotFreeAtCallbackA = AtomicReference<Boolean?>(null)
+        val resultA = AtomicReference<Pair<Boolean, String>?>(null)
+        val jobReadyA = CompletableDeferred<kotlinx.coroutines.Job>()
+
+        vm.onJustBeforeRoomTransactionCommitForTest = {
+            jobReadyA.await().cancel()
+        }
+        val jobA = vm.restoreBackup(
+            payload = inspA.payload,
+            replaceExisting = true,
+            stagedZipBackup = inspA
+        ) { ok, msg ->
+            slotFreeAtCallbackA.set(!ProductImageStorage.isRestoreInProgress())
+            resultA.set(ok to msg)
+        }
+        jobReadyA.complete(jobA)
+        val (okA, msgA) = awaitResult(resultA)
+        jobA.join()
+        vm.onJustBeforeRoomTransactionCommitForTest = null
+
+        assertFalse("Cancel just before SQLite commit MUST report failure (rolled back)", okA)
+        assertTrue("Message must state pre-commit cancellation: $msgA", msgA.contains("پیش از ثبت نهایی لغو شد"))
+        assertEquals("Restore slot MUST already be released when onComplete runs", true, slotFreeAtCallbackA.get())
+        val itemsAfterA = db.inventoryDao().getAllInventoryList()
+        assertEquals(1, itemsAfterA.size)
+        assertEquals("T12-OLD-A", itemsAfterA.first().barcode)
+        assertTrue("Old image must survive pre-commit rollback", ProductImageStorage.resolveOriginalFile(app, oldRefA)!!.exists())
+        assertTrue(
+            "New image must be cleaned up after pre-commit rollback",
+            ProductImageStorage.resolveOriginalFile(app, newRef)?.exists() != true
+        )
+
+        // --- ب) لغو دقیقاً در لحظه پس از SQLite COMMIT (پیش از عملیات جانبی) ---
+        clearDbTables()
+        clearAppStorage()
+        val oldRefB = saveWebpAndReturnCanonical(1203)
+        db.inventoryDao().insertItem(makeInventoryItem("کالای فعلی ب", "T12-OLD-B", oldRefB))
+
+        val inspB = ZipBackupManager.inspectBackupFile(app, zipOut).getOrThrow() as ZipBackupManager.InspectedBackup.ZipBackup
+        val slotFreeAtCallbackB = AtomicReference<Boolean?>(null)
+        val resultB = AtomicReference<Pair<Boolean, String>?>(null)
+        val jobReadyB = CompletableDeferred<kotlinx.coroutines.Job>()
+
+        vm.onRightAfterRoomTransactionCommitForTest = {
+            jobReadyB.await().cancel()
+        }
+        val jobB = vm.restoreBackup(
+            payload = inspB.payload,
+            replaceExisting = true,
+            stagedZipBackup = inspB
+        ) { ok, msg ->
+            slotFreeAtCallbackB.set(!ProductImageStorage.isRestoreInProgress())
+            resultB.set(ok to msg)
+        }
+        jobReadyB.complete(jobB)
+        val (okB, msgB) = awaitResult(resultB)
+        jobB.join()
+        vm.onRightAfterRoomTransactionCommitForTest = null
+
+        assertTrue("Cancel right after SQLite commit MUST report committed success: $msgB", okB)
+        assertTrue("Message MUST state main restore was committed: $msgB", msgB.contains("با موفقیت ثبت شد"))
+        assertFalse("Message MUST NOT falsely claim data remained unchanged: $msgB", msgB.contains("بدون تغییر"))
+        assertEquals("Restore slot MUST already be released when onComplete runs", true, slotFreeAtCallbackB.get())
+        val itemsAfterB = db.inventoryDao().getAllInventoryList()
+        assertEquals(1, itemsAfterB.size)
+        assertEquals("T12-NEW", itemsAfterB.first().barcode)
+        assertTrue("Committed image MUST be preserved on disk", ProductImageStorage.resolveOriginalFile(app, newRef)!!.exists())
+
+        zipOut.delete()
+    }
+
+    // =========================================================================
+    // تست ۱۳: خواندن کامل تصاویر گم‌شده از manifest بکاپ ZIP ناقص + بازیابی مجدد پس از حذف Staging
+    // =========================================================================
+    @Test
+    fun test13_incompleteZipManifestReadback_andRetryReInspectionAfterStagingDeleted(): Unit = runBlocking {
+        val validRef = saveWebpAndReturnCanonical(1301)
+        val missingRef1 = "${ProductImageStorage.IMAGES_DIR_NAME}/img_missing_alpha.webp"
+        val missingRef2 = "${ProductImageStorage.IMAGES_DIR_NAME}/img_missing_beta.webp"
+
+        db.inventoryDao().insertItem(makeInventoryItem("کالای سالم", "T13-OK", validRef))
+        db.inventoryDao().insertItem(makeInventoryItem("کالای ناقص ۱", "T13-M1", missingRef1))
+        db.inventoryDao().insertItem(makeInventoryItem("کالای ناقص ۲", "T13-M2", missingRef2))
+
+        val zipOut = File(app.cacheDir, "test13_incomplete_retry.zip")
+        vm.exportZipBackupToFile(outputFile = zipOut, allowIncompleteBackup = true)
+
+        clearDbTables()
+        clearAppStorage()
+
+        val firstInsp = ZipBackupManager.inspectBackupUri(app, Uri.fromFile(zipOut)).getOrThrow() as ZipBackupManager.InspectedBackup.ZipBackup
+        assertEquals(2, firstInsp.missingImagesCount)
+        assertEquals(2, firstInsp.missingImages.size)
+        assertTrue(firstInsp.missingImages.containsAll(listOf(missingRef1, missingRef2)))
+        assertTrue("Staging must be intact immediately after inspect", firstInsp.hasIntactStaging())
+
+        // شبیه‌سازی شکست تلاش اول بازیابی (که Staging را پاک می‌کند)
+        vm.onBeforeRestoreDbCommitForTest = { throw RuntimeException("Simulated transient restore failure") }
+        val failRef = AtomicReference<Pair<Boolean, String>?>(null)
+        val failJob = vm.restoreBackup(
+            payload = firstInsp.payload,
+            replaceExisting = true,
+            stagedZipBackup = firstInsp
+        ) { ok, msg -> failRef.set(ok to msg) }
+        val (failOk, _) = awaitResult(failRef)
+        failJob.join()
+        vm.onBeforeRestoreDbCommitForTest = null
+        assertFalse(failOk)
+        assertFalse("Staging MUST be deleted after failed restore", firstInsp.hasIntactStaging())
+
+        // تلاش مجدد با استخراج و اعتبارسنجی مجدد همان فایل ZIP از URI
+        val retryInsp = ZipBackupManager.inspectBackupUri(app, Uri.fromFile(zipOut)).getOrThrow() as ZipBackupManager.InspectedBackup.ZipBackup
+        assertTrue("Re-inspected ZIP must have intact staging for retry", retryInsp.hasIntactStaging())
+        assertEquals(2, retryInsp.missingImagesCount)
+
+        val retryRef = AtomicReference<Pair<Boolean, String>?>(null)
+        val retryJob = vm.restoreBackup(
+            payload = retryInsp.payload,
+            replaceExisting = true,
+            stagedZipBackup = retryInsp
+        ) { ok, msg -> retryRef.set(ok to msg) }
+        val (retryOk, retryMsg) = awaitResult(retryRef)
+        retryJob.join()
+        assertTrue("Retry restore after re-inspection must succeed: $retryMsg", retryOk)
+        assertEquals(3, db.inventoryDao().getAllInventoryList().size)
+        assertTrue(ProductImageStorage.resolveOriginalFile(app, validRef)!!.exists())
+
+        zipOut.delete()
     }
 }

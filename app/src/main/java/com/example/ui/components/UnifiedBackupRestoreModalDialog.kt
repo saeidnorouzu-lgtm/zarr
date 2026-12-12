@@ -70,6 +70,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -83,8 +84,11 @@ import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.LocalAppColors
 import com.example.ui.viewmodel.GoldCalculatorViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * دیالوگ جامع پشتیبان‌گیری و بازیابی اطلاعات زرنگار:
@@ -98,7 +102,9 @@ fun UnifiedBackupRestoreModalDialog(
     viewModel: GoldCalculatorViewModel,
     allInvoices: List<SalesInvoiceEntity>,
     allCustomers: List<CustomerEntity>,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    initialInspectedBackup: ZipBackupManager.InspectedBackup? = null,
+    initialSelectedBackupUri: android.net.Uri? = null
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
@@ -138,7 +144,8 @@ fun UnifiedBackupRestoreModalDialog(
     var pendingMissingImagesConfirm by remember { mutableStateOf<PendingMissingImagesExport?>(null) }
 
     // اطلاعات فایل انتخاب‌شده جهت بازیابی (ZIP جدید یا JSON قدیمی)
-    var inspectedBackup by remember { mutableStateOf<ZipBackupManager.InspectedBackup?>(null) }
+    var inspectedBackup by remember { mutableStateOf<ZipBackupManager.InspectedBackup?>(initialInspectedBackup) }
+    var selectedBackupUri by remember { mutableStateOf<android.net.Uri?>(initialSelectedBackupUri) }
     var replaceExistingData by remember { mutableStateOf(false) } // پیش‌فرض: ادغام (Merge)
     var parseError by remember { mutableStateOf<String?>(null) }
 
@@ -158,9 +165,12 @@ fun UnifiedBackupRestoreModalDialog(
         }
     }
 
-    fun clearPreviousInspected() {
+    fun clearPreviousInspected(clearUri: Boolean = true) {
         (inspectedBackup as? ZipBackupManager.InspectedBackup.ZipBackup)?.cleanupStaging()
         inspectedBackup = null
+        if (clearUri) {
+            selectedBackupUri = null
+        }
     }
 
     fun cancelActiveOperation() {
@@ -177,12 +187,12 @@ fun UnifiedBackupRestoreModalDialog(
             runCatching { jobToCancel.join() }
             if (activeJob == jobToCancel) {
                 activeJob = null
+                isProcessing = false
+                isCancelling = false
+                progressState = null
+                restorePhase = null
+                activeOperationKind = null
             }
-            isProcessing = false
-            isCancelling = false
-            progressState = null
-            restorePhase = null
-            activeOperationKind = null
             if (statusMessage.isNullOrBlank()) {
                 statusMessage = when {
                     kindSnapshot == "restore" && phaseSnapshot == GoldCalculatorViewModel.RestorePhase.AFTER_COMMIT ->
@@ -194,6 +204,115 @@ fun UnifiedBackupRestoreModalDialog(
                 }
             }
         }
+    }
+
+    fun startRestore() {
+        val currentInspected = inspectedBackup ?: return
+        if (isBusy) return
+        statusMessage = null
+        parseError = null
+        isProcessing = true
+        activeOperationKind = "restore"
+        restorePhase = GoldCalculatorViewModel.RestorePhase.BEFORE_COMMIT
+        progressState = ZipBackupManager.BackupProgress("در حال آغاز بازیابی ایمن اطلاعات...", 5)
+
+        val controllerJob = scope.launch {
+            var effectiveInspected: ZipBackupManager.InspectedBackup = currentInspected
+            var restoreOutcome: Pair<Boolean, String>? = null
+            var innerRestoreJob: Job? = null
+            try {
+                // در صورت حذف Staging پس از شکست یا لغو قبلی، پیش از تلاش مجدد فایل پشتیبان را دوباره استخراج و اعتبارسنجی کن
+                val existingZip = effectiveInspected as? ZipBackupManager.InspectedBackup.ZipBackup
+                if (existingZip != null && !existingZip.hasIntactStaging()) {
+                    val sourceUri = selectedBackupUri
+                    if (sourceUri == null) {
+                        val err = "فایل موقت بازیابی حذف شده است؛ لطفاً فایل پشتیبان را دوباره انتخاب نمایید."
+                        parseError = err
+                        statusMessage = err
+                        inspectedBackup = null
+                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    progressState = ZipBackupManager.BackupProgress(
+                        "در حال استخراج و اعتبارسنجی مجدد فایل پشتیبان...",
+                        5
+                    )
+                    val reInspectResult = ZipBackupManager.inspectBackupUri(
+                        context = context,
+                        uri = sourceUri,
+                        onProgress = { p -> progressState = p }
+                    )
+                    val refreshed = reInspectResult.getOrElse { ex ->
+                        if (ex is CancellationException) throw ex
+                        val err = ex.localizedMessage ?: "اعتبارسنجی مجدد فایل پشتیبان ناموفق بود؛ لطفاً فایل را دوباره انتخاب کنید."
+                        parseError = err
+                        statusMessage = err
+                        inspectedBackup = null
+                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    effectiveInspected = refreshed
+                    inspectedBackup = refreshed
+                }
+
+                val zipForRestore = effectiveInspected as? ZipBackupManager.InspectedBackup.ZipBackup
+                // onComplete صرفاً نتیجه نهایی را ثبت می‌کند و رابط کاربری را پیش از پایان واقعی Job آزاد نمی‌کند
+                val launchedJob = viewModel.restoreBackup(
+                    payload = effectiveInspected.payload,
+                    replaceExisting = replaceExistingData,
+                    stagedZipBackup = zipForRestore,
+                    onProgress = { p -> progressState = p },
+                    onPhaseChange = { phase -> restorePhase = phase }
+                ) { success, msg ->
+                    restoreOutcome = success to msg
+                }
+                innerRestoreJob = launchedJob
+                launchedJob.join()
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    innerRestoreJob?.let { child ->
+                        child.cancel()
+                        runCatching { child.join() }
+                    }
+                }
+                throw ce
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    innerRestoreJob?.let { child ->
+                        if (child.isActive) {
+                            runCatching { child.join() }
+                        }
+                    }
+                    val outcome = restoreOutcome
+                    if (outcome != null) {
+                        val (success, msg) = outcome
+                        statusMessage = msg
+                        if (success) {
+                            inspectedBackup = null
+                            selectedBackupUri = null
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        isProcessing = false
+                        isCancelling = false
+                        progressState = null
+                        restorePhase = null
+                        activeOperationKind = null
+                        activeJob = null
+                        if (success && !msg.contains("لغو شد")) {
+                            onDismiss()
+                        }
+                    } else {
+                        isProcessing = false
+                        isCancelling = false
+                        progressState = null
+                        restorePhase = null
+                        activeOperationKind = null
+                        activeJob = null
+                    }
+                }
+            }
+        }
+        activeJob = controllerJob
     }
 
     fun runExportToUri(uri: android.net.Uri, allowIncompleteBackup: Boolean) {
@@ -322,7 +441,8 @@ fun UnifiedBackupRestoreModalDialog(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null || isBusy) return@rememberLauncherForActivityResult
-        clearPreviousInspected()
+        clearPreviousInspected(clearUri = false)
+        selectedBackupUri = uri
         isProcessing = true
         activeOperationKind = "inspect"
         parseError = null
@@ -1163,6 +1283,11 @@ fun UnifiedBackupRestoreModalDialog(
                                             "تصاویر تاییدشده: ${PersianFormatters.toPersianDigits(zipInspect.manifest.images.size.toString())} فایل",
                                             highlight = true
                                         )
+                                        if (zipInspect.missingImagesCount > 0) {
+                                            PreviewStatBadge(
+                                                "تصاویر گم‌شده: ${PersianFormatters.toPersianDigits(zipInspect.missingImagesCount.toString())} فایل"
+                                            )
+                                        }
                                     }
                                     if (payload.customerCredits.isNotEmpty()) {
                                         PreviewStatBadge("اعتبارها: ${PersianFormatters.toPersianDigits(payload.customerCredits.size.toString())}", highlight = true)
@@ -1178,6 +1303,38 @@ fun UnifiedBackupRestoreModalDialog(
                                     }
                                     if (payload.storeSettings != null) {
                                         PreviewStatBadge("تنظیمات فروشگاه و لیبل", highlight = true)
+                                    }
+                                }
+
+                                // هشدار واضح برای فایل پشتیبان ZIP ناقص (دارای تصاویر گم‌شده ثبت‌شده در manifest.json)
+                                if (zipInspect != null && zipInspect.missingImagesCount > 0) {
+                                    val missingCountFa = PersianFormatters.toPersianDigits(
+                                        zipInspect.missingImagesCount.toString()
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .semantics(mergeDescendants = true) {}
+                                            .testTag("restore_incomplete_zip_warning")
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFFF59E0B).copy(alpha = 0.16f))
+                                            .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                            .padding(9.dp),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.WarningAmber,
+                                            contentDescription = null,
+                                            tint = Color(0xFFF59E0B),
+                                            modifier = Modifier.size(18.dp).padding(top = 1.dp)
+                                        )
+                                        Text(
+                                            text = "هشدار بکاپ ناقص: در این فایل پشتیبان ZIP تعداد $missingCountFa تصویر کالا وجود ندارد (هنگام پشتیبان‌گیری گم شده یا خراب بوده‌اند). تمام اطلاعات مالی و متنی بازیابی می‌شوند، اما کالاهای مرتبط بدون این تصاویر نمایش داده خواهند شد.",
+                                            color = colors.textPrimary,
+                                            fontSize = 10.5.sp,
+                                            lineHeight = 16.sp
+                                        )
                                     }
                                 }
 
@@ -1280,38 +1437,7 @@ fun UnifiedBackupRestoreModalDialog(
 
                                 // دکمه قطعی بازیابی
                                 Button(
-                                    onClick = {
-                                        if (isBusy) return@Button
-                                        statusMessage = null
-                                        isProcessing = true
-                                        activeOperationKind = "restore"
-                                        restorePhase = GoldCalculatorViewModel.RestorePhase.BEFORE_COMMIT
-                                        progressState = ZipBackupManager.BackupProgress("در حال آغاز بازیابی ایمن اطلاعات...", 5)
-                                        activeJob = viewModel.restoreBackup(
-                                            payload = payload,
-                                            replaceExisting = replaceExistingData,
-                                            stagedZipBackup = zipInspect,
-                                            onProgress = { p -> progressState = p },
-                                            onPhaseChange = { phase -> restorePhase = phase }
-                                        ) { success, msg ->
-                                            statusMessage = msg
-                                            isProcessing = false
-                                            isCancelling = false
-                                            progressState = null
-                                            restorePhase = null
-                                            activeOperationKind = null
-                                            activeJob = null
-                                            if (success) {
-                                                inspectedBackup = null
-                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                                if (!msg.contains("لغو شد")) {
-                                                    onDismiss()
-                                                }
-                                            } else {
-                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                            }
-                                        }
-                                    },
+                                    onClick = { startRestore() },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(48.dp)

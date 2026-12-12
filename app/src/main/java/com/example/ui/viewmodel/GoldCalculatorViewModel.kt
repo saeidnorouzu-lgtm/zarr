@@ -6731,6 +6731,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     @androidx.annotation.VisibleForTesting
     internal var onDuringPostCommitForTest: (suspend () -> Unit)? = null
 
+    @androidx.annotation.VisibleForTesting
+    internal var onJustBeforeRoomTransactionCommitForTest: (suspend () -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var onRightAfterRoomTransactionCommitForTest: (suspend () -> Unit)? = null
+
     /**
      * بازیابی کامل و یکپارچه تمامی داده‌ها از فایل پشتیبان (ZIP یا JSON قدیمی) همراه با نگاشت دقیق شناسه‌های رابطه‌ای،
      * اجرای تک‌مسیره (Single-Flight)، ثبت ژورنال پیش از انتقال تصاویر، محافظت هم‌زمان و تفکیک کامل لغو پیش و پس از Commit.
@@ -6754,10 +6760,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 }
                 return@launch
             }
+            val restoreCoroutineJob = coroutineContext[kotlinx.coroutines.Job]
             val newlyAddedImageRefs = mutableListOf<String>()
             var plannedCanonicalRefs: List<String> = emptyList()
             var dbCommitted = false
             var postCommitSweepDone = !replaceExisting || stagedZipBackup == null
+            var finalOutcome: Pair<Boolean, String>? = null
             try {
                 onPhaseChange(RestorePhase.BEFORE_COMMIT)
 
@@ -6904,7 +6912,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 onBeforeRestoreDbCommitForTest?.invoke()
 
                 financialMutex.withLock {
-                    db.withTransaction {
+                    coroutineContext.ensureActive()
+                    // اجرای تراکنش SQLite زیر NonCancellable همراه با کنترل صریح restoreCoroutineJob.ensureActive()
+                    // درست پیش از Commit، تا اگر لغو پیش از Commit رسید تراکنش Rollback شود و اگر بعد از Commit
+                    // رسید، بازگشت از withTransaction هرگز خطای کاذب پیش‌از-Commit تولید نکند.
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        db.withTransaction {
                         val invoiceIdsToCancelAlarms = mutableListOf<Long>()
                         val chequeIdsToCancelAlarms = mutableListOf<Long>()
                         val chequesToSchedule = mutableListOf<ChequeEntity>()
@@ -7467,6 +7480,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val hasActiveAlerts = priceAlertDao.getActiveAlerts().isNotEmpty()
                         val activeUnsettledInvoices = salesInvoiceDao.getAllUnsettledInvoicesSync()
 
+                        // بررسی قطعی وضعیت لغو دقیقاً در مرز نهایی پیش از SQLite COMMIT:
+                        // در صورت لغو شدن در این لحظه، CancellationException پیش از setTransactionSuccessful پرتاب و تراکنش Rollback می‌شود.
+                        onJustBeforeRoomTransactionCommitForTest?.invoke()
+                        restoreCoroutineJob?.ensureActive()
+
                         RestoreCommitResult(
                             restoredCustomersCount = restoredCustomersCount,
                             restoredInvoicesCount = restoredInvoicesCount,
@@ -7481,6 +7499,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             hasActiveAlerts = hasActiveAlerts,
                             activeUnsettledInvoices = activeUnsettledInvoices
                         )
+                    }.also {
+                        // تنها زمانی به این خط می‌رسیم که SQLite COMMIT با موفقیت قطعی انجام شده است
+                        dbCommitted = true
+                        onRightAfterRoomTransactionCommitForTest?.invoke()
+                    }
                     }
                 }
             } catch (e: CancellationException) {
@@ -7500,10 +7523,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }
                     com.example.data.util.ProductImageStorage.clearRestoreJournal(context)
                     stagedZipBackup?.cleanupStaging()
-                    val cancelMsg = "عملیات بازیابی پیش از ثبت نهایی لغو شد؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
-                    withContext(Dispatchers.Main) {
-                        onComplete(false, cancelMsg)
-                    }
+                    finalOutcome = false to "عملیات بازیابی پیش از ثبت نهایی لغو شد؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
                 }
                 throw e
             } catch (e: IllegalArgumentException) {
@@ -7523,9 +7543,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 stagedZipBackup?.cleanupStaging()
                 val err = "⛔ ${e.message ?: "ساختار فایل پشتیبان نامعتبر است."}"
                 _toastEvents.emit(err)
-                withContext(Dispatchers.Main) {
-                    onComplete(false, err)
-                }
+                finalOutcome = false to err
                 return@launch
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "restoreBackup DB transaction failed: ${e::class.java.simpleName}")
@@ -7545,9 +7563,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 stagedZipBackup?.cleanupStaging()
                 val err = "⛔ خطا در بازیابی اطلاعات؛ داده‌ها و تصاویر فعلی بدون تغییر باقی ماندند."
                 _toastEvents.emit(err)
-                withContext(Dispatchers.Main) {
-                    onComplete(false, err)
-                }
+                finalOutcome = false to err
                 return@launch
             }
 
@@ -7777,9 +7793,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 }
                 onProgress(com.example.data.backup.ZipBackupManager.BackupProgress("بازیابی با موفقیت تکمیل شد.", 100))
                 _toastEvents.emit(msg)
-                withContext(Dispatchers.Main) {
-                    onComplete(true, msg)
-                }
+                finalOutcome = true to msg
             } catch (e: CancellationException) {
                 // دیتابیس و تصاویر اصلی قبلاً با موفقیت Commit شده‌اند؛ هرگز نباید پیام «بدون تغییر» نمایش داده شود
                 withContext(kotlinx.coroutines.NonCancellable) {
@@ -7790,9 +7804,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     val postCommitCancelMsg =
                         "✅ بازیابی اصلی اطلاعات و تصاویر با موفقیت ثبت شد، اما عملیات جانبی پس از بازیابی (تنظیمات یا بازسازی تصاویر بندانگشتی) لغو شد."
                     _toastEvents.emit(postCommitCancelMsg)
-                    withContext(Dispatchers.Main) {
-                        onComplete(true, postCommitCancelMsg)
-                    }
+                    finalOutcome = true to postCommitCancelMsg
                 }
                 throw e
             } catch (e: Exception) {
@@ -7803,13 +7815,16 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 }
                 val partialErr = "⚠️ اطلاعات دیتابیس با موفقیت بازیابی و ثبت شد، اما در اجرای عملیات جانبی پس از بازیابی (تنظیمات فروشگاه یا زمان‌بندی هشدارها) خطا رخ داد."
                 _toastEvents.emit(partialErr)
-                withContext(Dispatchers.Main) {
-                    onComplete(false, partialErr)
-                }
+                finalOutcome = false to partialErr
             }
             } finally {
                 com.example.data.util.ProductImageStorage.unprotectImages(restoreOpId)
                 com.example.data.util.ProductImageStorage.releaseRestoreSlot(restoreOpId)
+                finalOutcome?.let { (ok, message) ->
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                        onComplete(ok, message)
+                    }
+                }
             }
         }
     }
