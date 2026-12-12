@@ -8887,7 +8887,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             salesInvoiceDao.getAllInvoicesList()
         }
 
-        val computed = com.example.data.util.InventoryReportUtil.buildInventoryReport(
+        val computed = com.example.data.util.InventoryReportUtil.buildInventoryReportAsync(
             allItems = allItems,
             allInvoices = allInvoices,
             dateFilter = dateFilter,

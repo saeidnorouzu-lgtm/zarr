@@ -77,11 +77,17 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import com.example.data.model.SalesDetailedReportSummary
+import com.example.data.util.InvoiceCardUiModel
+import com.example.data.util.SalesReportDialogSnapshot
+import com.example.data.util.SellerInvoicesListProcessor
+import com.example.data.util.SellerInvoicesListSnapshot
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -97,6 +103,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -216,50 +223,48 @@ fun SellerInvoicesBottomSheet(
     var showBackupRestoreDialog by remember { mutableStateOf(false) }
     var showGoldBalanceDialog by remember { mutableStateOf(false) }
 
-    val sellInvoicesCount = remember(allInvoices) {
-        allInvoices.count { it.invoiceType != "BUY" }
-    }
-    val buyInvoicesCount = remember(allInvoices) {
-        allInvoices.count { it.invoiceType == "BUY" }
-    }
-    val unsettledCount = remember(allInvoices) {
-        allInvoices.count { !it.isSettled && !it.isVoided }
-    }
-    val voidedCount = remember(allInvoices) {
-        allInvoices.count { it.isVoided }
+    var immediateBarcodeQuery by remember { mutableStateOf<String?>(null) }
+    var effectiveSearchQuery by remember { mutableStateOf("") }
+
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isBlank() || searchQuery == immediateBarcodeQuery) {
+            effectiveSearchQuery = searchQuery
+            if (searchQuery == immediateBarcodeQuery) {
+                immediateBarcodeQuery = null
+            }
+        } else {
+            delay(220L)
+            effectiveSearchQuery = searchQuery
+        }
     }
 
-    val filteredInvoices = remember(searchQuery, allInvoices, selectedFilterTab, selectedTypeFilter) {
-        var list = when (selectedFilterTab) {
-            1 -> allInvoices.filter { !it.isSettled && !it.isVoided }
-            2 -> allInvoices.filter { it.isSettled && !it.isVoided }
-            3 -> allInvoices.filter { it.isVoided }
-            else -> allInvoices
-        }
-        list = when (selectedTypeFilter) {
-            "SELL" -> list.filter { it.invoiceType != "BUY" }
-            "BUY" -> list.filter { it.invoiceType == "BUY" }
-            else -> list
-        }
-        if (searchQuery.isNotBlank()) {
-            val q = searchQuery.trim()
-            list = list.filter {
-                it.customerName.contains(q, ignoreCase = true) ||
-                it.customerPhone.contains(q) ||
-                it.invoiceNumber.contains(q, ignoreCase = true) ||
-                it.itemTitle.contains(q, ignoreCase = true) ||
-                it.itemsJson.contains(q, ignoreCase = true)
-            }
-        }
-        list
+    val todayStartMs = PersianFormatters.getStartOfDayMillis(0)
+    var listSnapshot by remember { mutableStateOf(SellerInvoicesListSnapshot()) }
+    var isComputingInvoiceList by remember { mutableStateOf(true) }
+
+    LaunchedEffect(allInvoices, effectiveSearchQuery, selectedFilterTab, selectedTypeFilter, todayStartMs) {
+        isComputingInvoiceList = true
+        listSnapshot = SellerInvoicesListProcessor.computeSellerInvoicesListSnapshotAsync(
+            allInvoices = allInvoices,
+            searchQuery = effectiveSearchQuery,
+            selectedFilterTab = selectedFilterTab,
+            selectedTypeFilter = selectedTypeFilter
+        )
+        isComputingInvoiceList = false
     }
+
+    val sellInvoicesCount = listSnapshot.sellInvoicesCount
+    val buyInvoicesCount = listSnapshot.buyInvoicesCount
+    val unsettledCount = listSnapshot.unsettledCount
+    val voidedCount = listSnapshot.voidedCount
+    val filteredInvoiceCards = listSnapshot.items
 
     val listState = rememberLazyListState()
     var isTopControlsExpanded by remember { mutableStateOf(true) }
     var accumulatedScrollDy by remember { mutableStateOf(0f) }
 
-    LaunchedEffect(selectedFilterTab, selectedTypeFilter, filteredInvoices.size) {
-        if (filteredInvoices.size <= 2) {
+    LaunchedEffect(selectedFilterTab, selectedTypeFilter, filteredInvoiceCards.size) {
+        if (filteredInvoiceCards.size <= 2) {
             isTopControlsExpanded = true
             accumulatedScrollDy = 0f
         }
@@ -722,7 +727,20 @@ fun SellerInvoicesBottomSheet(
             }
 
             // Invoices List
-            if (filteredInvoices.isEmpty()) {
+            if (isComputingInvoiceList && filteredInvoiceCards.isEmpty() && allInvoices.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = GoldPrimary,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            } else if (filteredInvoiceCards.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -761,9 +779,10 @@ fun SellerInvoicesBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(top = 8.dp, bottom = 48.dp)
                 ) {
-                    items(filteredInvoices, key = { it.id }) { invoice ->
+                    items(filteredInvoiceCards, key = { it.invoice.id }) { cardUiModel ->
+                        val invoice = cardUiModel.invoice
                         InvoiceCardItem(
-                            invoice = invoice,
+                            cardUiModel = cardUiModel,
                             onViewDetails = { invoiceForDetails = invoice },
                             onAddPayment = { invoiceForPayment = invoice },
                             onExportPdf = {
@@ -1160,7 +1179,9 @@ fun SellerInvoicesBottomSheet(
             title = "اسکن بارکد فاکتور یا قطعه طلا",
             subtitle = "بارکد شماره فاکتور یا بارکد قطعه را در کادر دوربین قرار دهید",
             onBarcodeScanned = { scannedCode ->
-                searchQuery = scannedCode.trim()
+                val trimmed = scannedCode.trim()
+                immediateBarcodeQuery = trimmed
+                searchQuery = trimmed
                 showBarcodeScannerModal = false
             },
             onDismiss = { showBarcodeScannerModal = false }
@@ -1184,35 +1205,6 @@ private fun SalesReportModalDialog(
     val startOf7DaysMs = PersianFormatters.getStartOfDayMillis(6)
     val startOf30DaysMs = PersianFormatters.getStartOfDayMillis(29)
 
-    val filteredList = remember(allInvoices, selectedTimeframe, startOfTodayMs) {
-        when (selectedTimeframe) {
-            1 -> allInvoices.filter { it.timestamp >= startOfTodayMs }
-            2 -> allInvoices.filter { it.timestamp >= startOf7DaysMs }
-            3 -> allInvoices.filter { it.timestamp >= startOf30DaysMs }
-            4 -> allInvoices.filter { !it.isSettled }
-            else -> allInvoices
-        }
-    }
-
-    val filteredDirectClosedCredits = remember(allCustomerCredits, selectedTimeframe, startOfTodayMs) {
-        val directCashCredits = allCustomerCredits.filter {
-            com.example.data.util.CustomerCreditCalculator.isDirectCashClosedCredit(it)
-        }
-        when (selectedTimeframe) {
-            1 -> directCashCredits.filter {
-                com.example.data.util.CustomerCreditCalculator.resolveDirectCashClosedTimestamp(it) >= startOfTodayMs
-            }
-            2 -> directCashCredits.filter {
-                com.example.data.util.CustomerCreditCalculator.resolveDirectCashClosedTimestamp(it) >= startOf7DaysMs
-            }
-            3 -> directCashCredits.filter {
-                com.example.data.util.CustomerCreditCalculator.resolveDirectCashClosedTimestamp(it) >= startOf30DaysMs
-            }
-            4 -> emptyList()
-            else -> directCashCredits
-        }
-    }
-
     val periodTitle = when (selectedTimeframe) {
         1 -> "گزارش فروش امروز"
         2 -> "گزارش فروش ۷ روز اخیر"
@@ -1221,13 +1213,27 @@ private fun SalesReportModalDialog(
         else -> "گزارش جامع کل فاکتورهای فروش"
     }
 
-    val summary = remember(filteredList, filteredDirectClosedCredits, includeWageInProfit) {
-        SalesDetailedReportSummary.calculate(
-            invoices = filteredList,
-            includeWageInProfit = includeWageInProfit,
-            directClosedCredits = filteredDirectClosedCredits
+    var reportSnapshot by remember { mutableStateOf<SalesReportDialogSnapshot?>(null) }
+    var isComputingReport by remember { mutableStateOf(true) }
+
+    // محاسبه گزارش فروش خارج از Main Thread با لغو خودکار نتایج قدیمی (Stale) هنگام تغییر سریع فیلترها (PERF-05)
+    LaunchedEffect(allInvoices, allCustomerCredits, selectedTimeframe, startOfTodayMs, includeWageInProfit) {
+        isComputingReport = true
+        reportSnapshot = SellerInvoicesListProcessor.computeSalesReportSnapshotAsync(
+            allInvoices = allInvoices,
+            allCustomerCredits = allCustomerCredits,
+            selectedTimeframe = selectedTimeframe,
+            startOfTodayMs = startOfTodayMs,
+            startOf7DaysMs = startOf7DaysMs,
+            startOf30DaysMs = startOf30DaysMs,
+            includeWageInProfit = includeWageInProfit
         )
+        isComputingReport = false
     }
+
+    val filteredList = reportSnapshot?.filteredList ?: emptyList()
+    val filteredDirectClosedCredits = reportSnapshot?.filteredDirectClosedCredits ?: emptyList()
+    val summary = reportSnapshot?.summary
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1357,6 +1363,7 @@ private fun SalesReportModalDialog(
                                         directClosedCredits = filteredDirectClosedCredits
                                     )
                                 },
+                                enabled = !isComputingReport && summary != null,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp),
@@ -1386,6 +1393,7 @@ private fun SalesReportModalDialog(
                                         directClosedCredits = filteredDirectClosedCredits
                                     )
                                 },
+                                enabled = !isComputingReport && summary != null,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp),
@@ -1404,6 +1412,43 @@ private fun SalesReportModalDialog(
                                 }
                             }
                         }
+
+                        if (isComputingReport && summary != null) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                                color = GoldPrimary,
+                                trackColor = GoldPrimary.copy(alpha = 0.16f)
+                            )
+                        }
+
+                        if (summary == null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 48.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = GoldPrimary,
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(34.dp)
+                                    )
+                                    Text(
+                                        text = "در حال محاسبه آمار و گزارش فروش...",
+                                        color = colors.textSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        } else {
 
                         // کارت تعاملی تیک محاسبه درآمد اجرت ساخت در سود نهایی
                         Surface(
@@ -1982,6 +2027,7 @@ private fun SalesReportModalDialog(
 
                         // فضای تنفس در انتهای اسکرول
                         Spacer(modifier = Modifier.height(16.dp))
+                        }
                     }
                 }
             }
@@ -2110,7 +2156,7 @@ private fun InvoiceFilterTab(
 
 @Composable
 private fun InvoiceCardItem(
-    invoice: SalesInvoiceEntity,
+    cardUiModel: InvoiceCardUiModel,
     onViewDetails: () -> Unit,
     onAddPayment: () -> Unit,
     onExportPdf: () -> Unit,
@@ -2123,25 +2169,14 @@ private fun InvoiceCardItem(
     onVoidAndReturn: () -> Unit,
     onViewRefundReceipt: () -> Unit
 ) {
+    val invoice = cardUiModel.invoice
     val colors = LocalAppColors.current
     var menuExpanded by remember { mutableStateOf(false) }
     var pdfMenuExpanded by remember { mutableStateOf(false) }
-    val isInstallment = invoice.paymentMethod == "INSTALLMENT"
-    val isUnsettled = !invoice.isSettled && !invoice.isVoided
-    val cardInstallments = remember(invoice.installmentsJson) {
-        InvoiceInstallment.listFromJson(invoice.installmentsJson)
-    }
-    val hasUnsettledInstallments = isUnsettled &&
-        (isInstallment || cardInstallments.any { !it.isPaid } || invoice.remainingAmount > 0L)
+    val isUnsettled = cardUiModel.isUnsettled
+    val hasUnsettledInstallments = cardUiModel.hasUnsettledInstallments
     val amberBadgeColor = if (colors.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
-
-    val daysRemaining = remember(invoice.dueDateShamsi) {
-        if (invoice.dueDateShamsi.isNotBlank()) {
-            PersianFormatters.calculateDaysRemainingToShamsiDate(invoice.dueDateShamsi)
-        } else {
-            0
-        }
-    }
+    val daysRemaining = cardUiModel.daysRemaining
 
     // Card background is solid/opaque so content behind it never shows through
     val solidCardBackground = if (colors.isDark) {
@@ -2209,11 +2244,8 @@ private fun InvoiceCardItem(
 
                     // Voided Badge
                     if (invoice.isVoided) {
-                        val voidReceipt = remember(invoice.refundReceiptJson) {
-                            com.example.data.model.RefundReceipt.fromJson(invoice.refundReceiptJson)
-                        }
-                        val isCreditVoid = voidReceipt?.isStoreCredit == true
-                        val isDebtOffsetVoid = voidReceipt?.isDebtOffsetOnly == true
+                        val isCreditVoid = cardUiModel.isCreditVoid
+                        val isDebtOffsetVoid = cardUiModel.isDebtOffsetVoid
                         val voidBadgeColor = when {
                             isCreditVoid -> Color(0xFFF59E0B)
                             isDebtOffsetVoid -> Color(0xFF6366F1)
@@ -2261,8 +2293,8 @@ private fun InvoiceCardItem(
                             }
                         }
                         // Payment Badge
-                        val paidInstallmentsCount = cardInstallments.count { it.isPaid }
-                        val totalInstallmentsCount = cardInstallments.size
+                        val paidInstallmentsCount = cardUiModel.paidInstallmentsCount
+                        val totalInstallmentsCount = cardUiModel.totalInstallmentsCount
                         val creditSuffix = if (invoice.appliedCreditAmount > 0.0 && invoice.paymentMethod != "STORE_CREDIT") " + اعتبار" else ""
 
                         Box(
@@ -2336,21 +2368,7 @@ private fun InvoiceCardItem(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val cardWeightOrCoinSummary = remember(
-                    invoice.itemsJson,
-                    invoice.goldType,
-                    invoice.itemTitle,
-                    invoice.grossWeight,
-                    invoice.netGoldWeight
-                ) {
-                    InvoiceGoldItem.formatWeightOrCoinSummary(
-                        itemsJson = invoice.itemsJson,
-                        goldType = invoice.goldType,
-                        itemTitle = invoice.itemTitle,
-                        grossWeight = invoice.grossWeight,
-                        netWeight = invoice.netGoldWeight
-                    )
-                }
+                val cardWeightOrCoinSummary = cardUiModel.weightOrCoinSummary
                 Text(
                     text = "${invoice.itemTitle} • $cardWeightOrCoinSummary",
                     color = colors.textSecondary,
@@ -2377,12 +2395,7 @@ private fun InvoiceCardItem(
                         fontWeight = FontWeight.SemiBold
                     )
 
-                    val formattedTime = remember(invoice.timestamp) {
-                        if (invoice.timestamp > 0) {
-                            val sdf = SimpleDateFormat("HH:mm", Locale.getDefault())
-                            PersianFormatters.toPersianDigits(sdf.format(Date(invoice.timestamp)))
-                        } else ""
-                    }
+                    val formattedTime = cardUiModel.formattedTime
                     if (formattedTime.isNotBlank()) {
                         Text(
                             text = "•",

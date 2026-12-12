@@ -10,6 +10,8 @@ import com.example.data.db.GoldItemEntity
 import com.example.data.db.SalesInvoiceEntity
 import com.example.data.model.InvoiceGoldItem
 import com.example.ui.components.PersianFormatters
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
@@ -42,8 +44,31 @@ object InventoryReportUtil {
     }
 
     /**
-     * محاسبه جامع گزارش موجودی انبار و تحلیل فروش با اعمال دقیق فیلتر تاریخ شمسی
+     * نسخه ناهمزمان (Off Main Thread) برای محاسبه گزارش موجودی انبار روی Dispatchers.Default
+     */
+    suspend fun buildInventoryReportAsync(
+        allItems: List<GoldItemEntity>,
+        allInvoices: List<SalesInvoiceEntity>,
+        dateFilter: Triple<Int, Int, Int>?,
+        applyFilter: Boolean = false,
+        todayJalaliYear: Int = PersianFormatters.getShamsiDateDaysAgo(0).year,
+        includeInactive: Boolean = false
+    ): ComputedInventoryReport = withContext(Dispatchers.Default) {
+        buildInventoryReport(
+            allItems = allItems,
+            allInvoices = allInvoices,
+            dateFilter = dateFilter,
+            applyFilter = applyFilter,
+            todayJalaliYear = todayJalaliYear,
+            includeInactive = includeInactive
+        )
+    }
+
+    /**
+     * محاسبه جامع گزارش موجودی انبار و تحلیل فروش با اعمال دقیق فیلتر تاریخ شمسی.
      * به‌صورت پیش‌فرض فقط اقلام فعال و قابل فروش محاسبه می‌شوند؛ اقلام غیرفعال، مرجوعی و در تعمیر/کوره به‌طور مجزا شمارش می‌شوند.
+     *
+     * پیچیدگی زمانی بهینه‌شده: O(N + M) با پیش‌محاسبه HashSet بارکدها/سریال‌ها، ردیف‌های فروخته‌شده بدون فاکتور و عناوین قدیمی.
      */
     fun buildInventoryReport(
         allItems: List<GoldItemEntity>,
@@ -53,14 +78,6 @@ object InventoryReportUtil {
         todayJalaliYear: Int = PersianFormatters.getShamsiDateDaysAgo(0).year,
         includeInactive: Boolean = false
     ): ComputedInventoryReport {
-        val availableItems = allItems.filter {
-            InventoryStockChecker.isPhysicallyPresent(
-                item = it,
-                includeInactive = includeInactive,
-                includeReturned = false
-            )
-        }
-
         val targetJalali = if (applyFilter && dateFilter != null) {
             val (day, month, year) = dateFilter
             PersianFormatters.JalaliDate(year = year, month = month, day = day)
@@ -68,58 +85,37 @@ object InventoryReportUtil {
             null
         }
 
-        fun matchesDateScope(item: GoldItemEntity): Boolean {
-            return if (targetJalali == null) true
-            else PersianFormatters.timestampToJalali(item.createdAt) == targetJalali
+        val yearSet = sortedSetOf<Int>()
+        for (y in (todayJalaliYear - 4)..(todayJalaliYear + 1)) {
+            yearSet.add(y)
         }
 
-        // فیلتر تاریخ موجودی منحصراً روی اقلام حاضر در انبار انجام می‌شود تا اقلام فروخته‌شده یا ذوب‌شده جمع وزنی را خراب نکنند
-        val filtered = availableItems.filter(::matchesDateScope)
+        // گذر یکپارچه روی فاکتورها: جمع‌آوری شماره‌فاکتورهای شناخته‌شده، سال‌ها، آمار فروش و اندیس بارکد/عنوان در O(M)
+        val knownInvoiceNumbers = HashSet<String>((allInvoices.size * 4 / 3) + 16)
+        val soldCountsMap = LinkedHashMap<String, Int>()
+        val soldInvoiceTokens = HashSet<String>()
+        val soldLegacyTitlesLower = HashSet<String>()
 
-        val inactiveScopeItems = allItems.filter { item ->
-            !item.isActive &&
-                item.status != GoldItemEntity.STATUS_SOLD &&
-                item.status != GoldItemEntity.STATUS_MELTED &&
-                item.status != "مسترد به سازنده" &&
-                item.quantity > 0 &&
-                InventoryStockChecker.hasPositiveGoldWeight(item) &&
-                matchesDateScope(item)
-        }
-        val returnedScopeItems = allItems.filter { item ->
-            item.status == GoldItemEntity.STATUS_RETURNED &&
-                item.quantity > 0 &&
-                matchesDateScope(item)
-        }
-        val inRepairOrMeltingScopeItems = allItems.filter { item ->
-            (item.status == GoldItemEntity.STATUS_IN_REPAIR || item.status == GoldItemEntity.STATUS_IN_MELTING) &&
-                item.quantity > 0 &&
-                matchesDateScope(item)
-        }
-
-        // لیست شماره فاکتورهای شناخته‌شده از کل دیتابیس (برای جلوگیری از احتساب تکراری ردیف‌های قدیمی در تاریخ‌های دیگر)
-        val knownInvoiceNumbers = mutableSetOf<String>()
-        allInvoices.forEach { inv ->
+        for (inv in allInvoices) {
             if (inv.invoiceNumber.isNotBlank()) {
                 knownInvoiceNumbers.add(inv.invoiceNumber.trim().lowercase(Locale.US))
             }
-        }
-
-        // محدودسازی فاکتورها به تاریخ انتخاب‌شده در صورت فعال بودن فیلتر
-        val scopedInvoices = if (targetJalali == null) {
-            allInvoices
-        } else {
-            allInvoices.filter { inv ->
-                resolveInvoiceJalaliDate(inv) == targetJalali
+            val invJalali = resolveInvoiceJalaliDate(inv)
+            if (invJalali != null) {
+                yearSet.add(invJalali.year)
             }
-        }
+            if (targetJalali != null && invJalali != targetJalali) {
+                continue
+            }
+            if (inv.invoiceType.equals("BUY", ignoreCase = true)) {
+                continue
+            }
 
-        val soldCountsMap = mutableMapOf<String, Int>()
-        val scopedNetSoldEntries = mutableListOf<InvoiceGoldItem>()
-
-        scopedInvoices.forEach { inv ->
-            if (inv.invoiceType.equals("BUY", ignoreCase = true)) return@forEach
-
-            val parsedItems = InvoiceGoldItem.listFromJson(inv.itemsJson)
+            val parsedItems = if (inv.itemsJson.isNotBlank()) {
+                InvoiceGoldItem.listFromJson(inv.itemsJson)
+            } else {
+                emptyList()
+            }
             val netSoldItems = when {
                 inv.isVoided && inv.replacedByInvoiceNumber.isNotBlank() -> emptyList()
                 !inv.isVoided && inv.returnedItemsJson.isBlank() -> {
@@ -155,36 +151,113 @@ object InventoryReportUtil {
                 else -> emptyList()
             }
 
-            netSoldItems.forEach { soldEntry ->
-                scopedNetSoldEntries.add(soldEntry)
-                val key = soldEntry.title.trim()
-                if (key.isNotBlank()) {
-                    soldCountsMap[key] = (soldCountsMap[key] ?: 0) + soldEntry.count.coerceAtLeast(1)
+            for (soldEntry in netSoldItems) {
+                val titleTrimmed = soldEntry.title.trim()
+                if (titleTrimmed.isNotBlank()) {
+                    soldCountsMap[titleTrimmed] = (soldCountsMap[titleTrimmed] ?: 0) + soldEntry.count.coerceAtLeast(1)
+                }
+                val serials = soldEntry.resolvedSerialList()
+                for (serial in serials) {
+                    val normSerial = GoldBarcodeUtil.normalizeBarcodeToken(serial)
+                    if (normSerial.isNotBlank()) {
+                        soldInvoiceTokens.add(normSerial)
+                    }
+                }
+                val idPrefix = soldEntry.id.substringBefore("_").trim()
+                if (idPrefix.isNotBlank()) {
+                    val normPrefix = GoldBarcodeUtil.normalizeBarcodeToken(idPrefix)
+                    if (normPrefix.isNotBlank()) {
+                        soldInvoiceTokens.add(normPrefix)
+                    }
+                }
+                if (soldEntry.barcode.isBlank() && soldEntry.serialBarcodes.isEmpty()) {
+                    soldLegacyTitlesLower.add(titleTrimmed.lowercase(Locale.ROOT))
                 }
             }
         }
 
-        // تکمیل آمار برای رکوردهای فروخته‌شده قدیمی یا دستی در انبار که فاکتور متناظر در دیتابیس ندارند
-        val scopedOrphanSoldRows = allItems
-            .filter { it.status == GoldItemEntity.STATUS_SOLD }
-            .filter { item ->
-                val invNo = item.soldInvoiceNumber.trim().lowercase(Locale.US)
-                invNo.isBlank() || !knownInvoiceNumbers.contains(invNo)
+        // گذر یکپارچه روی اقلام انبار: تفکیک موجودی، اقلام غیرفعال/مرجوعی/تعمیر/کوره، سال‌ها و ردیف‌های فروخته‌شده بدون فاکتور
+        val availableItems = ArrayList<GoldItemEntity>(allItems.size)
+        val filtered = ArrayList<GoldItemEntity>(allItems.size)
+        val orphanSoldTokens = HashSet<String>()
+
+        var totalAvailableWeight = 0.0
+        var totalAvailableCount = 0
+        var inactiveCount = 0
+        var inactiveWeight = 0.0
+        var returnedCount = 0
+        var returnedWeight = 0.0
+        var inRepairOrMeltingCount = 0
+        var inRepairOrMeltingWeight = 0.0
+
+        for (item in allItems) {
+            val createdJalali = PersianFormatters.timestampToJalali(item.createdAt)
+            if (createdJalali != null) {
+                yearSet.add(createdJalali.year)
             }
-            .filter { item ->
-                if (targetJalali == null) {
-                    true
-                } else {
-                    val targetTime = if (item.soldTimestamp > 0L) item.soldTimestamp else item.createdAt
-                    PersianFormatters.timestampToJalali(targetTime) == targetJalali
+            val soldJalali = if (item.soldTimestamp > 0L) {
+                PersianFormatters.timestampToJalali(item.soldTimestamp)?.also { yearSet.add(it.year) }
+            } else {
+                null
+            }
+            val matchesCreatedDate = targetJalali == null || createdJalali == targetJalali
+
+            if (InventoryStockChecker.isPhysicallyPresent(
+                    item = item,
+                    includeInactive = includeInactive,
+                    includeReturned = false
+                )
+            ) {
+                availableItems.add(item)
+                if (matchesCreatedDate) {
+                    filtered.add(item)
+                    totalAvailableWeight += InventoryStockChecker.resolveEffectiveNetWeight(item)
+                    totalAvailableCount += InventoryStockChecker.resolveInventoryUnitCount(item)
                 }
             }
 
-        scopedOrphanSoldRows.forEach { item ->
-            val key = item.title.trim()
-            if (key.isNotBlank()) {
-                val qty = InventoryStockChecker.resolveInventoryUnitCount(item)
-                soldCountsMap[key] = (soldCountsMap[key] ?: 0) + qty
+            if (matchesCreatedDate && item.quantity > 0) {
+                if (!item.isActive &&
+                    item.status != GoldItemEntity.STATUS_SOLD &&
+                    item.status != GoldItemEntity.STATUS_MELTED &&
+                    item.status != "مسترد به سازنده" &&
+                    InventoryStockChecker.hasPositiveGoldWeight(item)
+                ) {
+                    inactiveCount += InventoryStockChecker.resolveInventoryUnitCount(item)
+                    inactiveWeight += InventoryStockChecker.resolveEffectiveNetWeight(item)
+                }
+                if (item.status == GoldItemEntity.STATUS_RETURNED) {
+                    returnedCount += InventoryStockChecker.resolveInventoryUnitCount(item)
+                    returnedWeight += InventoryStockChecker.resolveEffectiveNetWeight(item)
+                }
+                if (item.status == GoldItemEntity.STATUS_IN_REPAIR || item.status == GoldItemEntity.STATUS_IN_MELTING) {
+                    inRepairOrMeltingCount += InventoryStockChecker.resolveInventoryUnitCount(item)
+                    inRepairOrMeltingWeight += InventoryStockChecker.resolveEffectiveNetWeight(item)
+                }
+            }
+
+            // تکمیل آمار برای رکوردهای فروخته‌شده قدیمی یا دستی در انبار که فاکتور متناظر در دیتابیس ندارند
+            if (item.status == GoldItemEntity.STATUS_SOLD) {
+                val invNo = item.soldInvoiceNumber.trim().lowercase(Locale.US)
+                if (invNo.isBlank() || !knownInvoiceNumbers.contains(invNo)) {
+                    val matchesSoldDate = if (targetJalali == null) {
+                        true
+                    } else {
+                        val effectiveJalali = if (item.soldTimestamp > 0L) soldJalali else createdJalali
+                        effectiveJalali == targetJalali
+                    }
+                    if (matchesSoldDate) {
+                        val key = item.title.trim()
+                        if (key.isNotBlank()) {
+                            val qty = InventoryStockChecker.resolveInventoryUnitCount(item)
+                            soldCountsMap[key] = (soldCountsMap[key] ?: 0) + qty
+                        }
+                        val normOrphanBc = GoldBarcodeUtil.normalizeBarcodeToken(item.barcode)
+                        if (normOrphanBc.isNotBlank()) {
+                            orphanSoldTokens.add(normOrphanBc)
+                        }
+                    }
+                }
             }
         }
 
@@ -193,52 +266,39 @@ object InventoryReportUtil {
             .map { it.key to it.value }
             .take(5)
 
-        // تحلیل اقلام کم‌فروش / راکد منحصراً روی کالاهای فعال و قابل فروش (بدون اقلام غیرفعال و مرجوعی)
-        val worstSelling = availableItems
-            .filter { InventoryStockChecker.isSellableAvailable(it) }
-            .filter { availItem ->
-                val soldViaInvoice = scopedNetSoldEntries.any { it.containsAnyBatchMatch(availItem) }
-                val soldViaOrphan = scopedOrphanSoldRows.any { orphan ->
-                    GoldBarcodeUtil.matchesAnyBatchBarcode(availItem, orphan.barcode)
-                }
-                val soldViaLegacyTitleOnly = if (!soldViaInvoice && !soldViaOrphan) {
-                    scopedNetSoldEntries.any { entry ->
-                        entry.barcode.isBlank() &&
-                            entry.serialBarcodes.isEmpty() &&
-                            entry.title.trim().equals(availItem.title.trim(), ignoreCase = true)
-                    }
-                } else {
-                    false
-                }
-                val hasHistoricalBatchSerialSales = targetJalali == null &&
-                    GoldBarcodeUtil.parseSerialList(availItem.soldSerialBarcodes).isNotEmpty()
+        // تحلیل اقلام کم‌فروش / راکد در O(N) منحصراً روی کالاهای فعال و قابل فروش (بدون اقلام غیرفعال و مرجوعی)
+        val worstSellingCandidates = ArrayList<GoldItemEntity>()
+        for (availItem in availableItems) {
+            if (!InventoryStockChecker.isSellableAvailable(availItem)) continue
 
-                !soldViaInvoice && !soldViaOrphan && !soldViaLegacyTitleOnly && !hasHistoricalBatchSerialSales
+            val hasHistoricalBatchSerialSales = targetJalali == null &&
+                availItem.soldSerialBarcodes.isNotBlank() &&
+                GoldBarcodeUtil.parseSerialList(availItem.soldSerialBarcodes).isNotEmpty()
+            if (hasHistoricalBatchSerialSales) continue
+
+            val batchBarcodes = if (soldInvoiceTokens.isNotEmpty() || orphanSoldTokens.isNotEmpty()) {
+                GoldBarcodeUtil.resolveAllBatchBarcodes(availItem)
+            } else {
+                emptySet()
             }
+
+            val soldViaInvoice = soldInvoiceTokens.isNotEmpty() && batchBarcodes.any { it in soldInvoiceTokens }
+            if (soldViaInvoice) continue
+
+            val soldViaOrphan = orphanSoldTokens.isNotEmpty() && batchBarcodes.any { it in orphanSoldTokens }
+            if (soldViaOrphan) continue
+
+            val soldViaLegacyTitleOnly = soldLegacyTitlesLower.isNotEmpty() &&
+                (availItem.title.trim().lowercase(Locale.ROOT) in soldLegacyTitlesLower)
+            if (soldViaLegacyTitleOnly) continue
+
+            worstSellingCandidates.add(availItem)
+        }
+        val worstSelling = worstSellingCandidates
             .sortedBy { it.createdAt }
             .take(5)
 
-        val totalAvailableWeight = filtered.sumOf {
-            InventoryStockChecker.resolveEffectiveNetWeight(it)
-        }
-        val totalAvailableCount = filtered.sumOf {
-            InventoryStockChecker.resolveInventoryUnitCount(it)
-        }
         val totalSoldCount = soldCountsMap.values.sum()
-
-        val yearSet = sortedSetOf<Int>()
-        for (y in (todayJalaliYear - 4)..(todayJalaliYear + 1)) {
-            yearSet.add(y)
-        }
-        allItems.forEach { item ->
-            PersianFormatters.timestampToJalali(item.createdAt)?.year?.let { yearSet.add(it) }
-            if (item.soldTimestamp > 0L) {
-                PersianFormatters.timestampToJalali(item.soldTimestamp)?.year?.let { yearSet.add(it) }
-            }
-        }
-        allInvoices.forEach { inv ->
-            resolveInvoiceJalaliDate(inv)?.year?.let { yearSet.add(it) }
-        }
 
         return ComputedInventoryReport(
             allItems = allItems,
@@ -250,12 +310,12 @@ object InventoryReportUtil {
             totalSoldCount = totalSoldCount,
             availableYears = yearSet.toList(),
             includeInactive = includeInactive,
-            inactiveCount = inactiveScopeItems.sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) },
-            inactiveWeight = inactiveScopeItems.sumOf { InventoryStockChecker.resolveEffectiveNetWeight(it) },
-            returnedCount = returnedScopeItems.sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) },
-            returnedWeight = returnedScopeItems.sumOf { InventoryStockChecker.resolveEffectiveNetWeight(it) },
-            inRepairOrMeltingCount = inRepairOrMeltingScopeItems.sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) },
-            inRepairOrMeltingWeight = inRepairOrMeltingScopeItems.sumOf { InventoryStockChecker.resolveEffectiveNetWeight(it) }
+            inactiveCount = inactiveCount,
+            inactiveWeight = inactiveWeight,
+            returnedCount = returnedCount,
+            returnedWeight = returnedWeight,
+            inRepairOrMeltingCount = inRepairOrMeltingCount,
+            inRepairOrMeltingWeight = inRepairOrMeltingWeight
         )
     }
 

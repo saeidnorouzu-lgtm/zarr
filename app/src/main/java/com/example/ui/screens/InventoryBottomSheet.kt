@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -176,12 +177,18 @@ import com.example.data.model.CoinType
 import com.example.data.model.GoldType
 import com.example.data.model.InvoiceGoldItem
 import com.example.data.util.GoldBarcodeUtil
+import com.example.data.util.InventoryActiveViewSnapshot
+import com.example.data.util.InventoryListProcessor
+import com.example.data.util.InventoryProtectionSnapshot
+import com.example.data.util.InventoryStatsSnapshot
 import com.example.data.util.InventoryStockChecker
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import com.example.ui.components.BarcodeScannerModal
 import com.example.ui.components.ProductImageViewerDialog
 import com.example.ui.components.ProductThumbnailImage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.example.ui.components.CalculatedNetWeightBanner
 import com.example.ui.components.DualCalculationSummaryCard
@@ -240,36 +247,6 @@ data class MasterInventoryGroup(
     val totalFamilyBatchCount: Int = batches.size
 )
 
-private fun itemMatchesCategory(item: GoldItemEntity, category: String): Boolean {
-    if (category == "همه" || category.isBlank()) return true
-    val cleanCat = category.trim()
-    if (item.goldType.equals(cleanCat, ignoreCase = true)) return true
-    if (item.title.contains(cleanCat, ignoreCase = true)) return true
-    if (item.notes.contains(cleanCat, ignoreCase = true)) return true
-    if (item.accessories.contains(cleanCat, ignoreCase = true)) return true
-
-    val cleanBarcode = item.barcode.trim().uppercase()
-    if (cleanCat.contains("سکه")) {
-        if (cleanBarcode.startsWith("CM") || cleanBarcode.startsWith("CP") || cleanBarcode.startsWith("CB") ||
-            cleanBarcode.startsWith("CH") || cleanBarcode.startsWith("CQ") || cleanBarcode.startsWith("CG") ||
-            cleanBarcode.startsWith("CK")
-        ) {
-            return true
-        }
-    }
-    val prefix2 = GoldBarcodeUtil.getCategoryPrefix2(cleanCat)
-    if (prefix2 != "GL" && cleanBarcode.startsWith(prefix2)) {
-        return true
-    }
-
-    val catAbbr = GoldBarcodeUtil.getCategoryAbbreviation(cleanCat)
-    if (catAbbr != "G" && (cleanBarcode.startsWith("GLD-$catAbbr") ||
-            (cleanBarcode.startsWith(catAbbr) && cleanBarcode.getOrNull(1)?.isLetter() != true))
-    ) {
-        return true
-    }
-    return false
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -339,251 +316,94 @@ fun InventoryBottomSheet(
 
     var selectedCategoryFilter by remember { mutableStateOf("همه") }
 
-    // فیلتر کردن اقلام انبار بر اساس وضعیت، جستجو، موقعیت فیزیکی و دسته‌بندی انتخابی
-    fun matchesInventoryStatusFilter(item: GoldItemEntity, filter: String): Boolean {
-        return when (filter) {
-            "موجود" -> InventoryStockChecker.isPhysicallyPresent(item)
-            "غیرفعال" -> !item.isActive &&
-                item.status != GoldItemEntity.STATUS_SOLD &&
-                item.status != GoldItemEntity.STATUS_MELTED &&
-                item.status != "مسترد به سازنده"
-            "در حال فروش" -> item.status == GoldItemEntity.STATUS_IN_SALE
-            "مرجوعی" -> item.status == GoldItemEntity.STATUS_RETURNED
-            "در دست تعمیر" -> item.status == GoldItemEntity.STATUS_IN_REPAIR
-            "در حال ذوب" -> item.status == GoldItemEntity.STATUS_IN_MELTING
-            "فروخته شده" -> item.status == GoldItemEntity.STATUS_SOLD
-            else -> item.status != GoldItemEntity.STATUS_MELTED &&
-                item.status != "مسترد به سازنده"
+    // جستجوی متنی با Debounce (۲۲۰ میلی‌ثانیه)؛ اسکن مستقیم بارکد یا پاک‌سازی بدون تاخیر (۰ میلی‌ثانیه) اعمال می‌شود (PERF-10)
+    var immediateBarcodeQuery by remember { mutableStateOf<String?>(null) }
+    var effectiveSearchQuery by remember { mutableStateOf(uiState.inventorySearchQuery) }
+
+    LaunchedEffect(uiState.inventorySearchQuery) {
+        val currentQuery = uiState.inventorySearchQuery
+        if (currentQuery.isBlank() || currentQuery == immediateBarcodeQuery) {
+            effectiveSearchQuery = currentQuery
+            if (currentQuery == immediateBarcodeQuery) {
+                immediateBarcodeQuery = null
+            }
+        } else {
+            delay(220L)
+            effectiveSearchQuery = currentQuery
         }
     }
 
-    val filteredItems = remember(allInventory, uiState.inventorySearchQuery, uiState.inventoryStatusFilter, uiState.inventoryLocationFilter, selectedCategoryFilter) {
-        allInventory.filter { item ->
-            val matchesFilter = matchesInventoryStatusFilter(item, uiState.inventoryStatusFilter)
-            val matchesLocation = when (uiState.inventoryLocationFilter) {
-                "همه" -> true
-                else -> item.location == uiState.inventoryLocationFilter
-            }
-            val matchesCategory = itemMatchesCategory(item, selectedCategoryFilter)
-            val q = uiState.inventorySearchQuery.trim()
-            val normQ = GoldBarcodeUtil.normalizeBarcodeToken(q)
-            val matchesQuery = if (q.isBlank()) true else {
-                item.title.contains(q, ignoreCase = true) ||
-                item.barcode.contains(q, ignoreCase = true) ||
-                (normQ.isNotBlank() && GoldBarcodeUtil.resolveAllBatchBarcodes(item).any { it.contains(normQ, ignoreCase = true) }) ||
-                item.notes.contains(q, ignoreCase = true) ||
-                item.accessories.contains(q, ignoreCase = true)
-            }
-            matchesFilter && matchesLocation && matchesCategory && matchesQuery
-        }
+    // محاسبه منحصراً نمای فعال انبار (تفکیک پارت‌ها یا Master List) روی Dispatchers.Default با لغو نتایج قدیمی (Stale)
+    var activeViewSnapshot by remember {
+        mutableStateOf(InventoryActiveViewSnapshot(isDetailedPartView = isGroupedByModelView))
     }
+    var isComputingInventoryView by remember { mutableStateOf(allInventory.isNotEmpty()) }
 
-    // فیلتر کردن ردیف‌های Master List با روش تجمیع فیلترشده (Filtered Aggregation)
-    // در این روش ابتدا پارت‌های هر مدل بر اساس فیلترهای فعال جدا شده و سپس جمع کل کارت از همان پارت‌های منطبق محاسبه می‌شود.
-    val filteredMasterGroups = remember(
+    LaunchedEffect(
         allInventory,
-        uiState.inventorySearchQuery,
+        effectiveSearchQuery,
         uiState.inventoryStatusFilter,
         uiState.inventoryLocationFilter,
-        selectedCategoryFilter
+        selectedCategoryFilter,
+        isGroupedByModelView
     ) {
-        val grouped = allInventory.groupBy { if (it.parentId > 0L) it.parentId else it.id }
-        val q = uiState.inventorySearchQuery.trim()
-        grouped.mapNotNull { (famId, allFamilyBatches) ->
-            val rootItem = allFamilyBatches.firstOrNull { it.id == famId }
-                ?: allFamilyBatches.minByOrNull { it.id }
-                ?: allFamilyBatches.first()
-
-            val matchingBatches = allFamilyBatches.filter { item ->
-                val matchesFilter = matchesInventoryStatusFilter(item, uiState.inventoryStatusFilter)
-                val matchesLocation = when (uiState.inventoryLocationFilter) {
-                    "همه" -> true
-                    else -> item.location == uiState.inventoryLocationFilter
-                }
-                val matchesCategory = itemMatchesCategory(item, selectedCategoryFilter)
-                val normQ = GoldBarcodeUtil.normalizeBarcodeToken(q)
-                val matchesQuery = if (q.isBlank()) true else {
-                    rootItem.title.contains(q, ignoreCase = true) ||
-                        item.title.contains(q, ignoreCase = true) ||
-                        item.barcode.contains(q, ignoreCase = true) ||
-                        (normQ.isNotBlank() && GoldBarcodeUtil.resolveAllBatchBarcodes(item).any { it.contains(normQ, ignoreCase = true) }) ||
-                        item.notes.contains(q, ignoreCase = true) ||
-                        item.accessories.contains(q, ignoreCase = true)
-                }
-                matchesFilter && matchesLocation && matchesCategory && matchesQuery
-            }
-
-            if (matchingBatches.isEmpty()) return@mapNotNull null
-
-            val activeBatches = matchingBatches.filter {
-                InventoryStockChecker.isPhysicallyPresent(it)
-            }
-            val inSaleBatches = matchingBatches.filter { it.status == GoldItemEntity.STATUS_IN_SALE }
-            val inRepairBatches = matchingBatches.filter { it.status == GoldItemEntity.STATUS_IN_REPAIR }
-            val inMeltingBatches = matchingBatches.filter { it.status == GoldItemEntity.STATUS_IN_MELTING }
-            val isAllSold = matchingBatches.all { it.status == GoldItemEntity.STATUS_SOLD }
-            val hasReturned = matchingBatches.any { it.status == GoldItemEntity.STATUS_RETURNED }
-            val hasInSale = inSaleBatches.isNotEmpty()
-            val hasInRepair = inRepairBatches.isNotEmpty()
-            val hasInMelting = inMeltingBatches.isNotEmpty()
-
-            val metricBatches = when (uiState.inventoryStatusFilter) {
-                "همه" -> if (activeBatches.isNotEmpty()) activeBatches else matchingBatches.filter {
-                    it.status != GoldItemEntity.STATUS_SOLD &&
-                        it.status != GoldItemEntity.STATUS_MELTED &&
-                        it.status != "مسترد به سازنده"
-                }
-                "موجود" -> activeBatches
-                else -> matchingBatches
-            }
-
-            val totalAvailQty = metricBatches.sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-            val totalAvailGross = metricBatches.sumOf {
-                if (InventoryStockChecker.isStandardBankCoin(it)) 0.0 else it.weight
-            }
-            val totalAvailNet = metricBatches.sumOf { InventoryStockChecker.resolveEffectiveNetWeight(it) }
-            val totalAvailStone = metricBatches.sumOf {
-                if (InventoryStockChecker.isStandardBankCoin(it)) 0.0 else it.stoneWeight
-            }
-
-            val masterStatus = when {
-                hasReturned -> GoldItemEntity.STATUS_RETURNED
-                hasInSale -> GoldItemEntity.STATUS_IN_SALE
-                activeBatches.isNotEmpty() -> GoldItemEntity.STATUS_AVAILABLE
-                hasInMelting -> GoldItemEntity.STATUS_IN_MELTING
-                hasInRepair -> GoldItemEntity.STATUS_IN_REPAIR
-                isAllSold -> GoldItemEntity.STATUS_SOLD
-                else -> matchingBatches.firstOrNull()?.status ?: GoldItemEntity.STATUS_AVAILABLE
-            }
-
-            val resolvedPrimaryBarcode = if (matchingBatches.size == 1) {
-                matchingBatches.first().barcode.ifBlank { rootItem.barcode }
-            } else {
-                rootItem.barcode.ifBlank { matchingBatches.firstOrNull { it.barcode.isNotBlank() }?.barcode ?: "" }
-            }
-
-            MasterInventoryGroup(
-                familyId = famId,
-                rootItem = rootItem,
-                batches = matchingBatches,
-                activeBatches = activeBatches,
-                totalAvailableQuantity = totalAvailQty,
-                totalAvailableGrossWeight = totalAvailGross,
-                totalAvailableNetWeight = totalAvailNet,
-                totalAvailableStoneWeight = totalAvailStone,
-                hasReturnedItem = hasReturned,
-                hasInSaleItem = hasInSale,
-                hasInRepairItem = hasInRepair,
-                hasInMeltingItem = hasInMelting,
-                isAllSold = isAllSold,
-                masterStatus = masterStatus,
-                primaryBarcode = resolvedPrimaryBarcode,
-                isModelActive = matchingBatches.any { it.isActive },
-                totalFamilyBatchCount = allFamilyBatches.size
-            )
-        }
+        isComputingInventoryView = true
+        activeViewSnapshot = InventoryListProcessor.computeActiveViewAsync(
+            allInventory = allInventory,
+            searchQuery = effectiveSearchQuery,
+            statusFilter = uiState.inventoryStatusFilter,
+            locationFilter = uiState.inventoryLocationFilter,
+            categoryFilter = selectedCategoryFilter,
+            isDetailedPartView = isGroupedByModelView
+        )
+        isComputingInventoryView = false
     }
 
-    // آمارهای انبار (منحصراً اقلام فعال و سالم قابل فروش — بدون اقلام غیرفعال و مرجوعی)
-    val physicallyPresentItems = remember(allInventory) {
-        allInventory.filter { InventoryStockChecker.isPhysicallyPresent(it) }
-    }
-    val inactiveItemsList = remember(allInventory) {
-        allInventory.filter {
-            !it.isActive &&
-                it.status != GoldItemEntity.STATUS_SOLD &&
-                it.status != GoldItemEntity.STATUS_MELTED &&
-                it.status != "مسترد به سازنده"
-        }
-    }
-    val inactiveCount = inactiveItemsList.size
-    val inactiveUnitCount = remember(inactiveItemsList) {
-        inactiveItemsList.sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-    }
-    val returnedItemsList = remember(allInventory) {
-        allInventory.filter { it.status == GoldItemEntity.STATUS_RETURNED }
-    }
-    val returnedCount = returnedItemsList.size
-    val returnedUnitCount = remember(returnedItemsList) {
-        returnedItemsList.sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-    }
-    val inMeltingCount = remember(allInventory) {
-        allInventory.count { it.status == GoldItemEntity.STATUS_IN_MELTING }
-    }
-    val inMeltingUnitCount = remember(allInventory) {
-        allInventory
-            .filter { it.status == GoldItemEntity.STATUS_IN_MELTING }
-            .sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-    }
-    val inCartItemIds = remember(allInventory, uiState.invoiceGoldItems) {
-        if (uiState.invoiceGoldItems.isEmpty()) emptySet()
-        else allInventory
-            .filter { item -> uiState.invoiceGoldItems.any { it.containsAnyBatchMatch(item) } }
-            .map { it.id }
-            .toSet()
-    }
-    val blockedDeleteItemIds = remember(allInventory, uiState.invoiceGoldItems, allSalesInvoices) {
-        allInventory
-            .filter { item ->
-                InventoryStockChecker.checkDeletePermission(
-                    item = item,
-                    activeInvoiceCartItems = uiState.invoiceGoldItems,
-                    allSalesInvoices = allSalesInvoices
-                ) is InventoryStockChecker.DeleteDecision.Blocked
-            }
-            .map { it.id }
-            .toSet()
-    }
-    val availableCount = remember(physicallyPresentItems) {
-        physicallyPresentItems.sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-    }
-    val inRepairCount = remember(allInventory) {
-        allInventory
-            .filter { it.status == GoldItemEntity.STATUS_IN_REPAIR }
-            .sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-    }
-    val soldCount = remember(allInventory) {
-        allInventory
-            .filter { it.status == GoldItemEntity.STATUS_SOLD }
-            .sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-    }
-    val allStatusUnitCount = remember(allInventory) {
-        allInventory
-            .filter { matchesInventoryStatusFilter(it, "همه") }
-            .sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-    }
+    val filteredItems = activeViewSnapshot.filteredItems
+    val filteredMasterGroups = activeViewSnapshot.filteredMasterGroups
 
-    // استخر اقلام جهت شمارنده نوار دسته‌بندی‌ها:
-    // دقیقاً منطبق با فیلتر وضعیت و موقعیت انتخاب‌شده تا شمارنده «همه» و دسته‌ها با لیست و چیپ وضعیت همخوانی کامل داشته باشد.
-    val categoryPool = remember(
+    // محاسبه تک‌گذری آمارهای انبار و شمارنده‌های دسته‌بندی روی Dispatchers.Default (بدون مسدود کردن Main Thread)
+    var statsSnapshot by remember { mutableStateOf(InventoryStatsSnapshot()) }
+    LaunchedEffect(
         allInventory,
         uiState.inventoryStatusFilter,
-        uiState.inventoryLocationFilter
+        uiState.inventoryLocationFilter,
+        uiState.inventoryCategories
     ) {
-        val statusMatchedPool = allInventory.filter {
-            matchesInventoryStatusFilter(it, uiState.inventoryStatusFilter)
-        }
-        if (uiState.inventoryLocationFilter == "همه") {
-            statusMatchedPool
-        } else {
-            statusMatchedPool.filter { it.location == uiState.inventoryLocationFilter }
-        }
-    }
-    val categoryAllCount = remember(categoryPool) {
-        categoryPool.sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-    }
-    val categoryCounts = remember(categoryPool, uiState.inventoryCategories) {
-        uiState.inventoryCategories.associateWith { cat ->
-            categoryPool
-                .filter { item -> itemMatchesCategory(item, cat) }
-                .sumOf { InventoryStockChecker.resolveInventoryUnitCount(it) }
-        }
+        statsSnapshot = InventoryListProcessor.computeStatsAsync(
+            allInventory = allInventory,
+            statusFilter = uiState.inventoryStatusFilter,
+            locationFilter = uiState.inventoryLocationFilter,
+            categories = uiState.inventoryCategories
+        )
     }
 
-    // وزن خالص واقعی طلا (بدون احتساب سکه بانکی که ارزش‌گذاری عددی دارد)
-    val availableWeight = remember(physicallyPresentItems) {
-        physicallyPresentItems.sumOf { InventoryStockChecker.resolveEffectiveNetWeight(it) }
+    // محاسبه O(N + M) اقلام داخل سبد فروش و مسدودیت حذف روی Dispatchers.Default
+    var protectionSnapshot by remember { mutableStateOf(InventoryProtectionSnapshot()) }
+    LaunchedEffect(allInventory, uiState.invoiceGoldItems, allSalesInvoices) {
+        protectionSnapshot = InventoryListProcessor.computeProtectionSetsAsync(
+            allInventory = allInventory,
+            activeInvoiceCartItems = uiState.invoiceGoldItems,
+            allSalesInvoices = allSalesInvoices
+        )
     }
+
+    val physicallyPresentItems = statsSnapshot.physicallyPresentItems
+    val inactiveCount = statsSnapshot.inactiveCount
+    val inactiveUnitCount = statsSnapshot.inactiveUnitCount
+    val returnedCount = statsSnapshot.returnedCount
+    val returnedUnitCount = statsSnapshot.returnedUnitCount
+    val inMeltingCount = statsSnapshot.inMeltingCount
+    val inMeltingUnitCount = statsSnapshot.inMeltingUnitCount
+    val inCartItemIds = protectionSnapshot.inCartItemIds
+    val blockedDeleteItemIds = protectionSnapshot.blockedDeleteItemIds
+    val availableCount = statsSnapshot.availableCount
+    val inRepairCount = statsSnapshot.inRepairCount
+    val soldCount = statsSnapshot.soldCount
+    val allStatusUnitCount = statsSnapshot.allStatusUnitCount
+    val categoryAllCount = statsSnapshot.categoryAllCount
+    val categoryCounts = statsSnapshot.categoryCounts
+    val availableWeight = statsSnapshot.availableWeight
     // ارزش تخمینی موجودی انبار با نرخ روز از حافظه (بدون درخواست شبکه و بر اساس نوع طلا، عیار و نوع سکه)
     val estimatedInventoryValue = remember(physicallyPresentItems, uiState.marketItems, uiState.goldPriceInput, uiState.goldType) {
         val live18kFromMarket = uiState.marketItems.firstOrNull {
@@ -1148,8 +968,8 @@ fun InventoryBottomSheet(
                         containerColor = colors.cardElevated
                     ) {
                         fun matchesStatusForLocationMenu(item: GoldItemEntity): Boolean {
-                            return matchesInventoryStatusFilter(item, uiState.inventoryStatusFilter) &&
-                                itemMatchesCategory(item, selectedCategoryFilter)
+                            return InventoryListProcessor.matchesInventoryStatusFilter(item, uiState.inventoryStatusFilter) &&
+                                InventoryListProcessor.itemMatchesCategory(item, selectedCategoryFilter)
                         }
                         listOf(
                             "همه" to allInventory
@@ -1280,7 +1100,21 @@ fun InventoryBottomSheet(
 
             // لیست اقلام انبار
             val isEmptyList = if (isGroupedByModelView) filteredItems.isEmpty() else filteredMasterGroups.isEmpty()
-            if (isEmptyList) {
+            if (isComputingInventoryView && isEmptyList && allInventory.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(bottom = effectiveNavBarInset),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = GoldPrimary,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            } else if (isEmptyList) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1545,13 +1379,15 @@ fun InventoryBottomSheet(
         )
     }
 
-    // مودال اسکنر بارکد برای استعلام
+    // مودال اسکنر بارکد برای استعلام (بای‌پس ۰ میلی‌ثانیه بدون انتظار دیبانس تایپ)
     if (showScannerForLookup) {
         BarcodeScannerModal(
             title = "استعلام و جستجوی قطعه در انبار",
             subtitle = "بارکد قطعه را در کادر دوربین قرار دهید",
             onBarcodeScanned = { barcode ->
-                viewModel.setInventorySearchQuery(barcode.trim())
+                val trimmed = barcode.trim()
+                immediateBarcodeQuery = trimmed
+                viewModel.setInventorySearchQuery(trimmed)
                 showScannerForLookup = false
             },
             onDismiss = { showScannerForLookup = false }
@@ -1586,57 +1422,22 @@ fun InventoryBottomSheet(
     // دیالوگ ویرایش مشخصات مدل اصلی (عکس، دسته‌بندی، عنوان مدل، سازنده، توضیحات)
     if (itemToEdit != null) {
         val targetModel = itemToEdit!!
-        val hasInvoiceHistoryForModel = remember(targetModel, allInventory, allSalesInvoices) {
-            val targetFamilyId = if (targetModel.parentId > 0L) targetModel.parentId else targetModel.id
-            val familyBatches = allInventory.filter { batch ->
-                val batchFamilyId = if (batch.parentId > 0L) batch.parentId else batch.id
-                batchFamilyId == targetFamilyId
-            }.ifEmpty { listOf(targetModel) }
-
-            val hasSoldOrReturnedBatch = familyBatches.any {
-                it.soldInvoiceNumber.isNotBlank() ||
-                    it.status == GoldItemEntity.STATUS_SOLD ||
-                    it.status == GoldItemEntity.STATUS_RETURNED
-            }
-            if (hasSoldOrReturnedBatch) {
-                true
-            } else {
-                val barcodes = familyBatches.mapNotNull { it.barcode.trim().takeIf { b -> b.isNotBlank() } }.toSet()
-                val titles = familyBatches.mapNotNull { it.title.trim().takeIf { t -> t.isNotBlank() } }.toSet()
-                allSalesInvoices.any { inv ->
-                    val matchSoldNum = familyBatches.any { b ->
-                        inv.invoiceNumber.isNotBlank() && b.soldInvoiceNumber.isNotBlank() &&
-                            inv.invoiceNumber.trim() == b.soldInvoiceNumber.trim()
-                    }
-                    if (matchSoldNum) return@any true
-
-                    val matchedInItemsJson = if (inv.itemsJson.isNotBlank()) {
-                        try {
-                            InvoiceGoldItem.listFromJson(inv.itemsJson).any { pItem ->
-                                val pBc = pItem.barcode.trim()
-                                val pId = pItem.id.trim()
-                                val pIdBase = if (pId.contains("_")) pId.substringBefore("_").trim() else pId
-                                val pTitle = pItem.title.trim()
-                                barcodes.any { bc ->
-                                    (pBc.isNotBlank() && pBc.equals(bc, ignoreCase = true)) ||
-                                        pId.equals(bc, ignoreCase = true) ||
-                                        pIdBase.equals(bc, ignoreCase = true) ||
-                                        pTitle.contains(bc)
-                                } || titles.any { t -> pTitle.equals(t, ignoreCase = true) }
-                            }
-                        } catch (_: Exception) {
-                            false
-                        }
-                    } else false
-
-                    if (matchedInItemsJson) return@any true
-
-                    val invTitle = inv.itemTitle.trim()
-                    titles.any { t -> invTitle.equals(t, ignoreCase = true) } ||
-                        barcodes.any { bc -> invTitle.contains(bc) }
-                }
-            }
+        // بررسی تاریخچه فاکتور مدل خارج از Main Thread با رفتار Fail-Safe:
+        // تا زمان پایان بررسی در Dispatchers.Default مقدار پیش‌فرض true (قفل امن) نگه داشته می‌شود
+        // تا امکان تغییر غیرمجاز فیلدهای حساس پیش از تکمیل بررسی وجود نداشته باشد.
+        val hasInvoiceHistoryResolved by produceState<Boolean?>(
+            initialValue = null,
+            key1 = targetModel,
+            key2 = allInventory,
+            key3 = allSalesInvoices
+        ) {
+            value = InventoryListProcessor.computeHasInvoiceHistoryForModelAsync(
+                targetModel = targetModel,
+                allInventory = allInventory,
+                allSalesInvoices = allSalesInvoices
+            )
         }
+        val hasInvoiceHistoryForModel = hasInvoiceHistoryResolved ?: true
 
         val targetFamilyId = remember(targetModel) {
             if (targetModel.parentId > 0L) targetModel.parentId else targetModel.id
@@ -2222,8 +2023,11 @@ fun InventoryBottomSheet(
 
     // گام ۱: دیالوگ ذوب تجمیعی اقلام مرجوعی (انتخاب چند کالا، محاسبه میانگین و افت ارزش، ارسال به کوره)
     if (showBatchMeltDialog) {
+        val returnedItemsForBatchMelt = remember(allInventory) {
+            allInventory.filter { it.status == GoldItemEntity.STATUS_RETURNED }
+        }
         BatchMeltReturnedGoldDialog(
-            returnedItems = returnedItemsList,
+            returnedItems = returnedItemsForBatchMelt,
             systemBottomInset = effectiveNavBarInset,
             onDismiss = { showBatchMeltDialog = false },
             onConfirmSendToMelt = { selectedItems, stoneWeightMap, caratMap, accessoriesMap, meltingFee, furnaceNotes ->
@@ -5399,8 +5203,12 @@ private fun ManageCategoriesDialog(
                         .height(240.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(categories.size) { index ->
-                        val category = categories[index]
+                    itemsIndexed(
+                        items = categories,
+                        key = { idx, category ->
+                            if (categories.indexOf(category) == idx) category else "${category}_$idx"
+                        }
+                    ) { index, category ->
                         Card(
                             shape = RoundedCornerShape(8.dp),
                             colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
@@ -5584,7 +5392,12 @@ private fun ManageManufacturersDialog(
                         .heightIn(max = 200.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(manufacturers) { mfg ->
+                    itemsIndexed(
+                        items = manufacturers,
+                        key = { idx, mfg ->
+                            if (manufacturers.indexOf(mfg) == idx) mfg else "${mfg}_$idx"
+                        }
+                    ) { _, mfg ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

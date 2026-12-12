@@ -37,6 +37,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,10 +46,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -763,6 +768,164 @@ fun calculateGoldBalance(
 }
 
 /**
+ * خروجی یکپارچه محاسبه ترازنامه وزنی و سود/زیان که خارج از Main Thread (روی Dispatchers.Default) تولید می‌شود.
+ */
+data class GoldBalanceDialogSnapshot(
+    val filteredInvoices: List<SalesInvoiceEntity>,
+    val filteredMeltBatches: List<MeltBatchEntity>,
+    val filteredManualAbshodehItems: List<GoldItemEntity>,
+    val filteredDirectClosedCredits: List<CustomerCreditEntity>,
+    val calc: GoldBalanceCalculation,
+    val dependsOnFallback18kPrice: Boolean,
+    val fallback18kMarketPriceUsed: Long
+)
+
+internal fun computeGoldBalanceDialogSnapshot(
+    allInvoices: List<SalesInvoiceEntity>,
+    allMeltBatches: List<MeltBatchEntity>,
+    allInventory: List<GoldItemEntity>,
+    allCustomerCredits: List<CustomerCreditEntity>,
+    selectedTimeframe: Int,
+    startOfTodayMs: Long,
+    startOf7DaysMs: Long,
+    startOf30DaysMs: Long,
+    startOf90DaysMs: Long,
+    includeWageInProfit: Boolean,
+    includeMeltPnLInProfit: Boolean,
+    fallback18kMarketPrice: Long
+): GoldBalanceDialogSnapshot {
+    val filteredInvoices = allInvoices.filter { inv ->
+        if (inv.invoiceType == "BUY") return@filter false
+        when (selectedTimeframe) {
+            1 -> inv.timestamp >= startOfTodayMs
+            2 -> inv.timestamp >= startOf7DaysMs
+            3 -> inv.timestamp >= startOf30DaysMs
+            4 -> inv.timestamp >= startOf90DaysMs
+            5 -> !inv.isSettled && !inv.isVoided
+            6 -> inv.isVoided
+            else -> true
+        }
+    }
+
+    val filteredMeltBatches = when (selectedTimeframe) {
+        1 -> allMeltBatches.filter { (if (it.completedAt > 0L) it.completedAt else it.sentAt) >= startOfTodayMs }
+        2 -> allMeltBatches.filter { (if (it.completedAt > 0L) it.completedAt else it.sentAt) >= startOf7DaysMs }
+        3 -> allMeltBatches.filter { (if (it.completedAt > 0L) it.completedAt else it.sentAt) >= startOf30DaysMs }
+        4 -> allMeltBatches.filter { (if (it.completedAt > 0L) it.completedAt else it.sentAt) >= startOf90DaysMs }
+        5 -> emptyList()
+        else -> allMeltBatches
+    }
+
+    val filteredDirectClosedCredits = if (selectedTimeframe == 5) {
+        emptyList()
+    } else {
+        allCustomerCredits.filter { credit ->
+            if (!CustomerCreditCalculator.isDirectCashClosedCredit(credit)) return@filter false
+            when (selectedTimeframe) {
+                1 -> CustomerCreditCalculator.resolveDirectCashClosedTimestamp(credit) >= startOfTodayMs
+                2 -> CustomerCreditCalculator.resolveDirectCashClosedTimestamp(credit) >= startOf7DaysMs
+                3 -> CustomerCreditCalculator.resolveDirectCashClosedTimestamp(credit) >= startOf30DaysMs
+                4 -> CustomerCreditCalculator.resolveDirectCashClosedTimestamp(credit) >= startOf90DaysMs
+                6 -> credit.originType == CustomerCreditEntity.ORIGIN_VOID_RETURN
+                else -> true
+            }
+        }
+    }
+
+    val filteredManualAbshodehItems = if (selectedTimeframe == 5 || selectedTimeframe == 6) {
+        emptyList()
+    } else {
+        val meltBatchFamilyIds = HashSet<Long>(allMeltBatches.size)
+        for (batch in allMeltBatches) {
+            if (batch.abshodehFamilyId > 0L) meltBatchFamilyIds.add(batch.abshodehFamilyId)
+        }
+        allInventory.filter { item ->
+            val familyId = if (item.parentId > 0L) item.parentId else item.id
+            val isFromMeltBatch = familyId in meltBatchFamilyIds
+            if (isFromMeltBatch) return@filter false
+            if (item.meltingFee <= 0L && item.burnedExpense <= 0L) return@filter false
+            val isIngot = item.goldType == "شمش" || item.title.startsWith("شمش")
+            if (isIngot) return@filter false
+            val isPureAbshodeh = item.goldType == "GOLD_MELTED" ||
+                item.goldType == "MELTED" ||
+                item.goldType == "آبشده" ||
+                item.goldType == "طلا آبشده" ||
+                item.title.contains("آبشده")
+            if (!isPureAbshodeh) return@filter false
+            when (selectedTimeframe) {
+                1 -> item.createdAt >= startOfTodayMs
+                2 -> item.createdAt >= startOf7DaysMs
+                3 -> item.createdAt >= startOf30DaysMs
+                4 -> item.createdAt >= startOf90DaysMs
+                else -> true
+            }
+        }
+    }
+
+    val isOnlyVoided = selectedTimeframe == 6
+    val calc = calculateGoldBalance(
+        invoices = filteredInvoices,
+        includeWageInProfit = includeWageInProfit,
+        onlyVoided = isOnlyVoided,
+        meltBatches = filteredMeltBatches,
+        includeMeltPnLInProfit = includeMeltPnLInProfit,
+        manualAbshodehItems = filteredManualAbshodehItems,
+        directClosedCredits = filteredDirectClosedCredits,
+        fallback18kMarketPrice = fallback18kMarketPrice
+    )
+
+    // نرخ لحظه‌ای ۱۸ عیار (fallback18kMarketPrice) صرفاً زمانی در محاسبه مؤثر است که نه فاکتورها و نه پارت‌های ذوب میانگین قیمت معتبر نداشته باشند
+    val hasMeltWeightedPrice = filteredMeltBatches.any { batch ->
+        batch.status == MeltBatchEntity.STATUS_COMPLETED && (
+            (batch.marketGoldPrice18kUsed > 0L && batch.outputWeight750Eq > 0.0) ||
+                (batch.weightedAvgPurchasePricePerGram > 0L &&
+                    (if (batch.outputWeight750Eq > 0.0) batch.outputWeight750Eq else batch.inputWeight750Eq) > 0.0)
+            )
+    }
+    val dependsOnFallback18kPrice = calc.weightedAvgPricePerGram <= 0L && !hasMeltWeightedPrice
+
+    return GoldBalanceDialogSnapshot(
+        filteredInvoices = filteredInvoices,
+        filteredMeltBatches = filteredMeltBatches,
+        filteredManualAbshodehItems = filteredManualAbshodehItems,
+        filteredDirectClosedCredits = filteredDirectClosedCredits,
+        calc = calc,
+        dependsOnFallback18kPrice = dependsOnFallback18kPrice,
+        fallback18kMarketPriceUsed = fallback18kMarketPrice
+    )
+}
+
+internal suspend fun computeGoldBalanceDialogSnapshotAsync(
+    allInvoices: List<SalesInvoiceEntity>,
+    allMeltBatches: List<MeltBatchEntity>,
+    allInventory: List<GoldItemEntity>,
+    allCustomerCredits: List<CustomerCreditEntity>,
+    selectedTimeframe: Int,
+    startOfTodayMs: Long,
+    startOf7DaysMs: Long,
+    startOf30DaysMs: Long,
+    startOf90DaysMs: Long,
+    includeWageInProfit: Boolean,
+    includeMeltPnLInProfit: Boolean,
+    fallback18kMarketPrice: Long
+): GoldBalanceDialogSnapshot = withContext(Dispatchers.Default) {
+    computeGoldBalanceDialogSnapshot(
+        allInvoices = allInvoices,
+        allMeltBatches = allMeltBatches,
+        allInventory = allInventory,
+        allCustomerCredits = allCustomerCredits,
+        selectedTimeframe = selectedTimeframe,
+        startOfTodayMs = startOfTodayMs,
+        startOf7DaysMs = startOf7DaysMs,
+        startOf30DaysMs = startOf30DaysMs,
+        startOf90DaysMs = startOf90DaysMs,
+        includeWageInProfit = includeWageInProfit,
+        includeMeltPnLInProfit = includeMeltPnLInProfit,
+        fallback18kMarketPrice = fallback18kMarketPrice
+    )
+}
+
+/**
  * دیالوگ رسمی و پیشرفته ترازنامه وزنی طلا و گزارش سود و زیان (Gold Balance & Profit)
  */
 @Composable
@@ -788,71 +951,6 @@ fun GoldBalanceAndProfitModalDialog(
     val startOf30DaysMs = PersianFormatters.getStartOfDayMillis(29)
     val startOf90DaysMs = PersianFormatters.getStartOfDayMillis(89)
 
-    val filteredInvoices = remember(allInvoices, selectedTimeframe, startOfTodayMs) {
-        val sellOnly = allInvoices.filter { it.invoiceType != "BUY" }
-        when (selectedTimeframe) {
-            1 -> sellOnly.filter { it.timestamp >= startOfTodayMs }
-            2 -> sellOnly.filter { it.timestamp >= startOf7DaysMs }
-            3 -> sellOnly.filter { it.timestamp >= startOf30DaysMs }
-            4 -> sellOnly.filter { it.timestamp >= startOf90DaysMs }
-            5 -> sellOnly.filter { !it.isSettled && !it.isVoided }
-            6 -> sellOnly.filter { it.isVoided }
-            else -> sellOnly
-        }
-    }
-
-    val filteredMeltBatches = remember(allMeltBatches, selectedTimeframe, startOfTodayMs) {
-        when (selectedTimeframe) {
-            1 -> allMeltBatches.filter { (if (it.completedAt > 0L) it.completedAt else it.sentAt) >= startOfTodayMs }
-            2 -> allMeltBatches.filter { (if (it.completedAt > 0L) it.completedAt else it.sentAt) >= startOf7DaysMs }
-            3 -> allMeltBatches.filter { (if (it.completedAt > 0L) it.completedAt else it.sentAt) >= startOf30DaysMs }
-            4 -> allMeltBatches.filter { (if (it.completedAt > 0L) it.completedAt else it.sentAt) >= startOf90DaysMs }
-            5 -> emptyList()
-            else -> allMeltBatches
-        }
-    }
-
-    val filteredDirectClosedCredits = remember(allCustomerCredits, selectedTimeframe, startOfTodayMs) {
-        val directCashCredits = allCustomerCredits.filter { CustomerCreditCalculator.isDirectCashClosedCredit(it) }
-        when (selectedTimeframe) {
-            1 -> directCashCredits.filter { CustomerCreditCalculator.resolveDirectCashClosedTimestamp(it) >= startOfTodayMs }
-            2 -> directCashCredits.filter { CustomerCreditCalculator.resolveDirectCashClosedTimestamp(it) >= startOf7DaysMs }
-            3 -> directCashCredits.filter { CustomerCreditCalculator.resolveDirectCashClosedTimestamp(it) >= startOf30DaysMs }
-            4 -> directCashCredits.filter { CustomerCreditCalculator.resolveDirectCashClosedTimestamp(it) >= startOf90DaysMs }
-            5 -> emptyList()
-            6 -> directCashCredits.filter { it.originType == CustomerCreditEntity.ORIGIN_VOID_RETURN }
-            else -> directCashCredits
-        }
-    }
-
-    val meltBatchFamilyIds = remember(allMeltBatches) {
-        allMeltBatches.map { it.abshodehFamilyId }.filter { it > 0L }.toSet()
-    }
-
-    val filteredManualAbshodehItems = remember(allInventory, meltBatchFamilyIds, selectedTimeframe, startOfTodayMs) {
-        val manualItems = allInventory.filter { item ->
-            val familyId = if (item.parentId > 0L) item.parentId else item.id
-            val isFromMeltBatch = familyId in meltBatchFamilyIds
-            val isIngot = item.goldType == "شمش" || item.title.startsWith("شمش")
-            val isPureAbshodeh = !isIngot && (
-                item.goldType == "GOLD_MELTED" ||
-                    item.goldType == "MELTED" ||
-                    item.goldType == "آبشده" ||
-                    item.goldType == "طلا آبشده" ||
-                    item.title.contains("آبشده")
-                )
-            !isFromMeltBatch && isPureAbshodeh && (item.meltingFee > 0L || item.burnedExpense > 0L)
-        }
-        when (selectedTimeframe) {
-            1 -> manualItems.filter { it.createdAt >= startOfTodayMs }
-            2 -> manualItems.filter { it.createdAt >= startOf7DaysMs }
-            3 -> manualItems.filter { it.createdAt >= startOf30DaysMs }
-            4 -> manualItems.filter { it.createdAt >= startOf90DaysMs }
-            5, 6 -> emptyList()
-            else -> manualItems
-        }
-    }
-
     val isOnlyVoided = selectedTimeframe == 6
 
     val periodTitle = when (selectedTimeframe) {
@@ -865,27 +963,68 @@ fun GoldBalanceAndProfitModalDialog(
         else -> "ترازنامه جامع وزنی و سود طلا"
     }
 
-    val calc = remember(
-        filteredInvoices,
-        filteredMeltBatches,
-        filteredManualAbshodehItems,
-        filteredDirectClosedCredits,
-        fallback18kMarketPrice,
+    val latestFallback18kPrice by rememberUpdatedState(fallback18kMarketPrice)
+    var computedSnapshot by remember { mutableStateOf<GoldBalanceDialogSnapshot?>(null) }
+    var isComputing by remember { mutableStateOf(true) }
+
+    // محاسبه اصلی روی Dispatchers.Default با لغو خودکار نتایج قدیمی (Stale) هنگام تغییر سریع فیلترها
+    LaunchedEffect(
+        allInvoices,
+        allMeltBatches,
+        allInventory,
+        allCustomerCredits,
+        selectedTimeframe,
+        startOfTodayMs,
         includeWageInProfit,
-        includeMeltPnLInProfit,
-        isOnlyVoided
+        includeMeltPnLInProfit
     ) {
-        calculateGoldBalance(
-            invoices = filteredInvoices,
+        isComputing = true
+        val result = computeGoldBalanceDialogSnapshotAsync(
+            allInvoices = allInvoices,
+            allMeltBatches = allMeltBatches,
+            allInventory = allInventory,
+            allCustomerCredits = allCustomerCredits,
+            selectedTimeframe = selectedTimeframe,
+            startOfTodayMs = startOfTodayMs,
+            startOf7DaysMs = startOf7DaysMs,
+            startOf30DaysMs = startOf30DaysMs,
+            startOf90DaysMs = startOf90DaysMs,
             includeWageInProfit = includeWageInProfit,
-            onlyVoided = isOnlyVoided,
-            meltBatches = filteredMeltBatches,
             includeMeltPnLInProfit = includeMeltPnLInProfit,
-            manualAbshodehItems = filteredManualAbshodehItems,
-            directClosedCredits = filteredDirectClosedCredits,
-            fallback18kMarketPrice = fallback18kMarketPrice
+            fallback18kMarketPrice = latestFallback18kPrice
         )
+        computedSnapshot = result
+        isComputing = false
     }
+
+    // بازمحاسبه در اثر تغییر نرخ لحظه‌ای ۱۸ عیار صرفاً در حالتی که نرخ fallback واقعاً در خروجی مالی مؤثر باشد
+    LaunchedEffect(fallback18kMarketPrice, computedSnapshot?.dependsOnFallback18kPrice) {
+        val current = computedSnapshot ?: return@LaunchedEffect
+        if (current.dependsOnFallback18kPrice && current.fallback18kMarketPriceUsed != fallback18kMarketPrice) {
+            isComputing = true
+            val updated = computeGoldBalanceDialogSnapshotAsync(
+                allInvoices = allInvoices,
+                allMeltBatches = allMeltBatches,
+                allInventory = allInventory,
+                allCustomerCredits = allCustomerCredits,
+                selectedTimeframe = selectedTimeframe,
+                startOfTodayMs = startOfTodayMs,
+                startOf7DaysMs = startOf7DaysMs,
+                startOf30DaysMs = startOf30DaysMs,
+                startOf90DaysMs = startOf90DaysMs,
+                includeWageInProfit = includeWageInProfit,
+                includeMeltPnLInProfit = includeMeltPnLInProfit,
+                fallback18kMarketPrice = fallback18kMarketPrice
+            )
+            computedSnapshot = updated
+            isComputing = false
+        }
+    }
+
+    val filteredInvoices = computedSnapshot?.filteredInvoices ?: emptyList()
+    val filteredMeltBatches = computedSnapshot?.filteredMeltBatches ?: emptyList()
+    val filteredManualAbshodehItems = computedSnapshot?.filteredManualAbshodehItems ?: emptyList()
+    val calc = computedSnapshot?.calc
     val weightFmt = remember { DecimalFormat("#,##0.000") }
 
     Dialog(
@@ -1028,17 +1167,19 @@ fun GoldBalanceAndProfitModalDialog(
                             // Export PDF Button
                             Button(
                                 onClick = {
+                                    val readyCalc = calc ?: return@Button
                                     if (filteredInvoices.isEmpty() && filteredMeltBatches.isEmpty() && filteredManualAbshodehItems.isEmpty()) {
                                         Toast.makeText(context, "داده یا فاکتوری برای گزارش وجود ندارد", Toast.LENGTH_SHORT).show()
                                     } else {
                                         PdfExportHelper.generateAndShareGoldBalancePdf(
                                             context = context,
                                             salesInvoices = filteredInvoices,
-                                            calc = calc,
+                                            calc = readyCalc,
                                             reportTitle = periodTitle
                                         )
                                     }
                                 },
+                                enabled = !isComputing && calc != null,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(42.dp),
@@ -1060,17 +1201,19 @@ fun GoldBalanceAndProfitModalDialog(
                             // Export Excel Button
                             Button(
                                 onClick = {
+                                    val readyCalc = calc ?: return@Button
                                     if (filteredInvoices.isEmpty() && filteredMeltBatches.isEmpty() && filteredManualAbshodehItems.isEmpty()) {
                                         Toast.makeText(context, "داده یا فاکتوری برای خروجی اکسل وجود ندارد", Toast.LENGTH_SHORT).show()
                                     } else {
                                         PdfExportHelper.generateAndShareGoldBalanceExcel(
                                             context = context,
                                             salesInvoices = filteredInvoices,
-                                            calc = calc,
+                                            calc = readyCalc,
                                             reportTitle = periodTitle
                                         )
                                     }
                                 },
+                                enabled = !isComputing && calc != null,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(42.dp),
@@ -1090,9 +1233,46 @@ fun GoldBalanceAndProfitModalDialog(
                             }
                         }
 
+                        if (isComputing && calc != null) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                                color = GoldPrimary,
+                                trackColor = GoldPrimary.copy(alpha = 0.16f)
+                            )
+                        }
+
                         Spacer(modifier = Modifier.height(10.dp))
 
                         // Scrollable Content
+                        if (calc == null) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = GoldPrimary,
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(34.dp)
+                                    )
+                                    Text(
+                                        text = "در حال محاسبه ترازنامه وزنی و سود...",
+                                        color = colors.textSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        } else {
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -1215,6 +1395,7 @@ fun GoldBalanceAndProfitModalDialog(
 
                             // فضای تنفس در انتهای اسکرول
                             Spacer(modifier = Modifier.height(16.dp))
+                        }
                         }
                     }
                 }
