@@ -16,6 +16,9 @@ class RecordingLayoutResultCallback : PrintDocumentAdapter.LayoutResultCallback(
     @Volatile var lastChanged: Boolean? = null
     @Volatile var lastError: CharSequence? = null
 
+    val totalCallbacks: Int
+        get() = finishedCount.get() + cancelledCount.get() + failedCount.get()
+
     override fun onLayoutFinished(info: PrintDocumentInfo?, changed: Boolean) {
         callbackOnMainThread.add(Looper.getMainLooper().isCurrentThread)
         lastInfo = info

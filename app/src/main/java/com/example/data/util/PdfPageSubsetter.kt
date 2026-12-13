@@ -1,23 +1,50 @@
 package com.example.data.util
 
 import android.print.PageRange
+import androidx.annotation.VisibleForTesting
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * تجزیه‌گر و زیرمجموعه‌ساز بدون اتلاف (Lossless Vector Subsetter) برای فایل‌های PDF استاندارد (SkPDF و PDF 1.4+):
- * - بدون هیچ‌گونه Rasterization و بدون نیاز به کتابخانه جانبی، صفحات انتخابی (پیوسته یا غیرپیوسته) را با حفظ کامل
- *   فونت‌ها، بردارها، شکل حروف فارسی، بارکد و ابعاد واقعی `/MediaBox` استخراج می‌کند.
- * - هم فایل‌های دارای جدول `xref` (با `/Length` مستقیم یا غیرمستقیم `N 0 R`) و هم فایل‌های بدون `xref` (مانند خروجی Shadow تست)
- *   را پشتیبانی می‌کند.
- * - برای انتخاب تمام صفحات، با کپی جریانی مستقیم (Zero-Copy) بدون بازسازی ساختار عمل می‌کند.
+ * تجزیه‌گر و زیرمجموعه‌ساز بدون اتلاف (Lossless Vector Subsetter) با دسترسی جریانی و RandomAccessFile (PERF-04 / PERF-18):
+ * - در چاپ `ALL_PAGES` (یا انتخاب کامل صفحات با `knownTotalPages` مشخص)، بدون فراخوانی `readBytes()` و بدون تجزیه ساختار PDF،
+ *   فایل را مستقیماً به‌صورت جریانی با بافر ۱۶ کیلوبایتی کپی می‌کند (برابری بایت‌به‌بایت و حافظه ثابت).
+ * - در شمارش صفحات و استخراج زیرمجموعه جزئی/غیرپیوسته (`PageRange[]`)، به‌جای بارگذاری کامل فایل در Heap، از `RandomAccessFile`
+ *   و جدول `xref` استفاده می‌کند و تنها دیکشنری‌های ضروری را می‌خواند؛ استریم‌های باینری (فونت، تصویر، محتوا) بدون ورود به RAM
+ *   به‌صورت جریانی به خروجی منتقل می‌شوند.
+ * - محدودیت‌های پشتیبانی‌شده: برای فایل‌های رمزگذاری‌شده (`/Encrypt`) یا دارای استریم اشیای فشرده PDF 1.5+ (`/Type /XRef` / `/Type /ObjStm`)
+ *   در استخراج جزئی، خطای واضح اعلام می‌کند تا فایل ناقص یا اشتباه چاپ نشود (در حالی که چاپ `ALL_PAGES` برای آن‌ها همچنان کار می‌کند).
  */
 object PdfPageSubsetter {
+
+    private const val MAX_SUBSET_FILE_BYTES = 128L * 1024L * 1024L
+    private const val MAX_DICT_SLICE_BYTES = 4 * 1024 * 1024
+    private const val STREAM_BUFFER_BYTES = 16 * 1024
+    private const val RAF_WINDOW_BYTES = 64 * 1024
+    private const val MAX_KNOWN_PAGE_COUNTS = 64
+
+    @VisibleForTesting
+    internal val parseInvocationCountForTest = AtomicInteger(0)
+
+    private data class KnownPageCountEntry(
+        val length: Long,
+        val lastModified: Long,
+        val pageCount: Int
+    )
+
+    private val knownPageCounts = object : LinkedHashMap<String, KnownPageCountEntry>(MAX_KNOWN_PAGE_COUNTS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, KnownPageCountEntry>?): Boolean {
+            return size > MAX_KNOWN_PAGE_COUNTS
+        }
+    }
 
     internal data class SubsetResult(
         val totalPages: Int,
@@ -25,20 +52,23 @@ object PdfPageSubsetter {
         val writtenRanges: Array<PageRange>
     )
 
+    internal class InterruptedWriteException : IOException("عملیات چاپ توسط کاربر لغو شد.")
+
+    internal class UnsupportedPdfStructureException(message: String) : IOException(message)
+
     private data class ByteSpan(val start: Int, val end: Int)
 
-    private data class PdfObjectRecord(
+    private data class PdfObjectSpan(
         val objNum: Int,
         val genNum: Int,
-        val rawObjStart: Int,
-        val rawObjEnd: Int,
-        val bodyStart: Int,
-        val bodyEnd: Int,
+        val bodyStart: Long,
+        val bodyEnd: Long,
+        val dictBytes: ByteArray?,
         val dictEntries: List<Pair<String, ByteSpan>>?,
-        val dictStart: Int,
-        val dictEnd: Int,
         val hasStream: Boolean,
-        val needsLengthResolve: Boolean
+        val needsLengthResolve: Boolean,
+        val rawObjStart: Long = -1L,
+        val rawObjEnd: Long = -1L
     )
 
     private data class PageEntry(
@@ -46,24 +76,115 @@ object PdfPageSubsetter {
         val inheritedEntries: LinkedHashMap<String, ByteArray>
     )
 
-    private class ParsedPdf(
-        val data: ByteArray,
-        val objects: Map<Int, PdfObjectRecord>,
-        val catalogObjNum: Int,
-        val pagesRootObjNum: Int,
-        val pages: List<PageEntry>
+    private data class XrefParseResult(
+        val offsets: HashMap<Int, Long>,
+        val catalogObjNum: Int
     )
 
+    private class BufferedRafReader(private val raf: RandomAccessFile) {
+        val length: Long = raf.length()
+        private val buf = ByteArray(RAF_WINDOW_BYTES)
+        private var bufStart: Long = -1L
+        private var bufLen: Int = 0
+
+        fun byteAt(pos: Long): Int {
+            if (pos < 0L || pos >= length) return -1
+            if (bufStart < 0L || pos < bufStart || pos >= bufStart + bufLen) {
+                raf.seek(pos)
+                val toRead = minOf(buf.size.toLong(), length - pos).toInt()
+                val n = raf.read(buf, 0, toRead)
+                if (n <= 0) return -1
+                bufStart = pos
+                bufLen = n
+            }
+            return buf[(pos - bufStart).toInt()].toInt() and 0xFF
+        }
+
+        fun readSlice(pos: Long, count: Int): ByteArray {
+            if (count < 0 || count > MAX_DICT_SLICE_BYTES || pos < 0L || pos + count > length) {
+                throw IOException("بازه خواندن ساختار PDF نامعتبر است.")
+            }
+            if (count == 0) return ByteArray(0)
+            val out = ByteArray(count)
+            raf.seek(pos)
+            var off = 0
+            while (off < count) {
+                val n = raf.read(out, off, count - off)
+                if (n <= 0) throw IOException("پایان غیرمنتظره فایل PDF هنگام خواندن ساختار.")
+                off += n
+            }
+            return out
+        }
+
+        fun copyRange(start: Long, totalBytes: Long, out: OutputStream, isCancelled: () -> Boolean) {
+            if (totalBytes < 0L || start < 0L || start + totalBytes > length) {
+                throw IOException("محدوده شیء PDF برای کپی نامعتبر است.")
+            }
+            val chunk = ByteArray(STREAM_BUFFER_BYTES)
+            raf.seek(start)
+            var remaining = totalBytes
+            while (remaining > 0L) {
+                if (isCancelled()) throw InterruptedWriteException()
+                val toRead = minOf(chunk.size.toLong(), remaining).toInt()
+                val n = raf.read(chunk, 0, toRead)
+                if (n <= 0) throw IOException("پایان غیرمنتظره فایل هنگام نوشتن شیء PDF.")
+                if (isCancelled()) throw InterruptedWriteException()
+                out.write(chunk, 0, n)
+                remaining -= n
+            }
+        }
+    }
+
     /**
-     * شمارش سریع و ایمن تعداد صفحات واقعی فایل PDF با پیمایش درخت `/Catalog -> /Pages`.
-     * در صورت نامعتبر بودن یا خالی بودن فایل مقدار -1 برمی‌گرداند.
+     * ثبت تعداد صفحات فایل تولیدشده برای جلوگیری از شمارش مجدد غیرضروری در مرحله `onLayout` چاپ.
+     */
+    fun registerKnownPageCount(pdfFile: File, pageCount: Int) {
+        if (pageCount <= 0 || !pdfFile.exists() || !pdfFile.isFile) return
+        val key = runCatching { pdfFile.canonicalPath }.getOrElse { pdfFile.absolutePath }
+        val len = pdfFile.length()
+        val mtime = pdfFile.lastModified()
+        if (len <= 0L) return
+        synchronized(knownPageCounts) {
+            knownPageCounts[key] = KnownPageCountEntry(len, mtime, pageCount)
+        }
+    }
+
+    /**
+     * بازیابی تعداد صفحات ثبت‌شده تنها در صورتی که اندازه و زمان تغییر فایل دست‌نخورده باقی مانده باشد.
+     */
+    fun lookupKnownPageCount(pdfFile: File): Int? {
+        if (!pdfFile.exists() || !pdfFile.isFile) return null
+        val key = runCatching { pdfFile.canonicalPath }.getOrElse { pdfFile.absolutePath }
+        val len = pdfFile.length()
+        val mtime = pdfFile.lastModified()
+        synchronized(knownPageCounts) {
+            val entry = knownPageCounts[key] ?: return null
+            if (entry.length == len && entry.lastModified == mtime && entry.pageCount > 0) {
+                return entry.pageCount
+            }
+            knownPageCounts.remove(key)
+            return null
+        }
+    }
+
+    /**
+     * شمارش سریع و ایمن تعداد صفحات واقعی فایل PDF با پیمایش درخت `/Catalog -> /Pages` روی `RandomAccessFile`.
+     * در صورت نامعتبر یا غیرقابل‌پشتیبانی بودن ساختار، مقدار -1 برمی‌گرداند.
      */
     fun countPages(pdfFile: File, isCancelled: () -> Boolean = { false }): Int {
-        if (!pdfFile.exists() || !pdfFile.isFile || pdfFile.length() < 8L) return -1
+        if (!pdfFile.exists() || !pdfFile.isFile) return -1
+        val fileLen = pdfFile.length()
+        if (fileLen < 8L || fileLen > MAX_SUBSET_FILE_BYTES) return -1
         return try {
             if (isCancelled()) return -1
-            val parsed = parsePdf(pdfFile, isCancelled) ?: return -1
-            parsed.pages.size.takeIf { it > 0 } ?: -1
+            parseInvocationCountForTest.incrementAndGet()
+            RandomAccessFile(pdfFile, "r").use { raf ->
+                val reader = BufferedRafReader(raf)
+                val headerIdx = findPdfHeaderOffset(reader)
+                if (headerIdx < 0L) return -1
+                val pages = loadPageTree(reader, headerIdx, isCancelled).pages
+                pages.size.takeIf { it > 0 } ?: -1
+            }
         } catch (_: Exception) {
             -1
         }
@@ -109,60 +230,124 @@ object PdfPageSubsetter {
     }
 
     /**
-     * نوشتن فایل PDF (تمام صفحات با کپی جریانی مستقیم، یا زیرمجموعه انتخابی صفحات بدون اتلاف کیفیت) در [output].
+     * تشخیص درخواست چاپ تمام صفحات بدون نیاز به بازکردن یا تجزیه ساختار PDF.
+     */
+    internal fun isDirectAllPagesRequest(
+        requestedRanges: Array<out PageRange>?,
+        knownTotalPages: Int = -1
+    ): Boolean {
+        if (requestedRanges == null) return true
+        if (requestedRanges.isEmpty()) return false
+        for (range in requestedRanges) {
+            if (range == PageRange.ALL_PAGES || (range.start == 0 && range.end == Int.MAX_VALUE)) {
+                return true
+            }
+        }
+        if (knownTotalPages > 0) {
+            val selected = resolveRequestedZeroBasedPages(requestedRanges, knownTotalPages)
+            if (selected.size == knownTotalPages && selected.first() == 0 && selected.last() == knownTotalPages - 1) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * نوشتن فایل PDF در [output]:
+     * - برای چاپ تمام صفحات (`ALL_PAGES` یا بازه کامل با `knownTotalPages` مشخص)، بدون تجزیه و بدون بارگذاری در Heap،
+     *   مستقیماً کپی جریانی بایت‌به‌بایت انجام می‌دهد.
+     * - برای بازه‌های جزئی یا غیرپیوسته، با `RandomAccessFile` و گراف اشیا زیرمجموعه‌سازی بدون اتلاف انجام می‌دهد.
      */
     @Throws(IOException::class)
     internal fun writeSubsetPdf(
         pdfFile: File,
         requestedRanges: Array<out PageRange>?,
         output: OutputStream,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        knownTotalPages: Int = -1
     ): SubsetResult {
         if (isCancelled()) throw InterruptedWriteException()
-        if (!pdfFile.exists() || !pdfFile.isFile || pdfFile.length() <= 0L) {
+        if (!pdfFile.exists() || !pdfFile.isFile || pdfFile.length() < 8L) {
             throw IOException("فایل PDF آماده چاپ یافت نشد یا خالی است.")
         }
 
-        // اگر کاربر Explicitly بازه خالی داده باشد، خروجی خالی است
         if (requestedRanges != null && requestedRanges.isEmpty()) {
             return SubsetResult(0, emptyList(), emptyArray())
         }
 
-        val parsed = parsePdf(pdfFile, isCancelled)
-            ?: throw IOException("ساختار فایل PDF برای چاپ معتبر نیست.")
-        val totalPages = parsed.pages.size
-        if (totalPages <= 0) {
-            throw IOException("هیچ صفحه‌ای در فایل PDF یافت نشد.")
-        }
-
-        val selectedIndices = resolveRequestedZeroBasedPages(requestedRanges, totalPages)
-        if (selectedIndices.isEmpty()) {
-            throw IOException("بازه‌ی صفحات انتخاب‌شده خارج از محدوده صفحات سند (۱ تا $totalPages) است.")
-        }
-
-        val isFullDocument = selectedIndices.size == totalPages &&
-            selectedIndices.first() == 0 &&
-            selectedIndices.last() == totalPages - 1
-
-        if (isFullDocument) {
+        // مسیر سریع و بدون حافظه برای ALL_PAGES: فقط هدر %PDF- بررسی و فایل مستقیماً stream می‌شود
+        if (isDirectAllPagesRequest(requestedRanges, knownTotalPages)) {
+            if (!hasValidPdfMagicHeader(pdfFile)) {
+                throw IOException("فایل انتخاب‌شده یک سند PDF معتبر نیست.")
+            }
             copyFullFileStreaming(pdfFile, output, isCancelled)
+            val total = if (knownTotalPages > 0) knownTotalPages else -1
+            val indices = if (knownTotalPages > 0) (0 until knownTotalPages).toList() else emptyList()
+            return SubsetResult(total, indices, arrayOf(PageRange.ALL_PAGES))
+        }
+
+        if (pdfFile.length() > MAX_SUBSET_FILE_BYTES) {
+            throw UnsupportedPdfStructureException(
+                "حجم فایل PDF برای انتخاب صفحات جزئی بیش از حد مجاز است؛ لطفاً گزینه «همه صفحات» را انتخاب کنید."
+            )
+        }
+
+        parseInvocationCountForTest.incrementAndGet()
+        RandomAccessFile(pdfFile, "r").use { raf ->
+            val reader = BufferedRafReader(raf)
+            val headerIdx = findPdfHeaderOffset(reader)
+            if (headerIdx < 0L) {
+                throw IOException("ساختار فایل PDF برای چاپ معتبر نیست.")
+            }
+
+            val loaded = loadPageTree(reader, headerIdx, isCancelled)
+            val totalPages = loaded.pages.size
+            if (totalPages <= 0) {
+                throw IOException("هیچ صفحه‌ای در فایل PDF یافت نشد.")
+            }
+
+            val selectedIndices = resolveRequestedZeroBasedPages(requestedRanges, totalPages)
+            if (selectedIndices.isEmpty()) {
+                throw IOException("بازه‌ی صفحات انتخاب‌شده خارج از محدوده صفحات سند (۱ تا $totalPages) است.")
+            }
+
+            val isFullDocument = selectedIndices.size == totalPages &&
+                selectedIndices.first() == 0 &&
+                selectedIndices.last() == totalPages - 1
+
+            if (isFullDocument) {
+                copyFullFileStreaming(pdfFile, output, isCancelled)
+                val ranges = PrintUtil.computeWrittenPageRanges(selectedIndices, totalPages)
+                return SubsetResult(totalPages, selectedIndices, ranges)
+            }
+
+            writeRebuiltSubset(reader, loaded, selectedIndices, output, isCancelled)
             val ranges = PrintUtil.computeWrittenPageRanges(selectedIndices, totalPages)
             return SubsetResult(totalPages, selectedIndices, ranges)
         }
-
-        writeRebuiltSubset(parsed, selectedIndices, output, isCancelled)
-        val ranges = PrintUtil.computeWrittenPageRanges(selectedIndices, totalPages)
-        return SubsetResult(totalPages, selectedIndices, ranges)
     }
 
-    internal class InterruptedWriteException : IOException("عملیات چاپ توسط کاربر لغو شد.")
+    private fun hasValidPdfMagicHeader(pdfFile: File): Boolean {
+        val probe = ByteArray(1024)
+        val readCount = FileInputStream(pdfFile).use { input ->
+            var total = 0
+            while (total < probe.size) {
+                val n = input.read(probe, total, probe.size - total)
+                if (n <= 0) break
+                total += n
+            }
+            total
+        }
+        if (readCount < 5) return false
+        return indexOfAscii(probe, "%PDF-", 0, readCount) >= 0
+    }
 
     private fun copyFullFileStreaming(
         pdfFile: File,
         output: OutputStream,
         isCancelled: () -> Boolean
     ) {
-        val buf = ByteArray(16 * 1024)
+        val buf = ByteArray(STREAM_BUFFER_BYTES)
         FileInputStream(pdfFile).use { input ->
             while (true) {
                 if (isCancelled()) throw InterruptedWriteException()
@@ -175,29 +360,173 @@ object PdfPageSubsetter {
         }
     }
 
+    private class LoadedPdfModel(
+        val objects: MutableMap<Int, PdfObjectSpan>,
+        val xrefOffsets: Map<Int, Long>,
+        val catalogObjNum: Int,
+        val pagesRootObjNum: Int,
+        val pages: List<PageEntry>
+    ) {
+        fun getOrLoadObject(reader: BufferedRafReader, objNum: Int): PdfObjectSpan? {
+            objects[objNum]?.let { return it }
+            val offset = xrefOffsets[objNum] ?: return null
+            val parsed = parseSingleObjectAtOffset(reader, objNum, offset, xrefOffsets, objects) ?: return null
+            objects[objNum] = parsed
+            return parsed
+        }
+    }
+
+    private fun loadPageTree(
+        reader: BufferedRafReader,
+        headerIdx: Long,
+        isCancelled: () -> Boolean
+    ): LoadedPdfModel {
+        val objects = LinkedHashMap<Int, PdfObjectSpan>()
+        val xrefAttempt = tryParseXrefOffsetsIfPresent(reader, isCancelled)
+
+        var catalogObjNum = -1
+        val xrefOffsets: Map<Int, Long>
+        if (xrefAttempt != null && xrefAttempt.offsets.isNotEmpty() && xrefAttempt.catalogObjNum > 0) {
+            xrefOffsets = xrefAttempt.offsets
+            catalogObjNum = xrefAttempt.catalogObjNum
+        } else {
+            // مسیر جایگزین برای PDFهای بدون جدول xref (مانند TestPdfDocumentShadow): اسکن جریانی با پنجره بایت محدود
+            xrefOffsets = emptyMap()
+            scanAllObjectsStreaming(reader, headerIdx, objects, isCancelled)
+            if (objects.isEmpty()) {
+                throw IOException("ساختار اشیای فایل PDF قابل شناسایی نیست.")
+            }
+            catalogObjNum = findRootFromTrailerTail(reader) ?: -1
+            if (catalogObjNum !in objects) {
+                catalogObjNum = objects.values.firstOrNull { rec ->
+                    val d = rec.dictBytes ?: return@firstOrNull false
+                    rec.dictEntries?.any { (k, span) ->
+                        k == "Type" && readNameValue(d, span) == "Catalog"
+                    } == true
+                }?.objNum ?: -1
+            }
+        }
+
+        if (catalogObjNum <= 0) {
+            throw IOException("شیء ریشه Catalog در PDF یافت نشد.")
+        }
+
+        val model = LoadedPdfModel(
+            objects = objects,
+            xrefOffsets = xrefOffsets,
+            catalogObjNum = catalogObjNum,
+            pagesRootObjNum = -1,
+            pages = emptyList()
+        )
+        val catalogRec = model.getOrLoadObject(reader, catalogObjNum)
+            ?: throw IOException("شیء ریشه Catalog در PDF قابل خواندن نیست.")
+        val catalogBytes = catalogRec.dictBytes
+            ?: throw IOException("دیکشنری Catalog در PDF معتبر نیست.")
+        val pagesRootSpan = catalogRec.dictEntries?.firstOrNull { it.first == "Pages" }?.second
+            ?: throw IOException("کلید /Pages در ریشه PDF یافت نشد.")
+        val pagesRootObjNum = parseSingleIndirectRef(catalogBytes, pagesRootSpan.start, pagesRootSpan.end)
+            ?: throw IOException("ارجاع /Pages در ریشه PDF معتبر نیست.")
+
+        val collectedPages = ArrayList<PageEntry>()
+        val visitedNodes = HashSet<Int>()
+        collectPagesRecursive(
+            reader = reader,
+            model = model,
+            nodeObjNum = pagesRootObjNum,
+            inherited = LinkedHashMap(),
+            visitedNodes = visitedNodes,
+            outPages = collectedPages,
+            isCancelled = isCancelled
+        )
+
+        if (collectedPages.isEmpty()) {
+            throw IOException("هیچ صفحه‌ای در درخت صفحات PDF یافت نشد.")
+        }
+
+        return LoadedPdfModel(
+            objects = objects,
+            xrefOffsets = xrefOffsets,
+            catalogObjNum = catalogObjNum,
+            pagesRootObjNum = pagesRootObjNum,
+            pages = collectedPages
+        )
+    }
+
+    private fun collectPagesRecursive(
+        reader: BufferedRafReader,
+        model: LoadedPdfModel,
+        nodeObjNum: Int,
+        inherited: LinkedHashMap<String, ByteArray>,
+        visitedNodes: MutableSet<Int>,
+        outPages: MutableList<PageEntry>,
+        isCancelled: () -> Boolean
+    ) {
+        if (isCancelled()) throw InterruptedWriteException()
+        if (!visitedNodes.add(nodeObjNum)) return
+        val rec = model.getOrLoadObject(reader, nodeObjNum)
+            ?: throw UnsupportedPdfStructureException(
+                "گره صفحه ($nodeObjNum) در جدول اشیای PDF یافت نشد (احتمالاً درون ObjStm فشرده است)."
+            )
+        val entries = rec.dictEntries ?: throw IOException("گره صفحه ($nodeObjNum) فاقد دیکشنری معتبر است.")
+        val dBytes = rec.dictBytes ?: throw IOException("داده دیکشنری صفحه ($nodeObjNum) در دسترس نیست.")
+
+        val typeName = entries.firstOrNull { it.first == "Type" }?.let { readNameValue(dBytes, it.second) }
+        if (typeName == "ObjStm" || typeName == "XRef") {
+            throw UnsupportedPdfStructureException(
+                "ساختار فشرده $typeName در انتخاب صفحه جزئی پشتیبانی نمی‌شود؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+            )
+        }
+        val kidsSpan = entries.firstOrNull { it.first == "Kids" }?.second
+
+        val nextInherited = LinkedHashMap<String, ByteArray>(inherited)
+        for (key in INHERITABLE_PAGE_KEYS) {
+            val span = entries.firstOrNull { it.first == key }?.second
+            if (span != null) {
+                nextInherited[key] = dBytes.copyOfRange(span.start, span.end)
+            }
+        }
+
+        if (kidsSpan != null && typeName != "Page") {
+            val kidsRefs = ArrayList<Int>()
+            collectIndirectRefs(dBytes, kidsSpan.start, kidsSpan.end) { refId -> kidsRefs.add(refId) }
+            for (kidId in kidsRefs) {
+                collectPagesRecursive(
+                    reader = reader,
+                    model = model,
+                    nodeObjNum = kidId,
+                    inherited = nextInherited,
+                    visitedNodes = visitedNodes,
+                    outPages = outPages,
+                    isCancelled = isCancelled
+                )
+            }
+        } else if (typeName == "Page" || kidsSpan == null) {
+            outPages.add(PageEntry(objNum = nodeObjNum, inheritedEntries = nextInherited))
+        }
+    }
+
     private fun writeRebuiltSubset(
-        parsed: ParsedPdf,
+        reader: BufferedRafReader,
+        model: LoadedPdfModel,
         selectedIndices: List<Int>,
         rawOutput: OutputStream,
         isCancelled: () -> Boolean
     ) {
-        val data = parsed.data
-        val objects = parsed.objects
-        val pagesRootObjNum = parsed.pagesRootObjNum
-        val catalogObjNum = parsed.catalogObjNum
+        val pagesRootObjNum = model.pagesRootObjNum
+        val catalogObjNum = model.catalogObjNum
 
-        val keptPageObjs = selectedIndices.map { parsed.pages[it] }
+        val keptPageObjs = selectedIndices.map { model.pages[it] }
         val keptPageObjNums = keptPageObjs.map { it.objNum }
         val keptPageObjSet = keptPageObjNums.toHashSet()
 
-        // ساخت بایت‌های بازنویسی‌شده برای Catalog، ریشه Pages و هر صفحه انتخاب‌شده
         val rewrittenObjectBodies = HashMap<Int, ByteArray>(keptPageObjs.size + 2)
 
-        // ۱) بازنویسی Catalog: حذف /Outlines و /StructTreeRoot تا صفحات حذف‌شده وارد گراف ارجاع نشوند
-        val catalogRec = objects[catalogObjNum]
+        // ۱) بازنویسی Catalog بدون Outlines/StructTreeRoot تا صفحات حذف‌شده وارد گراف نشوند
+        val catalogRec = model.getOrLoadObject(reader, catalogObjNum)
             ?: throw IOException("شیء ریشه Catalog در PDF یافت نشد.")
+        val catalogBytes = catalogRec.dictBytes ?: throw IOException("دیکشنری Catalog معتبر نیست.")
         rewrittenObjectBodies[catalogObjNum] = buildRewrittenDictBody(
-            data = data,
+            data = catalogBytes,
             entries = catalogRec.dictEntries.orEmpty(),
             overrides = linkedMapOf(
                 "Type" to "/Catalog".toLatinBytes(),
@@ -208,14 +537,15 @@ object PdfPageSubsetter {
 
         // ۲) بازنویسی ریشه /Pages فقط با /Kids و /Count صفحات انتخابی
         val kidsContent = keptPageObjNums.joinToString(" ") { "$it 0 R" }
-        val newPagesBody = "<< /Type /Pages /Kids [$kidsContent] /Count ${keptPageObjNums.size} >>".toLatinBytes()
-        rewrittenObjectBodies[pagesRootObjNum] = newPagesBody
+        rewrittenObjectBodies[pagesRootObjNum] =
+            "<< /Type /Pages /Kids [$kidsContent] /Count ${keptPageObjNums.size} >>".toLatinBytes()
 
-        // ۳) بازنویسی هر صفحه انتخاب‌شده با /Parent جدید و ویژگی‌های ارث‌بری‌شده (/MediaBox، /Resources و ...)
+        // ۳) بازنویسی هر صفحه انتخاب‌شده با /Parent جدید و ویژگی‌های ارث‌بری‌شده
         for (pageEntry in keptPageObjs) {
             if (isCancelled()) throw InterruptedWriteException()
-            val pageRec = objects[pageEntry.objNum]
+            val pageRec = model.getOrLoadObject(reader, pageEntry.objNum)
                 ?: throw IOException("شیء صفحه ${pageEntry.objNum} در PDF یافت نشد.")
+            val pageDictBytes = pageRec.dictBytes ?: throw IOException("دیکشنری صفحه معتبر نیست.")
             val overrides = LinkedHashMap<String, ByteArray>()
             overrides["Type"] = "/Page".toLatinBytes()
             overrides["Parent"] = "$pagesRootObjNum 0 R".toLatinBytes()
@@ -228,14 +558,14 @@ object PdfPageSubsetter {
                 }
             }
             rewrittenObjectBodies[pageEntry.objNum] = buildRewrittenDictBody(
-                data = data,
+                data = pageDictBytes,
                 entries = origEntries,
                 overrides = overrides,
                 excludeKeys = emptySet()
             )
         }
 
-        // ۴) پیمایش BFS روی گراف ارجاعات برای نگه داشتن دقیق تمام فونت‌ها، استریم‌ها، XObjectها و منابع صفحات انتخابی
+        // ۴) پیمایش BFS روی گراف ارجاعات با بارگذاری تنبل (Lazy) اشیای غیربازنویسی‌شده از روی RandomAccessFile
         val reachable = LinkedHashSet<Int>()
         val queue = ArrayDeque<Int>()
         fun enqueue(objNum: Int) {
@@ -255,38 +585,50 @@ object PdfPageSubsetter {
             if (rewritten != null) {
                 collectIndirectRefs(rewritten, 0, rewritten.size) { targetId ->
                     if (curId in keptPageObjSet && targetId == pagesRootObjNum) return@collectIndirectRefs
-                    if (objects.containsKey(targetId)) {
-                        enqueue(targetId)
-                    }
+                    enqueue(targetId)
                 }
             } else {
-                val rec = objects[curId] ?: continue
-                // فقط بخش دیکشنری/بدنه غیر-استریم را برای یافتن ارجاعات غیرمستقیم اسکن می‌کنیم
-                if (rec.hasStream && rec.dictEnd > rec.dictStart) {
-                    collectIndirectRefs(data, rec.dictStart, rec.dictEnd) { targetId ->
-                        if (objects.containsKey(targetId)) enqueue(targetId)
+                val rec = model.getOrLoadObject(reader, curId)
+                    ?: throw UnsupportedPdfStructureException(
+                        "شیء ارجاع‌شده ($curId) قابل دسترس نیست؛ احتمالاً از ساختار فشرده ObjStm استفاده می‌کند."
+                    )
+                val dictBytes = rec.dictBytes
+                if (dictBytes != null && rec.dictEntries != null) {
+                    val typeName = rec.dictEntries.firstOrNull { it.first == "Type" }
+                        ?.let { readNameValue(dictBytes, it.second) }
+                    if (typeName == "ObjStm" || typeName == "XRef") {
+                        throw UnsupportedPdfStructureException(
+                            "ساختار فشرده $typeName در انتخاب صفحه جزئی پشتیبانی نمی‌شود؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+                        )
+                    }
+                    collectIndirectRefs(dictBytes, 0, dictBytes.size) { targetId ->
+                        enqueue(targetId)
                     }
                 } else {
-                    collectIndirectRefs(data, rec.bodyStart, rec.bodyEnd) { targetId ->
-                        if (objects.containsKey(targetId)) enqueue(targetId)
+                    // شیء غیردیکشنری (مانند آرایه یا عدد طول غیرمستقیم) — حداکثر چند بایت تا چند کیلوبایت
+                    val bodyLen = (rec.bodyEnd - rec.bodyStart).toInt()
+                    if (bodyLen > 0) {
+                        val rawBody = reader.readSlice(rec.bodyStart, bodyLen)
+                        collectIndirectRefs(rawBody, 0, rawBody.size) { targetId ->
+                            enqueue(targetId)
+                        }
                     }
                 }
             }
         }
 
-        // ۵) نوشتن فایل PDF خروجی به همراه جدول xref دقیق ۲۰-بایتی و trailer معتبر
-        val out = BufferedOutputStream(rawOutput, 16 * 1024)
+        // ۵) نوشتن فایل PDF خروجی با کپی جریانی ۱۶ کیلوبایتی برای اشیا و استریم‌های اصلی (بدون نگه داشتن استریم در RAM)
+        val out = BufferedOutputStream(rawOutput, STREAM_BUFFER_BYTES)
         var offset = 0L
         fun writeBytes(bytes: ByteArray, start: Int = 0, len: Int = bytes.size) {
             out.write(bytes, start, len)
             offset += len
         }
         fun writeAscii(text: String) {
-            val b = text.toLatinBytes()
-            writeBytes(b)
+            writeBytes(text.toLatinBytes())
         }
 
-        val header = extractPdfHeader(data)
+        val header = extractPdfHeader(reader)
         writeAscii("$header\n%\u00E2\u00E3\u00CF\u00D3\n")
 
         val sortedIds = reachable.sorted()
@@ -302,9 +644,11 @@ object PdfPageSubsetter {
                 writeBytes(rewritten)
                 writeAscii("\nendobj\n")
             } else {
-                val rec = objects[id] ?: continue
+                val rec = model.objects[id] ?: continue
                 writeAscii("$id ${rec.genNum} obj\n")
-                writeBytes(data, rec.bodyStart, rec.bodyEnd - rec.bodyStart)
+                val bodyLen = rec.bodyEnd - rec.bodyStart
+                reader.copyRange(rec.bodyStart, bodyLen, out, isCancelled)
+                offset += bodyLen
                 writeAscii("\nendobj\n")
             }
         }
@@ -326,14 +670,473 @@ object PdfPageSubsetter {
         out.flush()
     }
 
-    private fun extractPdfHeader(data: ByteArray): String {
-        val maxLen = minOf(data.size, 16)
+    private fun extractPdfHeader(reader: BufferedRafReader): String {
+        val maxLen = minOf(reader.length, 16L).toInt()
+        val buf = reader.readSlice(0L, maxLen)
         var lineEnd = 0
-        while (lineEnd < maxLen && data[lineEnd] != '\n'.code.toByte() && data[lineEnd] != '\r'.code.toByte()) {
+        while (lineEnd < buf.size && buf[lineEnd] != '\n'.code.toByte() && buf[lineEnd] != '\r'.code.toByte()) {
             lineEnd++
         }
-        val raw = String(data, 0, lineEnd, Charsets.ISO_8859_1)
+        val raw = String(buf, 0, lineEnd, Charsets.ISO_8859_1)
         return if (raw.startsWith("%PDF-")) raw else "%PDF-1.4"
+    }
+
+    private fun findPdfHeaderOffset(reader: BufferedRafReader): Long {
+        val probeLen = minOf(reader.length, 1024L).toInt()
+        if (probeLen < 5) return -1L
+        val probe = reader.readSlice(0L, probeLen)
+        val idx = indexOfAscii(probe, "%PDF-", 0, probe.size)
+        return if (idx >= 0) idx.toLong() else -1L
+    }
+
+    private fun scanAllObjectsStreaming(
+        reader: BufferedRafReader,
+        headerIdx: Long,
+        objects: MutableMap<Int, PdfObjectSpan>,
+        isCancelled: () -> Boolean
+    ) {
+        var pos = headerIdx
+        var unresolvedCount = 0
+        while (pos < reader.length) {
+            if ((objects.size and 31) == 0 && isCancelled()) throw InterruptedWriteException()
+            val header = findNextObjHeaderStreaming(reader, pos) ?: break
+            val parsedObj = parseSingleObjectAtOffset(
+                reader = reader,
+                objNum = header.objNum,
+                offset = header.rawStart,
+                xrefOffsets = emptyMap(),
+                knownObjects = objects,
+                preParsedHeader = header
+            )
+            if (parsedObj == null) {
+                pos = header.bodyStart + 1L
+                continue
+            }
+            if (parsedObj.needsLengthResolve) unresolvedCount++
+            objects[header.objNum] = parsedObj
+            pos = parsedObj.rawObjEnd
+        }
+
+        if (unresolvedCount > 0) {
+            for ((objNum, rec) in objects.toList()) {
+                if (!rec.needsLengthResolve || rec.rawObjStart < 0L) continue
+                val reParsed = parseSingleObjectAtOffset(
+                    reader = reader,
+                    objNum = objNum,
+                    offset = rec.rawObjStart,
+                    xrefOffsets = emptyMap(),
+                    knownObjects = objects
+                )
+                if (reParsed != null) {
+                    objects[objNum] = reParsed
+                }
+            }
+        }
+    }
+
+    private data class ObjHeaderMatch(
+        val objNum: Int,
+        val genNum: Int,
+        val rawStart: Long,
+        val bodyStart: Long
+    )
+
+    private fun findNextObjHeaderStreaming(reader: BufferedRafReader, from: Long): ObjHeaderMatch? {
+        var i = from
+        val n = reader.length
+        while (i < n) {
+            val b = reader.byteAt(i)
+            if (b < 0) break
+            if (b == '%'.code) {
+                i = skipLineStreaming(reader, i)
+                continue
+            }
+            val prevByte = if (i == 0L) -1 else reader.byteAt(i - 1L)
+            if (b in '0'.code..'9'.code && (i == 0L || (prevByte >= 0 && isPdfDelimiterOrSpace(prevByte.toByte())))) {
+                val rawStart = i
+                var cur = i
+                while (cur < n && (cur - i) <= 10L) {
+                    val d = reader.byteAt(cur)
+                    if (d !in '0'.code..'9'.code) break
+                    cur++
+                }
+                val objNum = parseAsciiIntStreaming(reader, i, cur)
+                if (objNum != null && cur < n && isPdfSpaceByte(reader.byteAt(cur))) {
+                    val s1 = skipSpacesOnlyStreaming(reader, cur)
+                    var gEnd = s1
+                    while (gEnd < n && (gEnd - s1) <= 5L) {
+                        val d = reader.byteAt(gEnd)
+                        if (d !in '0'.code..'9'.code) break
+                        gEnd++
+                    }
+                    val genNum = if (gEnd > s1) parseAsciiIntStreaming(reader, s1, gEnd) else null
+                    if (genNum != null && gEnd < n && isPdfSpaceByte(reader.byteAt(gEnd))) {
+                        val s2 = skipSpacesOnlyStreaming(reader, gEnd)
+                        if (matchesWordStreaming(reader, s2, "obj")) {
+                            val bodyStart = skipWsAndCommentsStreaming(reader, s2 + 3L)
+                            return ObjHeaderMatch(objNum, genNum, rawStart, bodyStart)
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun parseSingleObjectAtOffset(
+        reader: BufferedRafReader,
+        objNum: Int,
+        offset: Long,
+        xrefOffsets: Map<Int, Long>,
+        knownObjects: Map<Int, PdfObjectSpan>,
+        preParsedHeader: ObjHeaderMatch? = null
+    ): PdfObjectSpan? {
+        val header = preParsedHeader ?: findNextObjHeaderStreaming(reader, offset) ?: return null
+        if (header.objNum != objNum) return null
+
+        val firstStart = skipWsAndCommentsStreaming(reader, header.bodyStart)
+        if (firstStart >= reader.length) return null
+
+        val valueEnd = skipPdfValueStreaming(reader, firstStart)
+        if (valueEnd <= firstStart) return null
+
+        val isDict = reader.byteAt(firstStart) == '<'.code && reader.byteAt(firstStart + 1L) == '<'.code
+        var dictBytes: ByteArray? = null
+        var dictEntries: List<Pair<String, ByteSpan>>? = null
+        if (isDict) {
+            val sliceLen = (valueEnd - firstStart).toInt()
+            if (sliceLen in 4..MAX_DICT_SLICE_BYTES) {
+                val rawDict = reader.readSlice(firstStart, sliceLen)
+                val parsedDict = parseDictionaryEntries(rawDict, 0) ?: return null
+                dictBytes = rawDict
+                dictEntries = parsedDict.first
+                val typeName = dictEntries.firstOrNull { it.first == "Type" }?.let { readNameValue(rawDict, it.second) }
+                if (typeName == "XRef" || typeName == "ObjStm") {
+                    throw UnsupportedPdfStructureException(
+                        "ساختار فشرده $typeName در انتخاب صفحه جزئی پشتیبانی نمی‌شود؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+                    )
+                }
+                if (dictEntries.any { it.first == "Encrypt" }) {
+                    throw UnsupportedPdfStructureException(
+                        "فایل PDF رمزگذاری‌شده است؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+                    )
+                }
+            }
+        }
+
+        val afterVal = skipWsAndCommentsStreaming(reader, valueEnd)
+        if (matchesWordStreaming(reader, afterVal, "stream")) {
+            var streamDataStart = afterVal + 6L
+            if (reader.byteAt(streamDataStart) == '\r'.code) streamDataStart++
+            if (reader.byteAt(streamDataStart) == '\n'.code) streamDataStart++
+
+            val lengthSpan = dictEntries?.firstOrNull { it.first == "Length" }?.second
+            var resolvedLength: Long? = null
+            var needsResolve = false
+            if (lengthSpan != null && dictBytes != null) {
+                val direct = parseSimpleInt(dictBytes, lengthSpan.start, lengthSpan.end)
+                if (direct != null && direct >= 0) {
+                    resolvedLength = direct.toLong()
+                } else {
+                    val refId = parseSingleIndirectRef(dictBytes, lengthSpan.start, lengthSpan.end)
+                    if (refId != null) {
+                        resolvedLength = resolveIntObjectValueStreaming(reader, refId, knownObjects, xrefOffsets)
+                        if (resolvedLength == null) needsResolve = true
+                    }
+                }
+            }
+
+            val endStreamIdx = if (resolvedLength != null && streamDataStart + resolvedLength <= reader.length) {
+                val candidate = skipSpacesOnlyStreaming(reader, streamDataStart + resolvedLength)
+                if (matchesWordStreaming(reader, candidate, "endstream")) {
+                    candidate
+                } else {
+                    findEndStreamStreamingFallback(reader, streamDataStart)
+                }
+            } else {
+                findEndStreamStreamingFallback(reader, streamDataStart)
+            } ?: return null
+
+            val afterEndStream = skipWsAndCommentsStreaming(reader, endStreamIdx + 9L)
+            if (!matchesWordStreaming(reader, afterEndStream, "endobj")) return null
+
+            return PdfObjectSpan(
+                objNum = objNum,
+                genNum = header.genNum,
+                bodyStart = firstStart,
+                bodyEnd = endStreamIdx + 9L,
+                dictBytes = dictBytes,
+                dictEntries = dictEntries,
+                hasStream = true,
+                needsLengthResolve = needsResolve,
+                rawObjStart = header.rawStart,
+                rawObjEnd = afterEndStream + 6L
+            )
+        }
+
+        if (matchesWordStreaming(reader, afterVal, "endobj")) {
+            return PdfObjectSpan(
+                objNum = objNum,
+                genNum = header.genNum,
+                bodyStart = firstStart,
+                bodyEnd = valueEnd,
+                dictBytes = dictBytes,
+                dictEntries = dictEntries,
+                hasStream = false,
+                needsLengthResolve = false,
+                rawObjStart = header.rawStart,
+                rawObjEnd = afterVal + 6L
+            )
+        }
+        return null
+    }
+
+    private fun resolveIntObjectValueStreaming(
+        reader: BufferedRafReader,
+        objNum: Int,
+        knownObjects: Map<Int, PdfObjectSpan>,
+        xrefOffsets: Map<Int, Long>
+    ): Long? {
+        knownObjects[objNum]?.let { rec ->
+            val len = (rec.bodyEnd - rec.bodyStart).toInt()
+            if (len in 1..64) {
+                val slice = reader.readSlice(rec.bodyStart, len)
+                return parseSimpleInt(slice, 0, slice.size)?.toLong()
+            }
+        }
+        val off = xrefOffsets[objNum] ?: return null
+        val header = findNextObjHeaderStreaming(reader, off) ?: return null
+        if (header.objNum != objNum) return null
+        val endVal = skipPdfValueStreaming(reader, header.bodyStart)
+        val len = (endVal - header.bodyStart).toInt()
+        if (len !in 1..64) return null
+        val slice = reader.readSlice(header.bodyStart, len)
+        return parseSimpleInt(slice, 0, slice.size)?.toLong()
+    }
+
+    private fun findEndStreamStreamingFallback(reader: BufferedRafReader, start: Long): Long? {
+        var i = start
+        val n = reader.length
+        while (i + 9L <= n) {
+            if (reader.byteAt(i) == 'e'.code && matchesWordStreaming(reader, i, "endstream")) {
+                val after = skipWsAndCommentsStreaming(reader, i + 9L)
+                if (matchesWordStreaming(reader, after, "endobj")) {
+                    return i
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun skipPdfValueStreaming(reader: BufferedRafReader, start: Long): Long {
+        if (start < 0L || start >= reader.length) return -1L
+        val b = reader.byteAt(start)
+        return when {
+            b == '<'.code && reader.byteAt(start + 1L) == '<'.code -> {
+                var pos = skipWsAndCommentsStreaming(reader, start + 2L)
+                while (pos < reader.length) {
+                    if (reader.byteAt(pos) == '>'.code && reader.byteAt(pos + 1L) == '>'.code) {
+                        return pos + 2L
+                    }
+                    val next = skipPdfValueStreaming(reader, pos)
+                    if (next <= pos) return -1L
+                    pos = skipWsAndCommentsStreaming(reader, next)
+                }
+                -1L
+            }
+            b == '<'.code -> {
+                var pos = start + 1L
+                while (pos < reader.length && reader.byteAt(pos) != '>'.code) pos++
+                if (pos < reader.length) pos + 1L else -1L
+            }
+            b == '('.code -> {
+                var pos = start + 1L
+                var depth = 1
+                while (pos < reader.length && depth > 0) {
+                    val ch = reader.byteAt(pos)
+                    if (ch == '\\'.code) {
+                        pos += 2L
+                        continue
+                    } else if (ch == '('.code) {
+                        depth++
+                    } else if (ch == ')'.code) {
+                        depth--
+                    }
+                    pos++
+                }
+                if (depth == 0) pos else -1L
+            }
+            b == '['.code -> {
+                var pos = skipWsAndCommentsStreaming(reader, start + 1L)
+                while (pos < reader.length) {
+                    if (reader.byteAt(pos) == ']'.code) return pos + 1L
+                    val next = skipPdfValueStreaming(reader, pos)
+                    if (next <= pos) return -1L
+                    pos = skipWsAndCommentsStreaming(reader, next)
+                }
+                -1L
+            }
+            b == '/'.code -> {
+                var pos = start + 1L
+                while (pos < reader.length) {
+                    val ch = reader.byteAt(pos)
+                    if (ch < 0 || isPdfDelimiterOrSpace(ch.toByte())) break
+                    pos++
+                }
+                pos
+            }
+            else -> {
+                var pos = start
+                var allDigits = true
+                while (pos < reader.length) {
+                    val ch = reader.byteAt(pos)
+                    if (ch < 0 || isPdfDelimiterOrSpace(ch.toByte())) break
+                    if (ch !in '0'.code..'9'.code) allDigits = false
+                    pos++
+                }
+                if (pos == start) return -1L
+                if (allDigits) {
+                    val s1 = skipWsAndCommentsStreaming(reader, pos)
+                    var gEnd = s1
+                    while (gEnd < reader.length && reader.byteAt(gEnd) in '0'.code..'9'.code) gEnd++
+                    if (gEnd > s1 && gEnd < reader.length && isPdfSpaceByte(reader.byteAt(gEnd))) {
+                        val s2 = skipWsAndCommentsStreaming(reader, gEnd)
+                        if (s2 < reader.length && reader.byteAt(s2) == 'R'.code) {
+                            val afterR = reader.byteAt(s2 + 1L)
+                            if (afterR < 0 || isPdfDelimiterOrSpace(afterR.toByte())) {
+                                return s2 + 1L
+                            }
+                        }
+                    }
+                }
+                pos
+            }
+        }
+    }
+
+    private fun tryParseXrefOffsetsIfPresent(
+        reader: BufferedRafReader,
+        isCancelled: () -> Boolean
+    ): XrefParseResult? {
+        val tailSize = minOf(reader.length, 16384L).toInt()
+        if (tailSize < 12) return null
+        val tailStart = reader.length - tailSize
+        val tail = reader.readSlice(tailStart, tailSize)
+        val sxIdx = lastIndexOfAscii(tail, "startxref", 0, tail.size)
+        if (sxIdx < 0) return null
+        val numStart = skipWs(tail, sxIdx + 9)
+        var numEnd = numStart
+        while (numEnd < tail.size && tail[numEnd] in '0'.code.toByte()..'9'.code.toByte()) numEnd++
+        var xrefPos = parseAsciiLong(tail, numStart, numEnd) ?: return null
+
+        val offsets = HashMap<Int, Long>()
+        var catalogObjNum = -1
+        val visitedXref = HashSet<Long>()
+        while (xrefPos in 0L until reader.length && visitedXref.add(xrefPos)) {
+            if (isCancelled()) throw InterruptedWriteException()
+            val pos = skipSpacesOnlyStreaming(reader, xrefPos)
+            if (!matchesWordStreaming(reader, pos, "xref")) {
+                // احتمال جدول XRef فشرده (PDF 1.5+)؛ با خواندن شیء اول بررسی و در صورت نیاز خطای روشن صادر می‌شود
+                val header = findNextObjHeaderStreaming(reader, pos)
+                if (header != null && header.rawStart - pos < 64L) {
+                    val dictStart = skipWsAndCommentsStreaming(reader, header.bodyStart)
+                    if (reader.byteAt(dictStart) == '<'.code && reader.byteAt(dictStart + 1L) == '<'.code) {
+                        val dictEnd = skipPdfValueStreaming(reader, dictStart)
+                        if (dictEnd > dictStart && dictEnd - dictStart <= 65536L) {
+                            val rawDict = reader.readSlice(dictStart, (dictEnd - dictStart).toInt())
+                            val entries = parseDictionaryEntries(rawDict, 0)?.first
+                            if (entries?.any { it.first == "Encrypt" } == true) {
+                                throw UnsupportedPdfStructureException(
+                                    "فایل PDF رمزگذاری‌شده است؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+                                )
+                            }
+                            val typeVal = entries?.firstOrNull { it.first == "Type" }?.let { readNameValue(rawDict, it.second) }
+                            if (typeVal == "XRef") {
+                                throw UnsupportedPdfStructureException(
+                                    "ساختار جدول XRef فشرده (PDF 1.5+) در انتخاب صفحه جزئی پشتیبانی نمی‌شود؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+                                )
+                            }
+                        }
+                    }
+                }
+                return null
+            }
+
+            var cur = skipSpacesOnlyStreaming(reader, pos + 4L)
+            while (cur < reader.length && !matchesWordStreaming(reader, cur, "trailer")) {
+                var aEnd = cur
+                while (aEnd < reader.length && reader.byteAt(aEnd) in '0'.code..'9'.code) aEnd++
+                val startObj = parseAsciiIntStreaming(reader, cur, aEnd) ?: break
+                val s1 = skipSpacesOnlyStreaming(reader, aEnd)
+                var bEnd = s1
+                while (bEnd < reader.length && reader.byteAt(bEnd) in '0'.code..'9'.code) bEnd++
+                val count = parseAsciiIntStreaming(reader, s1, bEnd) ?: break
+                cur = skipSpacesOnlyStreaming(reader, bEnd)
+                for (k in 0 until count) {
+                    if (isCancelled() && (k and 255) == 0) throw InterruptedWriteException()
+                    if (cur + 18L > reader.length) break
+                    val lineEnd = findLineEndStreaming(reader, cur)
+                    val lineBytes = reader.readSlice(cur, (lineEnd - cur).toInt().coerceAtLeast(0))
+                    val line = String(lineBytes, Charsets.ISO_8859_1).trim()
+                    val parts = line.split(Regex("\\s+"))
+                    if (parts.size >= 3 && parts[2] == "n") {
+                        parts[0].toLongOrNull()?.let { off ->
+                            if (off > 0L) offsets.putIfAbsent(startObj + k, off)
+                        }
+                    }
+                    cur = skipSpacesOnlyStreaming(reader, lineEnd)
+                }
+            }
+
+            if (!matchesWordStreaming(reader, cur, "trailer")) break
+            val dictStart = skipWsAndCommentsStreaming(reader, cur + 7L)
+            val dictEnd = skipPdfValueStreaming(reader, dictStart)
+            if (dictEnd <= dictStart || dictEnd - dictStart > MAX_DICT_SLICE_BYTES) break
+            val rawTrailer = reader.readSlice(dictStart, (dictEnd - dictStart).toInt())
+            val entries = parseDictionaryEntries(rawTrailer, 0)?.first ?: break
+
+            if (entries.any { it.first == "Encrypt" }) {
+                throw UnsupportedPdfStructureException(
+                    "فایل PDF رمزگذاری‌شده است؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+                )
+            }
+            if (entries.any { it.first == "XRefStm" }) {
+                throw UnsupportedPdfStructureException(
+                    "فایل PDF دارای XRefStm فشرده است و انتخاب صفحات جزئی پشتیبانی نمی‌شود؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+                )
+            }
+            if (catalogObjNum <= 0) {
+                entries.firstOrNull { it.first == "Root" }?.second?.let { rootSpan ->
+                    catalogObjNum = parseSingleIndirectRef(rawTrailer, rootSpan.start, rootSpan.end) ?: -1
+                }
+            }
+            val prevSpan = entries.firstOrNull { it.first == "Prev" }?.second ?: break
+            xrefPos = parseSimpleLong(rawTrailer, prevSpan.start, prevSpan.end) ?: break
+        }
+        return if (offsets.isNotEmpty() && catalogObjNum > 0) {
+            XrefParseResult(offsets, catalogObjNum)
+        } else {
+            null
+        }
+    }
+
+    private fun findRootFromTrailerTail(reader: BufferedRafReader): Int? {
+        val tailSize = minOf(reader.length, 8192L).toInt()
+        if (tailSize < 8) return null
+        val tail = reader.readSlice(reader.length - tailSize, tailSize)
+        val idx = lastIndexOfAscii(tail, "trailer", 0, tail.size)
+        if (idx < 0) return null
+        val dictStart = skipWsAndComments(tail, idx + 7)
+        val entries = parseDictionaryEntries(tail, dictStart)?.first ?: return null
+        if (entries.any { it.first == "Encrypt" }) {
+            throw UnsupportedPdfStructureException(
+                "فایل PDF رمزگذاری‌شده است؛ لطفاً گزینه «همه صفحات» را چاپ کنید."
+            )
+        }
+        val rootSpan = entries.firstOrNull { it.first == "Root" }?.second ?: return null
+        return parseSingleIndirectRef(tail, rootSpan.start, rootSpan.end)
     }
 
     private fun buildRewrittenDictBody(
@@ -342,7 +1145,7 @@ object PdfPageSubsetter {
         overrides: LinkedHashMap<String, ByteArray>,
         excludeKeys: Set<String>
     ): ByteArray {
-        val sb = java.io.ByteArrayOutputStream(256)
+        val sb = ByteArrayOutputStream(256)
         sb.write("<<".toLatinBytes())
         val written = HashSet<String>()
         for ((key, span) in entries) {
@@ -368,307 +1171,6 @@ object PdfPageSubsetter {
         }
         sb.write(" >>".toLatinBytes())
         return sb.toByteArray()
-    }
-
-    private fun parsePdf(pdfFile: File, isCancelled: () -> Boolean): ParsedPdf? {
-        val data = pdfFile.readBytes()
-        if (data.size < 8) return null
-        val headerIdx = indexOfAscii(data, "%PDF-", 0, minOf(data.size, 1024))
-        if (headerIdx < 0) return null
-
-        val objects = LinkedHashMap<Int, PdfObjectRecord>()
-        val xrefOffsets = parseXrefOffsetsIfPresent(data)
-
-        // گام ۱: اسکن خطی تمام اشیای `N G obj ... endobj` با رد کردن ایمن استریم‌ها
-        var pos = headerIdx
-        var unresolvedCount = 0
-        while (pos < data.size) {
-            if ((objects.size and 31) == 0 && isCancelled()) throw InterruptedWriteException()
-            val header = findNextObjHeader(data, pos) ?: break
-            val objNum = header.objNum
-            val genNum = header.genNum
-            val bodyStart = header.bodyStart
-            val parsedObj = parseSingleObjectAt(
-                data = data,
-                objNum = objNum,
-                genNum = genNum,
-                rawObjStart = header.rawStart,
-                bodyStart = bodyStart,
-                knownObjects = objects,
-                xrefOffsets = xrefOffsets
-            )
-            if (parsedObj == null) {
-                pos = bodyStart + 1
-                continue
-            }
-            if (parsedObj.needsLengthResolve) unresolvedCount++
-            objects[objNum] = parsedObj
-            pos = parsedObj.rawObjEnd
-        }
-
-        // گام ۲ (در صورت وجود استریم با /Length غیرمستقیم روبه‌جلو): بازخوانی دقیق شیء با طول واقعی
-        if (unresolvedCount > 0) {
-            for ((objNum, rec) in objects.toList()) {
-                if (!rec.needsLengthResolve) continue
-                val reParsed = parseSingleObjectAt(
-                    data = data,
-                    objNum = objNum,
-                    genNum = rec.genNum,
-                    rawObjStart = rec.rawObjStart,
-                    bodyStart = rec.bodyStart,
-                    knownObjects = objects,
-                    xrefOffsets = xrefOffsets
-                )
-                if (reParsed != null) {
-                    objects[objNum] = reParsed
-                }
-            }
-        }
-
-        if (objects.isEmpty()) return null
-
-        // یافتن Catalog از روی trailer یا /Type /Catalog
-        var catalogObjNum = findRootFromTrailer(data) ?: -1
-        if (catalogObjNum !in objects) {
-            catalogObjNum = objects.values.firstOrNull { rec ->
-                rec.dictEntries?.any { (k, span) ->
-                    k == "Type" && readNameValue(data, span) == "Catalog"
-                } == true
-            }?.objNum ?: -1
-        }
-        if (catalogObjNum <= 0) return null
-
-        val catalogRec = objects[catalogObjNum] ?: return null
-        val pagesRootSpan = catalogRec.dictEntries?.firstOrNull { it.first == "Pages" }?.second ?: return null
-        val pagesRootObjNum = parseSingleIndirectRef(data, pagesRootSpan.start, pagesRootSpan.end) ?: return null
-
-        val collectedPages = ArrayList<PageEntry>()
-        val visitedNodes = HashSet<Int>()
-        collectPagesRecursive(
-            data = data,
-            objects = objects,
-            nodeObjNum = pagesRootObjNum,
-            inherited = LinkedHashMap(),
-            visitedNodes = visitedNodes,
-            outPages = collectedPages,
-            isCancelled = isCancelled
-        )
-
-        return ParsedPdf(
-            data = data,
-            objects = objects,
-            catalogObjNum = catalogObjNum,
-            pagesRootObjNum = pagesRootObjNum,
-            pages = collectedPages
-        )
-    }
-
-    private fun collectPagesRecursive(
-        data: ByteArray,
-        objects: Map<Int, PdfObjectRecord>,
-        nodeObjNum: Int,
-        inherited: LinkedHashMap<String, ByteArray>,
-        visitedNodes: MutableSet<Int>,
-        outPages: MutableList<PageEntry>,
-        isCancelled: () -> Boolean
-    ) {
-        if (isCancelled()) throw InterruptedWriteException()
-        if (!visitedNodes.add(nodeObjNum)) return
-        val rec = objects[nodeObjNum] ?: return
-        val entries = rec.dictEntries ?: return
-
-        val typeName = entries.firstOrNull { it.first == "Type" }?.let { readNameValue(data, it.second) }
-        val kidsSpan = entries.firstOrNull { it.first == "Kids" }?.second
-
-        val nextInherited = LinkedHashMap<String, ByteArray>(inherited)
-        for (key in INHERITABLE_PAGE_KEYS) {
-            val span = entries.firstOrNull { it.first == key }?.second
-            if (span != null) {
-                nextInherited[key] = data.copyOfRange(span.start, span.end)
-            }
-        }
-
-        if (kidsSpan != null && typeName != "Page") {
-            val kidsRefs = ArrayList<Int>()
-            collectIndirectRefs(data, kidsSpan.start, kidsSpan.end) { refId -> kidsRefs.add(refId) }
-            for (kidId in kidsRefs) {
-                collectPagesRecursive(
-                    data = data,
-                    objects = objects,
-                    nodeObjNum = kidId,
-                    inherited = nextInherited,
-                    visitedNodes = visitedNodes,
-                    outPages = outPages,
-                    isCancelled = isCancelled
-                )
-            }
-        } else if (typeName == "Page" || kidsSpan == null) {
-            outPages.add(PageEntry(objNum = nodeObjNum, inheritedEntries = nextInherited))
-        }
-    }
-
-    private data class ObjHeaderMatch(val objNum: Int, val genNum: Int, val rawStart: Int, val bodyStart: Int)
-
-    private fun findNextObjHeader(data: ByteArray, from: Int): ObjHeaderMatch? {
-        var i = from
-        val n = data.size
-        while (i < n) {
-            // پرش از کامنت‌ها و فقط شروع در مرز توکن
-            val b = data[i]
-            if (b == '%'.code.toByte()) {
-                i = skipLine(data, i)
-                continue
-            }
-            if (b in '0'.code.toByte()..'9'.code.toByte() && (i == 0 || isPdfDelimiterOrSpace(data[i - 1]))) {
-                val rawStart = i
-                var cur = i
-                while (cur < n && data[cur] in '0'.code.toByte()..'9'.code.toByte()) cur++
-                val objNum = parseAsciiInt(data, i, cur)
-                if (objNum != null && cur < n && isPdfSpace(data[cur])) {
-                    val s1 = skipSpacesOnly(data, cur)
-                    var gEnd = s1
-                    while (gEnd < n && data[gEnd] in '0'.code.toByte()..'9'.code.toByte()) gEnd++
-                    val genNum = if (gEnd > s1) parseAsciiInt(data, s1, gEnd) else null
-                    if (genNum != null && gEnd < n && isPdfSpace(data[gEnd])) {
-                        val s2 = skipSpacesOnly(data, gEnd)
-                        if (matchesWordAt(data, s2, "obj")) {
-                            val bodyStart = skipWsAndComments(data, s2 + 3)
-                            return ObjHeaderMatch(objNum, genNum, rawStart, bodyStart)
-                        }
-                    }
-                }
-            }
-            i++
-        }
-        return null
-    }
-
-    private fun parseSingleObjectAt(
-        data: ByteArray,
-        objNum: Int,
-        genNum: Int,
-        rawObjStart: Int,
-        bodyStart: Int,
-        knownObjects: Map<Int, PdfObjectRecord>,
-        xrefOffsets: Map<Int, Int>
-    ): PdfObjectRecord? {
-        val firstStart = skipWsAndComments(data, bodyStart)
-        if (firstStart >= data.size) return null
-
-        var dictEntries: List<Pair<String, ByteSpan>>? = null
-        var dictStart = -1
-        var dictEnd = -1
-
-        val valueEnd: Int
-        if (firstStart + 1 < data.size && data[firstStart] == '<'.code.toByte() && data[firstStart + 1] == '<'.code.toByte()) {
-            val parsedDict = parseDictionaryEntries(data, firstStart) ?: return null
-            dictEntries = parsedDict.first
-            dictStart = firstStart
-            dictEnd = parsedDict.second
-            valueEnd = dictEnd
-        } else {
-            valueEnd = skipPdfValue(data, firstStart)
-            if (valueEnd < 0) return null
-        }
-
-        val afterVal = skipWsAndComments(data, valueEnd)
-        if (matchesWordAt(data, afterVal, "stream")) {
-            var streamDataStart = afterVal + 6
-            if (streamDataStart < data.size && data[streamDataStart] == '\r'.code.toByte()) streamDataStart++
-            if (streamDataStart < data.size && data[streamDataStart] == '\n'.code.toByte()) streamDataStart++
-
-            val lengthSpan = dictEntries?.firstOrNull { it.first == "Length" }?.second
-            var resolvedLength: Int? = null
-            var needsResolve = false
-            if (lengthSpan != null) {
-                val direct = parseSimpleInt(data, lengthSpan.start, lengthSpan.end)
-                if (direct != null && direct >= 0) {
-                    resolvedLength = direct
-                } else {
-                    val refId = parseSingleIndirectRef(data, lengthSpan.start, lengthSpan.end)
-                    if (refId != null) {
-                        resolvedLength = resolveIntObjectValue(data, refId, knownObjects, xrefOffsets)
-                        if (resolvedLength == null) needsResolve = true
-                    }
-                }
-            }
-
-            val endStreamIdx = if (resolvedLength != null && streamDataStart + resolvedLength <= data.size) {
-                val candidate = skipWs(data, streamDataStart + resolvedLength)
-                if (matchesWordAt(data, candidate, "endstream")) {
-                    candidate
-                } else {
-                    findEndStreamFallback(data, streamDataStart)
-                }
-            } else {
-                findEndStreamFallback(data, streamDataStart)
-            } ?: return null
-
-            val afterEndStream = skipWsAndComments(data, endStreamIdx + 9)
-            if (!matchesWordAt(data, afterEndStream, "endobj")) return null
-            return PdfObjectRecord(
-                objNum = objNum,
-                genNum = genNum,
-                rawObjStart = rawObjStart,
-                rawObjEnd = afterEndStream + 6,
-                bodyStart = firstStart,
-                bodyEnd = endStreamIdx + 9,
-                dictEntries = dictEntries,
-                dictStart = dictStart,
-                dictEnd = dictEnd,
-                hasStream = true,
-                needsLengthResolve = needsResolve
-            )
-        }
-
-        if (matchesWordAt(data, afterVal, "endobj")) {
-            return PdfObjectRecord(
-                objNum = objNum,
-                genNum = genNum,
-                rawObjStart = rawObjStart,
-                rawObjEnd = afterVal + 6,
-                bodyStart = firstStart,
-                bodyEnd = valueEnd,
-                dictEntries = dictEntries,
-                dictStart = dictStart,
-                dictEnd = dictEnd,
-                hasStream = false,
-                needsLengthResolve = false
-            )
-        }
-        return null
-    }
-
-    private fun resolveIntObjectValue(
-        data: ByteArray,
-        objNum: Int,
-        knownObjects: Map<Int, PdfObjectRecord>,
-        xrefOffsets: Map<Int, Int>
-    ): Int? {
-        knownObjects[objNum]?.let { rec ->
-            return parseSimpleInt(data, rec.bodyStart, rec.bodyEnd)
-        }
-        val off = xrefOffsets[objNum] ?: return null
-        val header = findNextObjHeader(data, off) ?: return null
-        if (header.objNum != objNum) return null
-        val endVal = skipPdfValue(data, header.bodyStart)
-        if (endVal <= header.bodyStart) return null
-        return parseSimpleInt(data, header.bodyStart, endVal)
-    }
-
-    private fun findEndStreamFallback(data: ByteArray, start: Int): Int? {
-        var i = start
-        val n = data.size
-        while (i + 9 <= n) {
-            if (matchesWordAt(data, i, "endstream")) {
-                val after = skipWsAndComments(data, i + 9)
-                if (matchesWordAt(data, after, "endobj")) {
-                    return i
-                }
-            }
-            i++
-        }
-        return null
     }
 
     private fun parseDictionaryEntries(data: ByteArray, start: Int): Pair<List<Pair<String, ByteSpan>>, Int>? {
@@ -753,7 +1255,6 @@ object PdfPageSubsetter {
                 pos
             }
             else -> {
-                // ممکن است ارجاع غیرمستقیم `N G R` باشد یا عدد/بولین/null
                 var pos = start
                 while (pos < data.size && !isPdfDelimiterOrSpace(data[pos])) pos++
                 if (pos == start) return -1
@@ -848,83 +1349,47 @@ object PdfPageSubsetter {
         return found
     }
 
-    private fun findRootFromTrailer(data: ByteArray): Int? {
-        val searchFrom = maxOf(0, data.size - 8192)
-        val idx = lastIndexOfAscii(data, "trailer", searchFrom, data.size)
-        if (idx < 0) return null
-        val dictStart = skipWsAndComments(data, idx + 7)
-        val entries = parseDictionaryEntries(data, dictStart)?.first ?: return null
-        val rootSpan = entries.firstOrNull { it.first == "Root" }?.second ?: return null
-        return parseSingleIndirectRef(data, rootSpan.start, rootSpan.end)
-    }
-
-    private fun parseXrefOffsetsIfPresent(data: ByteArray): Map<Int, Int> {
-        val result = HashMap<Int, Int>()
-        val searchFrom = maxOf(0, data.size - 128)
-        val sxIdx = lastIndexOfAscii(data, "startxref", searchFrom, data.size)
-        if (sxIdx < 0) return result
-        val numStart = skipWs(data, sxIdx + 9)
-        var numEnd = numStart
-        while (numEnd < data.size && data[numEnd] in '0'.code.toByte()..'9'.code.toByte()) numEnd++
-        var xrefPos = parseAsciiInt(data, numStart, numEnd) ?: return result
-
-        val visitedXref = HashSet<Int>()
-        while (xrefPos in 0 until data.size && visitedXref.add(xrefPos)) {
-            val pos = skipWs(data, xrefPos)
-            if (!matchesWordAt(data, pos, "xref")) break
-            var cur = skipWs(data, pos + 4)
-            while (cur < data.size && !matchesWordAt(data, cur, "trailer")) {
-                var aEnd = cur
-                while (aEnd < data.size && data[aEnd] in '0'.code.toByte()..'9'.code.toByte()) aEnd++
-                val startObj = parseAsciiInt(data, cur, aEnd) ?: break
-                val s1 = skipWs(data, aEnd)
-                var bEnd = s1
-                while (bEnd < data.size && data[bEnd] in '0'.code.toByte()..'9'.code.toByte()) bEnd++
-                val count = parseAsciiInt(data, s1, bEnd) ?: break
-                cur = skipWs(data, bEnd)
-                for (k in 0 until count) {
-                    if (cur + 18 > data.size) break
-                    val lineEnd = findLineEnd(data, cur)
-                    val line = String(data, cur, lineEnd - cur, Charsets.ISO_8859_1).trim()
-                    val parts = line.split(Regex("\\s+"))
-                    if (parts.size >= 3 && parts[2] == "n") {
-                        parts[0].toIntOrNull()?.let { off ->
-                            if (off > 0) result.putIfAbsent(startObj + k, off)
-                        }
-                    }
-                    cur = skipWs(data, lineEnd)
-                }
-            }
-            if (!matchesWordAt(data, cur, "trailer")) break
-            val dictStart = skipWsAndComments(data, cur + 7)
-            val entries = parseDictionaryEntries(data, dictStart)?.first ?: break
-            val prevSpan = entries.firstOrNull { it.first == "Prev" }?.second ?: break
-            xrefPos = parseSimpleInt(data, prevSpan.start, prevSpan.end) ?: break
-        }
-        return result
-    }
-
     private fun readNameValue(data: ByteArray, span: ByteSpan): String? {
         if (span.start >= span.end || data[span.start] != '/'.code.toByte()) return null
         return String(data, span.start + 1, span.end - span.start - 1, Charsets.ISO_8859_1)
     }
 
-    private fun parseSimpleInt(data: ByteArray, start: Int, end: Int): Int? {
+    private fun parseSimpleInt(data: ByteArray, start: Int, end: Int): Int? =
+        parseSimpleLong(data, start, end)?.takeIf { it <= Int.MAX_VALUE }?.toInt()
+
+    private fun parseSimpleLong(data: ByteArray, start: Int, end: Int): Long? {
         var s = start
         while (s < end && isPdfSpace(data[s])) s++
         var e = end
         while (e > s && isPdfSpace(data[e - 1])) e--
         if (s >= e) return null
-        return parseAsciiInt(data, s, e)
+        return parseAsciiLong(data, s, e)
     }
 
-    private fun parseAsciiInt(data: ByteArray, start: Int, end: Int): Int? {
-        if (start >= end || end - start > 10) return null
+    private fun parseAsciiInt(data: ByteArray, start: Int, end: Int): Int? =
+        parseAsciiLong(data, start, end)?.takeIf { it <= Int.MAX_VALUE }?.toInt()
+
+    private fun parseAsciiLong(data: ByteArray, start: Int, end: Int): Long? {
+        if (start >= end || end - start > 18) return null
         var v = 0L
         for (i in start until end) {
             val d = data[i] - '0'.code.toByte()
             if (d < 0 || d > 9) return null
             v = v * 10L + d
+        }
+        return v
+    }
+
+    private fun parseAsciiIntStreaming(reader: BufferedRafReader, start: Long, end: Long): Int? {
+        if (start >= end || end - start > 10L) return null
+        var v = 0L
+        var i = start
+        while (i < end) {
+            val ch = reader.byteAt(i)
+            val d = ch - '0'.code
+            if (d < 0 || d > 9) return null
+            v = v * 10L + d
+            i++
         }
         return if (v <= Int.MAX_VALUE.toLong()) v.toInt() else null
     }
@@ -937,9 +1402,10 @@ object PdfPageSubsetter {
         return true
     }
 
-    private fun isPdfSpace(b: Byte): Boolean =
-        b == 0.toByte() || b == 9.toByte() || b == 10.toByte() ||
-            b == 12.toByte() || b == 13.toByte() || b == 32.toByte()
+    private fun isPdfSpaceByte(b: Int): Boolean =
+        b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+
+    private fun isPdfSpace(b: Byte): Boolean = isPdfSpaceByte(b.toInt() and 0xFF)
 
     private fun isPdfDelimiter(b: Byte): Boolean =
         b == '('.code.toByte() || b == ')'.code.toByte() ||
@@ -950,13 +1416,73 @@ object PdfPageSubsetter {
 
     private fun isPdfDelimiterOrSpace(b: Byte): Boolean = isPdfSpace(b) || isPdfDelimiter(b)
 
-    private fun skipSpacesOnly(data: ByteArray, from: Int): Int {
+    private fun skipSpacesOnlyStreaming(reader: BufferedRafReader, from: Long): Long {
+        var i = from
+        while (i < reader.length) {
+            val b = reader.byteAt(i)
+            if (b < 0 || !isPdfSpaceByte(b)) break
+            i++
+        }
+        return i
+    }
+
+    private fun skipLineStreaming(reader: BufferedRafReader, from: Long): Long {
+        var i = from
+        while (i < reader.length) {
+            val b = reader.byteAt(i)
+            if (b < 0 || b == '\n'.code || b == '\r'.code) break
+            i++
+        }
+        while (i < reader.length) {
+            val b = reader.byteAt(i)
+            if (b != '\n'.code && b != '\r'.code) break
+            i++
+        }
+        return i
+    }
+
+    private fun findLineEndStreaming(reader: BufferedRafReader, from: Long): Long {
+        var i = from
+        while (i < reader.length) {
+            val b = reader.byteAt(i)
+            if (b < 0 || b == '\n'.code || b == '\r'.code) break
+            i++
+        }
+        return i
+    }
+
+    private fun skipWsAndCommentsStreaming(reader: BufferedRafReader, from: Long): Long {
+        var i = from
+        while (i < reader.length) {
+            val b = reader.byteAt(i)
+            if (b < 0) break
+            if (isPdfSpaceByte(b)) {
+                i++
+            } else if (b == '%'.code) {
+                i = skipLineStreaming(reader, i)
+            } else {
+                break
+            }
+        }
+        return i
+    }
+
+    private fun matchesWordStreaming(reader: BufferedRafReader, offset: Long, word: String): Boolean {
+        if (offset < 0L || offset + word.length > reader.length) return false
+        for (i in word.indices) {
+            if (reader.byteAt(offset + i) != word[i].code) return false
+        }
+        val after = offset + word.length
+        if (after >= reader.length) return true
+        val afterByte = reader.byteAt(after)
+        return afterByte < 0 || isPdfDelimiterOrSpace(afterByte.toByte())
+    }
+
+    private fun skipWs(data: ByteArray, from: Int): Int {
         var i = from
         while (i < data.size && isPdfSpace(data[i])) i++
         return i
     }
-
-    private fun skipWs(data: ByteArray, from: Int): Int = skipSpacesOnly(data, from)
 
     private fun skipWsOnlyBounded(data: ByteArray, from: Int, end: Int): Int {
         var i = from
@@ -968,12 +1494,6 @@ object PdfPageSubsetter {
         var i = from
         while (i < data.size && data[i] != '\n'.code.toByte() && data[i] != '\r'.code.toByte()) i++
         while (i < data.size && (data[i] == '\n'.code.toByte() || data[i] == '\r'.code.toByte())) i++
-        return i
-    }
-
-    private fun findLineEnd(data: ByteArray, from: Int): Int {
-        var i = from
-        while (i < data.size && data[i] != '\n'.code.toByte() && data[i] != '\r'.code.toByte()) i++
         return i
     }
 
@@ -989,15 +1509,6 @@ object PdfPageSubsetter {
             }
         }
         return i
-    }
-
-    private fun matchesWordAt(data: ByteArray, offset: Int, word: String): Boolean {
-        if (offset < 0 || offset + word.length > data.size) return false
-        for (i in word.indices) {
-            if (data[offset + i] != word[i].code.toByte()) return false
-        }
-        val after = offset + word.length
-        return after >= data.size || isPdfDelimiterOrSpace(data[after])
     }
 
     private fun indexOfAscii(data: ByteArray, needle: String, from: Int, to: Int): Int {

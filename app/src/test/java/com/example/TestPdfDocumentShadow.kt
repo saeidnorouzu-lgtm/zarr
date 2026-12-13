@@ -47,6 +47,8 @@ class TestPdfDocumentShadow {
         var lastWrittenPages: List<RecordedPage> = emptyList()
         @Volatile
         var failNextWriteWithIoException: Boolean = false
+        @Volatile
+        var onWriteToOutputHook: (() -> Unit)? = null
 
         fun resetCounters() {
             openDocumentsCount.set(0)
@@ -55,6 +57,7 @@ class TestPdfDocumentShadow {
             lastWrittenPages = emptyList()
             failNextWriteWithIoException = false
             capturePixelHash = true
+            onWriteToOutputHook = null
         }
     }
 
@@ -157,6 +160,7 @@ class TestPdfDocumentShadow {
         sb.append("%%EOF\n")
         out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
         out.flush()
+        onWriteToOutputHook?.invoke()
     }
 
     @Implementation

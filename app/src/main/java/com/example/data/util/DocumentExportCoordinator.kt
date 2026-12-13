@@ -430,6 +430,10 @@ object AtomicExportFileWriter {
     @Volatile
     internal var moveOverrideForTest: ((tempFile: File, finalFile: File) -> Boolean)? = null
 
+    @VisibleForTesting
+    @Volatile
+    internal var syncOverrideForTest: ((tempFile: File) -> Unit)? = null
+
     fun uniqueExportToken(): String =
         "${System.currentTimeMillis()}_${exportFilenameSeq.incrementAndGet()}"
 
@@ -462,11 +466,19 @@ object AtomicExportFileWriter {
         if (tempParent == null || finalParent == null || tempParent != finalParent) {
             return false
         }
-        // تضمین ثبت داده‌های tempFile روی دیسک پیش از انتقال اتمی
-        runCatching {
-            FileOutputStream(tempFile, true).use { fos ->
-                fos.fd.sync()
+        // تضمین ثبت داده‌های tempFile روی دیسک پیش از انتقال اتمی؛ شکست sync باید انتقال را متوقف کند
+        val syncOk = runCatching {
+            val syncHook = syncOverrideForTest
+            if (syncHook != null) {
+                syncHook.invoke(tempFile)
+            } else {
+                FileOutputStream(tempFile, true).use { fos ->
+                    fos.fd.sync()
+                }
             }
+        }.isSuccess
+        if (!syncOk) {
+            return false
         }
         val overrideHook = moveOverrideForTest
         if (overrideHook != null) {

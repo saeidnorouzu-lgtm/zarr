@@ -274,21 +274,29 @@ object PrintUtil {
 
             val attrsSnapshot = currentAttributes
             val callbackDone = AtomicBoolean(false)
-            inFlightWrites.incrementAndGet()
-
+            val cleanupDone = AtomicBoolean(false)
+            var previousWriteToCancel: Job? = null
             lateinit var job: Job
-            val previousWrite = synchronized(stateLock) {
+
+            synchronized(stateLock) {
+                if (cancellationSignal?.isCanceled == true || finishRequested.get()) {
+                    callback?.onWriteCancelled()
+                    return
+                }
                 val prev = activeWriteJob
+                previousWriteToCancel = prev
+                inFlightWrites.incrementAndGet()
                 job = adapterScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
                     var outcomeCode = 0 // 0 = cancelled, 1 = finished, 2 = failed
                     var writtenRanges: Array<PageRange> = emptyArray()
                     var failureMessage: String? = null
-                    val pdfDoc = PdfDocument()
+                    var pdfDoc: PdfDocument? = null
                     try {
                         prev?.cancelAndJoin()
                         if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
                             outcomeCode = 0
                         } else {
+                            pdfDoc = PdfDocument()
                             val mediaSize = attrsSnapshot?.mediaSize ?: PrintAttributes.MediaSize.NA_INDEX_4X6.asLandscape()
                             val pageWidth = if (mediaSize.widthMils > 0) (mediaSize.widthMils * 72 / 1000) else 432
                             val pageHeight = if (mediaSize.heightMils > 0) (mediaSize.heightMils * 72 / 1000) else 288
@@ -356,12 +364,27 @@ object PrintUtil {
                             if (cancelled || cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
                                 outcomeCode = 0
                             } else {
-                                FileOutputStream(fd).use { out ->
-                                    pdfDoc.writeTo(out)
-                                    out.flush()
+                                var writeCloseError: Throwable? = null
+                                val outStream = FileOutputStream(fd)
+                                try {
+                                    pdfDoc.writeTo(outStream)
+                                    outStream.flush()
+                                } finally {
+                                    try {
+                                        outStream.close()
+                                    } catch (closeErr: Throwable) {
+                                        writeCloseError = closeErr
+                                    }
                                 }
-                                writtenRanges = computeWrittenPageRanges(writtenIndices, pageCount)
-                                outcomeCode = 1
+                                // اگر حین writeTo یا close لغو رخ داده باشد، هرگز موفقیت چاپ اعلام نمی‌شود
+                                if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                                    outcomeCode = 0
+                                } else if (writeCloseError != null) {
+                                    throw writeCloseError!!
+                                } else {
+                                    writtenRanges = computeWrittenPageRanges(writtenIndices, pageCount)
+                                    outcomeCode = 1
+                                }
                             }
                         }
                     } catch (_: CancellationException) {
@@ -375,34 +398,53 @@ object PrintUtil {
                             failureMessage = t.localizedMessage ?: t.message
                         }
                     } finally {
-                        withContext(NonCancellable) {
-                            var closeErr: Throwable? = null
+                        var closeErr: Throwable? = null
+                        if (pdfDoc != null) {
                             try {
                                 pdfDoc.close()
                             } catch (t: Throwable) {
                                 closeErr = t
                             }
-                            if (closeErr != null && outcomeCode == 1 &&
-                                cancellationSignal?.isCanceled != true &&
-                                !finishRequested.get()
-                            ) {
-                                outcomeCode = 2
-                                failureMessage = closeErr.localizedMessage ?: closeErr.message ?: "خطا در بستن سند چاپ"
-                            }
+                        }
+                        if (closeErr != null && outcomeCode == 1 &&
+                            cancellationSignal?.isCanceled != true &&
+                            !finishRequested.get()
+                        ) {
+                            outcomeCode = 2
+                            failureMessage = closeErr.localizedMessage ?: closeErr.message ?: "خطا در بستن سند چاپ"
+                        }
 
-                            if (callbackDone.compareAndSet(false, true)) {
-                                withContext(mainDispatcher) {
-                                    when (outcomeCode) {
-                                        1 -> callback?.onWriteFinished(writtenRanges)
-                                        2 -> callback?.onWriteFailed(failureMessage)
+                        synchronized(stateLock) {
+                            if (activeWriteJob === job) {
+                                activeWriteJob = null
+                            }
+                        }
+                        val remaining = if (cleanupDone.compareAndSet(false, true)) {
+                            inFlightWrites.decrementAndGet()
+                        } else {
+                            inFlightWrites.get()
+                        }
+                        val shouldDeliverCallback = callbackDone.compareAndSet(false, true)
+                        val shouldFinishAdapter = finishRequested.get() &&
+                            remaining == 0 &&
+                            finishedDelivered.compareAndSet(false, true)
+                        if (shouldDeliverCallback || shouldFinishAdapter) {
+                            val finalOutcome = outcomeCode
+                            val finalRanges = writtenRanges
+                            val finalError = failureMessage
+                            CoroutineScope(NonCancellable + mainDispatcher).launch {
+                                if (shouldDeliverCallback) {
+                                    when {
+                                        finalOutcome == 1 &&
+                                            cancellationSignal?.isCanceled != true &&
+                                            !finishRequested.get() -> callback?.onWriteFinished(finalRanges)
+                                        finalOutcome == 2 &&
+                                            cancellationSignal?.isCanceled != true &&
+                                            !finishRequested.get() -> callback?.onWriteFailed(finalError)
                                         else -> callback?.onWriteCancelled()
                                     }
                                 }
-                            }
-
-                            val remaining = inFlightWrites.decrementAndGet()
-                            if (finishRequested.get() && remaining == 0 && finishedDelivered.compareAndSet(false, true)) {
-                                withContext(mainDispatcher) {
+                                if (shouldFinishAdapter) {
                                     adapterScope.cancel()
                                     onAdapterFinished?.invoke()
                                 }
@@ -411,9 +453,47 @@ object PrintUtil {
                     }
                 }
                 activeWriteJob = job
-                prev
             }
+
+            previousWriteToCancel?.cancel()
+
+            // تضمین کاهش شمارنده، تحویل callback لغو و اجرای onAdapterFinished حتی در لغو پیش از شروع Worker
+            job.invokeOnCompletion { throwable ->
+                if (cleanupDone.compareAndSet(false, true)) {
+                    synchronized(stateLock) {
+                        if (activeWriteJob === job) {
+                            activeWriteJob = null
+                        }
+                    }
+                    val remaining = inFlightWrites.decrementAndGet()
+                    val shouldDeliverCallback = callbackDone.compareAndSet(false, true)
+                    val shouldFinishAdapter = finishRequested.get() &&
+                        remaining == 0 &&
+                        finishedDelivered.compareAndSet(false, true)
+                    if (shouldDeliverCallback || shouldFinishAdapter) {
+                        CoroutineScope(NonCancellable + mainDispatcher).launch {
+                            if (shouldDeliverCallback) {
+                                if (throwable != null && throwable !is CancellationException &&
+                                    cancellationSignal?.isCanceled != true && !finishRequested.get()
+                                ) {
+                                    callback?.onWriteFailed(throwable.localizedMessage ?: throwable.message)
+                                } else {
+                                    callback?.onWriteCancelled()
+                                }
+                            }
+                            if (shouldFinishAdapter) {
+                                adapterScope.cancel()
+                                onAdapterFinished?.invoke()
+                            }
+                        }
+                    }
+                }
+            }
+
             cancellationSignal?.setOnCancelListener { job.cancel() }
+            if (cancellationSignal?.isCanceled == true || finishRequested.get()) {
+                job.cancel()
+            }
             job.start()
         }
 
@@ -543,7 +623,6 @@ object PrintUtil {
                 FileOutputStream(tmp).use { out ->
                     pdfDoc.writeTo(out)
                     out.flush()
-                    runCatching { out.fd.sync() }
                 }
             }
         } catch (e: Exception) {
@@ -699,7 +778,6 @@ object PrintUtil {
                 FileOutputStream(tmp).use { out ->
                     pdfDoc.writeTo(out)
                     out.flush()
-                    runCatching { out.fd.sync() }
                 }
             }
         } catch (e: Exception) {
@@ -807,7 +885,6 @@ object PrintUtil {
                 FileOutputStream(tmp).use { out ->
                     pdfDoc.writeTo(out)
                     out.flush()
-                    runCatching { out.fd.sync() }
                 }
             }
         } catch (e: Exception) {

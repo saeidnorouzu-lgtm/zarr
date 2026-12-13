@@ -25,8 +25,10 @@ import com.example.data.util.PrintUtil
 import com.example.data.util.ProductImageStorage
 import com.example.ui.components.PdfExportHelper
 import com.example.ui.components.PdfPrintDocumentAdapter
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -50,10 +52,14 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.SyncFailedException
+import java.security.MessageDigest
+import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 /**
  * تست‌های سخت‌سازی تکمیلی مرحله چهارم زرنگار:
@@ -76,12 +82,16 @@ class ZarNegarPhase4SupplementalHardeningTest {
         TestPdfDocumentShadow.resetCounters()
         ProductImageStorage.resetImageMetricsForTest()
         AtomicExportFileWriter.moveOverrideForTest = null
+        AtomicExportFileWriter.syncOverrideForTest = null
+        PdfPageSubsetter.parseInvocationCountForTest.set(0)
         cleanAllDirs()
     }
 
     @After
     fun tearDown() {
         AtomicExportFileWriter.moveOverrideForTest = null
+        AtomicExportFileWriter.syncOverrideForTest = null
+        PdfPageSubsetter.parseInvocationCountForTest.set(0)
         TestPdfDocumentShadow.resetCounters()
         ProductImageStorage.resetImageMetricsForTest()
         cleanAllDirs()
@@ -294,12 +304,12 @@ class ZarNegarPhase4SupplementalHardeningTest {
         assertArrayEquals(arrayOf(PageRange(1, 2)), writeCbContig.lastPages)
         assertEquals(2, PdfPageSubsetter.countPages(outContig))
 
-        // 4. Rapid onLayout change + CancellationSignal during onWrite
+        // 4. Cancelled CancellationSignal even on cached-count fast path + subsequent layout with new attributes
         val layoutSig1 = CancellationSignal()
+        layoutSig1.cancel()
         val rapidLayoutCb1 = RecordingLayoutResultCallback()
         val rapidLayoutCb2 = RecordingLayoutResultCallback()
         adapter.onLayout(b6Attrs, b6Attrs, layoutSig1, rapidLayoutCb1, null)
-        layoutSig1.cancel()
         val a4Attrs = PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).build()
         adapter.onLayout(b6Attrs, a4Attrs, CancellationSignal(), rapidLayoutCb2, null)
         awaitMainLooperUntil {
@@ -642,5 +652,404 @@ class ZarNegarPhase4SupplementalHardeningTest {
         } finally {
             db.close()
         }
+    }
+
+    /**
+     * Dispatcher کاملاً کنترل‌شده که کارهای ارسالی را در صف نگه می‌دارد تا پیش از شروع Worker بتوانیم
+     * لغو یا `onFinish` یا تغییر سریع تنظیمات را به‌صورت قطعی تزریق کنیم.
+     */
+    private class ControlledQueueDispatcher : CoroutineDispatcher() {
+        private val queue = ArrayDeque<Runnable>()
+        val dispatchedCount = AtomicInteger(0)
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            synchronized(queue) {
+                queue.addLast(block)
+                dispatchedCount.incrementAndGet()
+            }
+        }
+
+        fun pendingCount(): Int = synchronized(queue) { queue.size }
+
+        fun drainAll() {
+            while (true) {
+                val next = synchronized(queue) {
+                    if (queue.isEmpty()) null else queue.removeFirst()
+                } ?: break
+                next.run()
+            }
+        }
+    }
+
+    private fun fileSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun buildLargeMultiPageVectorPdf(dest: File, pageCount: Int, streamPaddingBytesPerPage: Int): File {
+        dest.parentFile?.mkdirs()
+        val offsets = LinkedHashMap<Int, Long>()
+        val chunkPad = "Q ".repeat((streamPaddingBytesPerPage / 2).coerceAtLeast(32))
+        var pos = 0L
+        dest.outputStream().buffered(32 * 1024).use { out ->
+            fun writeAscii(s: String) {
+                val b = s.toByteArray(Charsets.ISO_8859_1)
+                out.write(b)
+                pos += b.size
+            }
+            fun writeObj(id: Int, body: String) {
+                offsets[id] = pos
+                writeAscii("$id 0 obj\n$body\nendobj\n")
+            }
+
+            writeAscii("%PDF-1.4\n")
+            writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+            val pageRefs = (0 until pageCount).joinToString(" ") { "${10 + it} 0 R" }
+            writeObj(2, "<< /Type /Pages /Kids [$pageRefs] /Count $pageCount /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> >>")
+            writeObj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+            for (idx in 0 until pageCount) {
+                val pageId = 10 + idx
+                val contentId = 10 + pageCount + idx
+                val lenId = 10 + (pageCount * 2) + idx
+                val payload = "BT /F1 11 Tf 20 700 Td (LARGE_PAGE_${idx + 1}) Tj ET\n% $chunkPad\n"
+                writeObj(pageId, "<< /Type /Page /Parent 2 0 R /Contents $contentId 0 R >>")
+                writeObj(lenId, "${payload.length}")
+                writeObj(contentId, "<< /Length $lenId 0 R >>\nstream\n$payload\nendstream")
+            }
+
+            val xrefOffset = pos
+            val maxId = offsets.keys.max()
+            writeAscii("xref\n0 ${maxId + 1}\n")
+            writeAscii("0000000000 65535 f \n")
+            for (id in 1..maxId) {
+                val off = offsets[id]
+                if (off != null) {
+                    writeAscii(String.format("%010d 00000 n \n", off))
+                } else {
+                    writeAscii("0000000000 65535 f \n")
+                }
+            }
+            writeAscii("trailer\n<< /Size ${maxId + 1} /Root 1 0 R >>\nstartxref\n$xrefOffset\n%%EOF\n")
+            out.flush()
+        }
+        return dest
+    }
+
+    @Test
+    fun t06_controlledDispatcher_preStartCancel_rapidSettingsChange_and_onFinishBeforeWorkerStart() {
+        val workDir = File(app.cacheDir, "hardening_test").apply { mkdirs() }
+        val vectorPdf = buildRichVector5PagePdf(File(workDir, "controlled_5pages.pdf"))
+        val b6Attrs = PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_B6).build()
+        val a4Attrs = PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).build()
+
+        // ۱) لغو onLayout پیش از شروع Worker روی Dispatcher کنترل‌شده
+        run {
+            val pausedIo = ControlledQueueDispatcher()
+            val finishedCount = AtomicInteger(0)
+            val adapter = PdfPrintDocumentAdapter(
+                pdfFile = vectorPdf,
+                documentName = "prestart_layout_cancel",
+                ioDispatcher = pausedIo,
+                mainDispatcher = Dispatchers.Main,
+                onAdapterFinished = { finishedCount.incrementAndGet() }
+            )
+            val sig = CancellationSignal()
+            val cb = RecordingLayoutResultCallback()
+            adapter.onLayout(null, b6Attrs, sig, cb, null)
+            assertEquals(1, pausedIo.pendingCount())
+            sig.cancel()
+            pausedIo.drainAll()
+            awaitMainLooperUntil { cb.totalCallbacks >= 1 }
+            assertEquals(1, cb.cancelledCount.get())
+            assertEquals(1, cb.totalCallbacks)
+            // شمارنده باید به صفر برگشته باشد تا onFinish بلافاصله آزاد شود
+            adapter.onFinish()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, finishedCount.get())
+        }
+
+        // ۲) لغو onWrite پیش از شروع Worker + فراخوانی onFinish پیش از اجرای Worker
+        run {
+            val pausedIo = ControlledQueueDispatcher()
+            val adapterFinished = AtomicInteger(0)
+            val adapter = PdfPrintDocumentAdapter(
+                pdfFile = vectorPdf,
+                documentName = "prestart_write_finish",
+                ioDispatcher = pausedIo,
+                mainDispatcher = Dispatchers.Main,
+                onAdapterFinished = { adapterFinished.incrementAndGet() }
+            )
+            val outFile = File(workDir, "prestart_write_cancelled.pdf")
+            val pfd = ParcelFileDescriptor.open(
+                outFile,
+                ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE
+            )
+            val layoutCb = RecordingLayoutResultCallback()
+            val writeCb = RecordingWriteResultCallback()
+            adapter.onLayout(null, b6Attrs, CancellationSignal(), layoutCb, null)
+            adapter.onWrite(arrayOf(PageRange(0, 1)), pfd, CancellationSignal(), writeCb)
+
+            // onFinish پیش از اجرا شدن هر یک از Workerها صدا زده می‌شود؛ نباید پیش از تخلیه/تسویه کامل آزاد شود
+            adapter.onFinish()
+            assertEquals("تا پیش از تسویه Jobهای در صف، onAdapterFinished نباید زودهنگام اجرا شود", 0, adapterFinished.get())
+
+            pausedIo.drainAll()
+            awaitMainLooperUntil { layoutCb.totalCallbacks >= 1 && writeCb.totalCallbacks >= 1 && adapterFinished.get() >= 1 }
+            pfd.close()
+
+            assertEquals(1, layoutCb.cancelledCount.get())
+            assertEquals(1, writeCb.cancelledCount.get())
+            assertEquals(1, writeCb.totalCallbacks)
+            assertEquals(1, adapterFinished.get())
+            assertEquals("برای فایل با زیرمجموعه لغوشده پیش از شروع، نبایستی نوشتنی انجام شده باشد", 0L, outFile.length())
+        }
+
+        // ۳) تعویض سریع تنظیمات چاپ (۳ onLayout متوالی پیش از شروع Worker)
+        run {
+            val pausedIo = ControlledQueueDispatcher()
+            val adapter = PdfPrintDocumentAdapter(
+                pdfFile = vectorPdf,
+                documentName = "rapid_attrs",
+                ioDispatcher = pausedIo,
+                mainDispatcher = Dispatchers.Main
+            )
+            val cb1 = RecordingLayoutResultCallback()
+            val cb2 = RecordingLayoutResultCallback()
+            val cb3 = RecordingLayoutResultCallback()
+            adapter.onLayout(null, b6Attrs, CancellationSignal(), cb1, null)
+            adapter.onLayout(b6Attrs, a4Attrs, CancellationSignal(), cb2, null)
+            adapter.onLayout(a4Attrs, b6Attrs, CancellationSignal(), cb3, null)
+
+            pausedIo.drainAll()
+            awaitMainLooperUntil { cb1.totalCallbacks >= 1 && cb2.totalCallbacks >= 1 && cb3.totalCallbacks >= 1 }
+
+            assertEquals(1, cb1.cancelledCount.get())
+            assertEquals(1, cb2.cancelledCount.get())
+            assertEquals(1, cb3.finishedCount.get())
+            assertEquals(5, cb3.lastInfo?.pageCount)
+            adapter.onFinish()
+        }
+
+        // ۴) آداپتور لیبل PrintUtil: فراخوانی onFinish پیش از شروع Worker و همچنین لغو حین writeTo
+        run {
+            val pausedIo = ControlledQueueDispatcher()
+            val providerCalls = AtomicInteger(0)
+            val adapterFinished = AtomicInteger(0)
+            val tmpBmp = Bitmap.createBitmap(120, 80, Bitmap.Config.ARGB_8888)
+            try {
+                val adapter = PrintUtil.createStreamingLabelPrintAdapter(
+                    jobName = "prestart_label",
+                    pageCount = 2,
+                    ioDispatcher = pausedIo,
+                    mainDispatcher = Dispatchers.Main,
+                    bitmapProvider = {
+                        providerCalls.incrementAndGet()
+                        tmpBmp to false
+                    },
+                    onAdapterFinished = { adapterFinished.incrementAndGet() }
+                )
+                val outFile = File(workDir, "label_prestart_cancel.pdf")
+                val pfd = ParcelFileDescriptor.open(
+                    outFile,
+                    ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE
+                )
+                val writeCb = RecordingWriteResultCallback()
+                adapter.onWrite(arrayOf(PageRange.ALL_PAGES), pfd, CancellationSignal(), writeCb)
+                adapter.onFinish()
+                assertEquals(0, adapterFinished.get())
+
+                pausedIo.drainAll()
+                awaitMainLooperUntil { writeCb.totalCallbacks >= 1 && adapterFinished.get() >= 1 }
+                pfd.close()
+
+                assertEquals("در لغو پیش از شروع Worker نباید provider صدا زده شود", 0, providerCalls.get())
+                assertEquals(1, writeCb.cancelledCount.get())
+                assertEquals(1, writeCb.totalCallbacks)
+                assertEquals(1, adapterFinished.get())
+                assertEquals(0, TestPdfDocumentShadow.openDocumentsCount.get())
+            } finally {
+                if (!tmpBmp.isRecycled) tmpBmp.recycle()
+            }
+        }
+
+        // ۵) لغو دقیقاً حین writeTo (پس از ترسیم صفحات، هم‌زمان با نوشتن جریان خروجی) هرگز نباید موفقیت چاپ اعلام کند
+        run {
+            val sig = CancellationSignal()
+            val tmpBmp = Bitmap.createBitmap(120, 80, Bitmap.Config.ARGB_8888)
+            var adapterRef: android.print.PrintDocumentAdapter? = null
+            try {
+                val hookTriggered = AtomicBoolean(false)
+                TestPdfDocumentShadow.onWriteToOutputHook = {
+                    hookTriggered.set(true)
+                    sig.cancel()
+                }
+                val finishLatch = CountDownLatch(1)
+                val adapter = PrintUtil.createStreamingLabelPrintAdapter(
+                    jobName = "mid_writeto_cancel",
+                    pageCount = 1,
+                    mainDispatcher = Dispatchers.Main,
+                    bitmapProvider = { tmpBmp to false },
+                    onAdapterFinished = { finishLatch.countDown() }
+                )
+                adapterRef = adapter
+                val outFile = File(workDir, "mid_writeto_cancel.pdf")
+                val pfd = ParcelFileDescriptor.open(
+                    outFile,
+                    ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE
+                )
+                val writeCb = RecordingWriteResultCallback()
+
+                adapter.onWrite(arrayOf(PageRange.ALL_PAGES), pfd, sig, writeCb)
+                awaitMainLooperUntil { writeCb.totalCallbacks >= 1 }
+                pfd.close()
+
+                assertTrue("قلاب لغو حین writeTo باید اجرا شده باشد", hookTriggered.get())
+                assertEquals("لغو حین writeTo هرگز نباید موفقیت اعلام کند", 0, writeCb.finishedCount.get())
+                assertEquals("لغو حین writeTo باید onWriteCancelled اعلام کند", 1, writeCb.cancelledCount.get())
+                assertEquals(1, writeCb.totalCallbacks)
+
+                adapter.onFinish()
+                assertTrue(finishLatch.await(2, TimeUnit.SECONDS))
+                assertEquals(0, TestPdfDocumentShadow.openDocumentsCount.get())
+            } finally {
+                TestPdfDocumentShadow.onWriteToOutputHook = null
+                adapterRef?.onFinish()
+                if (!tmpBmp.isRecycled) tmpBmp.recycle()
+            }
+        }
+    }
+
+    @Test
+    fun t07_pdfPageSubsetter_allPagesZeroParseStreaming_largeMultiPageSubset_and_unsupportedErrors() {
+        val workDir = File(app.cacheDir, "hardening_test").apply { mkdirs() }
+        // ۱) فایل PDF بزرگ ۱۲۰ صفحه‌ای (~۱۲ مگابایت با استریم‌های مجزا، فونت، MediaBox ارث‌بری‌شده و xref)
+        val largePdf = buildLargeMultiPageVectorPdf(
+            dest = File(workDir, "large_120_pages.pdf"),
+            pageCount = 120,
+            streamPaddingBytesPerPage = 96 * 1024
+        )
+        assertTrue("فایل بنچمارک بزرگ باید حداقل ۱۰ مگابایت باشد (${largePdf.length()})", largePdf.length() >= 10L * 1024L * 1024L)
+        val expectedSha = fileSha256(largePdf)
+
+        // الف) مسیر ALL_PAGES بدون parsePdf (شمارنده تجزیه = 0) و خروجی بایت‌به‌بایت یکسان
+        PdfPageSubsetter.parseInvocationCountForTest.set(0)
+        val allPagesOut = File(workDir, "all_pages_streamed.pdf")
+        val allResult = allPagesOut.outputStream().use { out ->
+            PdfPageSubsetter.writeSubsetPdf(largePdf, arrayOf(PageRange.ALL_PAGES), out)
+        }
+        assertEquals(
+            "مسیر ALL_PAGES نباید هیچ تجزیه یا بارگذاری ساختار PDF انجام دهد",
+            0,
+            PdfPageSubsetter.parseInvocationCountForTest.get()
+        )
+        assertEquals(largePdf.length(), allPagesOut.length())
+        assertEquals(expectedSha, fileSha256(allPagesOut))
+        assertArrayEquals(arrayOf(PageRange.ALL_PAGES), allResult.writtenRanges)
+
+        // ب) شمارش صفحات و زیرمجموعه‌سازی غیرپیوسته [0..0, 59..59, 119..119] با RandomAccessFile
+        val counted = PdfPageSubsetter.countPages(largePdf)
+        assertEquals(120, counted)
+
+        val subsetOut = File(workDir, "large_subset_3pages.pdf")
+        val subsetRes = subsetOut.outputStream().use { out ->
+            PdfPageSubsetter.writeSubsetPdf(
+                largePdf,
+                arrayOf(PageRange(0, 0), PageRange(59, 59), PageRange(119, 119)),
+                out
+            )
+        }
+        assertEquals(120, subsetRes.totalPages)
+        assertArrayEquals(
+            arrayOf(PageRange(0, 0), PageRange(59, 59), PageRange(119, 119)),
+            subsetRes.writtenRanges
+        )
+        assertEquals(3, PdfPageSubsetter.countPages(subsetOut))
+        assertTrue("حجم خروجی ۳ صفحه باید بسیار کوچک‌تر از فایل ۱۲۰ صفحه‌ای باشد", subsetOut.length() < largePdf.length() / 10L)
+        val subsetText = String(subsetOut.readBytes(), Charsets.ISO_8859_1)
+        assertTrue(subsetText.contains("LARGE_PAGE_1"))
+        assertFalse(subsetText.contains("LARGE_PAGE_2"))
+        assertTrue(subsetText.contains("LARGE_PAGE_60"))
+        assertTrue(subsetText.contains("LARGE_PAGE_120"))
+        assertTrue(subsetText.contains("/MediaBox [0 0 595 842]"))
+        assertTrue(subsetText.contains("/BaseFont /Helvetica"))
+
+        // پ) انتقال تعداد صفحات از تولیدکننده فاکتور بدون شمارش مجدد در onLayout
+        val invoicePdf = PdfExportHelper.buildSalesInvoicePdfFile(app, buildSampleSalesInvoice(902L, 65))
+        assertNotNull(invoicePdf)
+        PdfPageSubsetter.parseInvocationCountForTest.set(0)
+        val knownAdapter = PdfPrintDocumentAdapter(pdfFile = invoicePdf!!, documentName = "cached_count_invoice")
+        val layoutCb = RecordingLayoutResultCallback()
+        knownAdapter.onLayout(null, PrintAttributes.Builder().build(), CancellationSignal(), layoutCb, null)
+        assertEquals(1, layoutCb.finishedCount.get())
+        assertTrue((layoutCb.lastInfo?.pageCount ?: 0) >= 3)
+        assertEquals("با ثبت تعداد صفحات حین تولید، onLayout نباید فایل را دوباره parse کند", 0, PdfPageSubsetter.parseInvocationCountForTest.get())
+        knownAdapter.onFinish()
+
+        // ت) PDF رمزگذاری‌شده (/Encrypt) و جدول XRef فشرده (/Type /XRef): ALL_PAGES سالم، انتخاب جزئی خطای روشن می‌دهد
+        val encryptedPdf = File(workDir, "encrypted.pdf").apply {
+            writeText(
+                "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" +
+                    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n" +
+                    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n" +
+                    "trailer\n<< /Size 4 /Root 1 0 R /Encrypt 4 0 R >>\n%%EOF\n"
+            )
+        }
+        val encAllOut = File(workDir, "enc_all.pdf")
+        PdfPageSubsetter.parseInvocationCountForTest.set(0)
+        encAllOut.outputStream().use { PdfPageSubsetter.writeSubsetPdf(encryptedPdf, arrayOf(PageRange.ALL_PAGES), it) }
+        assertEquals(0, PdfPageSubsetter.parseInvocationCountForTest.get())
+        assertArrayEquals(encryptedPdf.readBytes(), encAllOut.readBytes())
+
+        val encPartialErr = runCatching {
+            File(workDir, "enc_partial.pdf").outputStream().use {
+                PdfPageSubsetter.writeSubsetPdf(encryptedPdf, arrayOf(PageRange(0, 0)), it)
+            }
+        }
+        assertTrue("انتخاب صفحه جزئی روی PDF رمزگذاری‌شده باید خطای واضح بدهد", encPartialErr.isFailure)
+
+        val xrefStreamPdf = File(workDir, "xref_stream.pdf").apply {
+            val body = "%PDF-1.5\n1 0 obj\n<< /Type /XRef /Size 2 /W [1 2 1] /Length 4 >>\nstream\n1234\nendstream\nendobj\n"
+            val startXref = body.indexOf("1 0 obj")
+            writeText("${body}startxref\n$startXref\n%%EOF\n")
+        }
+        val xrefPartialErr = runCatching {
+            File(workDir, "xref_partial.pdf").outputStream().use {
+                PdfPageSubsetter.writeSubsetPdf(xrefStreamPdf, arrayOf(PageRange(0, 0)), it)
+            }
+        }
+        assertTrue("ساختار XRef فشرده باید خطای واضح بدهد", xrefPartialErr.isFailure)
+    }
+
+    @Test
+    fun t08_atomicExportFileWriter_syncFailureAbortsMovePreservesExistingAndCleansTemp() {
+        val reportsDir = File(app.cacheDir, "pdf_reports").apply { mkdirs() }
+        val existingFinal = File(reportsDir, "sync_protected.pdf")
+        val originalPayload = "ORIGINAL_VERIFIED_SYNCED_PDF"
+        existingFinal.writeText(originalPayload)
+
+        val syncCalled = AtomicInteger(0)
+        AtomicExportFileWriter.syncOverrideForTest = {
+            syncCalled.incrementAndGet()
+            throw SyncFailedException("Simulated fsync failure before atomic rename")
+        }
+
+        val result = AtomicExportFileWriter.writeAtomically(existingFinal) { tmp ->
+            tmp.writeText("UNSYNCED_DIRTY_WRITE")
+        }
+        AtomicExportFileWriter.syncOverrideForTest = null
+
+        assertEquals(1, syncCalled.get())
+        assertNull("در شکست fd.sync نباید انتقال اتمی انجام شود", result)
+        assertEquals("فایل قبلی پس از شکست sync باید کاملاً دست‌نخورده بماند", originalPayload, existingFinal.readText())
+        assertEquals("فایل موقت متعلق به عملیات ناموفق باید پاک شود", 0, countTmpFiles(reportsDir))
     }
 }

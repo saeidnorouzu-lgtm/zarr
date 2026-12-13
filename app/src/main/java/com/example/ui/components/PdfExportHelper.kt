@@ -118,13 +118,17 @@ object PdfExportHelper {
         val cacheDir = File(context.cacheDir, subDir)
         if (!cacheDir.exists()) cacheDir.mkdirs()
         val targetFile = File(cacheDir, fileName)
-        return AtomicExportFileWriter.writeAtomically(targetFile, isCancelled) { tmp ->
+        val written = AtomicExportFileWriter.writeAtomically(targetFile, isCancelled) { tmp ->
             FileOutputStream(tmp).use { fos ->
                 pdfDocument.writeTo(fos)
                 fos.flush()
-                runCatching { fos.fd.sync() }
             }
         }
+        val knownPages = runCatching { pdfDocument.pages.size }.getOrDefault(0)
+        if (written != null && knownPages > 0) {
+            com.example.data.util.PdfPageSubsetter.registerKnownPageCount(written, knownPages)
+        }
+        return written
     }
 
     fun sharePdfFile(
@@ -1827,7 +1831,8 @@ object PdfExportHelper {
     fun printSalesInvoicePdfFile(
         context: Context,
         invoice: com.example.data.db.SalesInvoiceEntity,
-        pdfFile: File
+        pdfFile: File,
+        pageCount: Int = android.print.PrintDocumentInfo.PAGE_COUNT_UNKNOWN
     ) {
         try {
             val printManager = context.getSystemService(Context.PRINT_SERVICE) as? android.print.PrintManager
@@ -1840,7 +1845,13 @@ object PdfExportHelper {
                     .build()
 
                 val jobName = "فاکتور_${invoice.invoiceNumber}"
-                val adapter = PdfPrintDocumentAdapter(pdfFile, jobName)
+                val knownCount = if (pageCount > 0) {
+                    pageCount
+                } else {
+                    com.example.data.util.PdfPageSubsetter.lookupKnownPageCount(pdfFile)
+                        ?: android.print.PrintDocumentInfo.PAGE_COUNT_UNKNOWN
+                }
+                val adapter = PdfPrintDocumentAdapter(pdfFile, jobName, pageCount = knownCount)
                 printManager.print(jobName, adapter, printAttributes)
             } else {
                 Toast.makeText(context, "سرویس چاپ روی این دستگاه در دسترس نیست", Toast.LENGTH_LONG).show()
