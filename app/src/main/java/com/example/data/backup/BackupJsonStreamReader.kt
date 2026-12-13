@@ -23,11 +23,14 @@ import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.Reader
 import java.io.StringReader
 import java.math.BigDecimal
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
@@ -46,6 +49,35 @@ internal object BackupJsonStreamReader {
     private const val READ_BUFFER_BYTES = 32 * 1024
     private const val CANCEL_CHECK_INTERVAL = 250
     private const val MAX_INLINE_PENDING_REFS = 15_000
+
+    private class CountingDigestInputStream(
+        delegate: InputStream
+    ) : FilterInputStream(delegate) {
+        private val digest = MessageDigest.getInstance("SHA-256")
+        var bytesRead: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) {
+                digest.update(b.toByte())
+                bytesRead++
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) {
+                digest.update(b, off, n)
+                bytesRead += n
+            }
+            return n
+        }
+
+        fun digestHex(): String =
+            digest.digest().joinToString("") { "%02x".format(it) }
+    }
 
     /**
      * بررسی و اعتبارسنجی کامل یک فایل `backup.json` به‌صورت کاملاً جریانی (بدون نگه داشتن رکوردها در RAM).
@@ -516,6 +548,8 @@ internal object BackupJsonStreamReader {
         jsonFile: File,
         batchSize: Int = 500,
         normalizeImageRefs: Boolean = true,
+        expectedSize: Long? = null,
+        expectedSha256: String? = null,
         canConsumeSection: (String) -> Boolean,
         onCustomersBatch: suspend (List<CustomerEntity>) -> Unit,
         onCustomersSectionEnd: suspend () -> Unit,
@@ -533,7 +567,11 @@ internal object BackupJsonStreamReader {
         onPriceAlertsSectionEnd: suspend () -> Unit
     ): Set<String> {
         val deferred = LinkedHashSet<String>()
-        openFileJsonReader(jsonFile) { reader ->
+        openFileJsonReader(
+            jsonFile = jsonFile,
+            expectedSize = expectedSize,
+            expectedSha256 = expectedSha256
+        ) { reader ->
             expectBeginObject(reader)
             while (reader.hasNext()) {
                 val section = reader.nextName()
@@ -592,11 +630,17 @@ internal object BackupJsonStreamReader {
         jsonFile: File,
         sectionName: String,
         batchSize: Int = 500,
+        expectedSize: Long? = null,
+        expectedSha256: String? = null,
         itemReader: (JsonReader) -> T,
         filter: (T) -> Boolean = { true },
         onBatch: suspend (List<T>) -> Unit
     ) {
-        openFileJsonReader(jsonFile) { reader ->
+        openFileJsonReader(
+            jsonFile = jsonFile,
+            expectedSize = expectedSize,
+            expectedSha256 = expectedSha256
+        ) { reader ->
             expectBeginObject(reader)
             while (reader.hasNext()) {
                 val name = reader.nextName()
@@ -653,15 +697,40 @@ internal object BackupJsonStreamReader {
     // خواننده‌های تک‌موجودیتی با انطباق کامل با DataBackupManager.parseBackupJson
     // =========================================================================
 
-    private inline fun openFileJsonReader(jsonFile: File, block: (JsonReader) -> Unit) {
+    private inline fun openFileJsonReader(
+        jsonFile: File,
+        expectedSize: Long? = null,
+        expectedSha256: String? = null,
+        block: (JsonReader) -> Unit
+    ) {
+        if (expectedSize != null && expectedSize > 0L && jsonFile.length() != expectedSize) {
+            throw IllegalArgumentException(
+                "اندازه فایل موقت backup.json با مقدار تاییدشده همخوانی ندارد؛ احتمال تغییر یا خرابی فایل وجود دارد."
+            )
+        }
         try {
             FileInputStream(jsonFile).use { fis ->
-                BufferedInputStream(fis, READ_BUFFER_BYTES).use { bis ->
+                val counting = CountingDigestInputStream(fis)
+                BufferedInputStream(counting, READ_BUFFER_BYTES).use { bis ->
                     InputStreamReader(bis, StandardCharsets.UTF_8).use { isr ->
                         JsonReader(isr).use { reader ->
                             reader.isLenient = false
                             block(reader)
+                            ensureEndOfDocument(reader)
+                            val drainBuf = ByteArray(512)
+                            while (true) {
+                                val n = bis.read(drainBuf)
+                                if (n <= 0) break
+                            }
                         }
+                    }
+                }
+                if (expectedSize != null && expectedSha256 != null) {
+                    val actualSha = counting.digestHex()
+                    if (counting.bytesRead != expectedSize || !actualSha.equals(expectedSha256, ignoreCase = true)) {
+                        throw IllegalArgumentException(
+                            "یکپارچگی و امضای SHA-256 فایل داده‌های مالی (backup.json) همخوانی ندارد یا فایل پس از بررسی دستکاری شده است."
+                        )
                     }
                 }
             }

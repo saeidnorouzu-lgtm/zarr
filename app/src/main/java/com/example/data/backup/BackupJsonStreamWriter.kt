@@ -1,5 +1,7 @@
 package com.example.data.backup
 
+import android.util.JsonReader
+import android.util.JsonToken
 import android.util.JsonWriter
 import com.example.data.db.AppDatabase
 import com.example.data.db.ChequeEntity
@@ -13,11 +15,15 @@ import com.example.data.util.ProductImageStorage
 import com.example.ui.components.PersianFormatters
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.math.BigDecimal
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 
@@ -339,6 +345,150 @@ internal object BackupJsonStreamWriter {
             createdAtShamsi = shamsiDateStr,
             timestamp = now
         )
+    }
+
+    /**
+     * بازنویسی جریانی ارجاعات تصویر (`imageUri`, `itemsJson`, `returnedItemsJson`) روی فایل موقت `backup.json`
+     * بدون بارگذاری کل فایل در RAM و بدون نیاز به نگه داشتن قفل دیتابیس.
+     */
+    suspend fun rewriteImageRefsStreaming(
+        sourceFile: File,
+        targetFile: File,
+        maxJsonBytes: Long,
+        availableDiskBytes: Long = Long.MAX_VALUE,
+        imageRefMapper: (String) -> String
+    ): Pair<Long, String> {
+        val maxAllowedDisk = if (availableDiskBytes == Long.MAX_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            (availableDiskBytes - ZipBackupManager.STORAGE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
+        }
+        if (maxAllowedDisk == 0L && availableDiskBytes != Long.MAX_VALUE) {
+            throw IllegalStateException("فضای ذخیره‌سازی دستگاه برای تهیه فایل پشتیبان کافی نیست.")
+        }
+
+        var bytesWritten = 0L
+        var digestHex = ""
+        var opsCounter = 0
+
+        suspend fun tickCancel() {
+            opsCounter++
+            if (opsCounter % CANCEL_CHECK_INTERVAL == 0) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+
+        fun copyPrimitiveOrNested(reader: JsonReader, writer: JsonWriter) {
+            when (reader.peek()) {
+                JsonToken.BEGIN_OBJECT -> {
+                    reader.beginObject()
+                    writer.beginObject()
+                    while (reader.hasNext()) {
+                        writer.name(reader.nextName())
+                        copyPrimitiveOrNested(reader, writer)
+                    }
+                    reader.endObject()
+                    writer.endObject()
+                }
+                JsonToken.BEGIN_ARRAY -> {
+                    reader.beginArray()
+                    writer.beginArray()
+                    while (reader.hasNext()) {
+                        copyPrimitiveOrNested(reader, writer)
+                    }
+                    reader.endArray()
+                    writer.endArray()
+                }
+                JsonToken.STRING -> writer.value(reader.nextString())
+                JsonToken.NUMBER -> {
+                    val raw = reader.nextString()
+                    if (raw.indexOf('.') < 0 && raw.indexOf('e') < 0 && raw.indexOf('E') < 0) {
+                        val longVal = raw.toLongOrNull()
+                        if (longVal != null) writer.value(longVal) else writer.value(BigDecimal(raw))
+                    } else {
+                        writer.value(BigDecimal(raw))
+                    }
+                }
+                JsonToken.BOOLEAN -> writer.value(reader.nextBoolean())
+                JsonToken.NULL -> {
+                    reader.nextNull()
+                    writer.nullValue()
+                }
+                else -> reader.skipValue()
+            }
+        }
+
+        FileInputStream(sourceFile).use { fis ->
+            BufferedInputStream(fis, WRITE_BUFFER_BYTES).use { bis ->
+                InputStreamReader(bis, StandardCharsets.UTF_8).use { isr ->
+                    JsonReader(isr).use { reader ->
+                        reader.isLenient = false
+                        FileOutputStream(targetFile).use { fos ->
+                            BufferedOutputStream(fos, WRITE_BUFFER_BYTES).use { bos ->
+                                val counting = BoundedCountingDigestOutputStream(
+                                    delegate = bos,
+                                    maxBytes = maxJsonBytes,
+                                    maxAllowedDiskBytes = maxAllowedDisk
+                                )
+                                OutputStreamWriter(counting, StandardCharsets.UTF_8).use { osw ->
+                                    JsonWriter(osw).use { writer ->
+                                        writer.setIndent("")
+                                        reader.beginObject()
+                                        writer.beginObject()
+                                        while (reader.hasNext()) {
+                                            val section = reader.nextName()
+                                            writer.name(section)
+                                            when (section) {
+                                                "inventory", "invoices", "customerCredits" -> {
+                                                    if (reader.peek() == JsonToken.NULL) {
+                                                        reader.nextNull()
+                                                        writer.nullValue()
+                                                    } else {
+                                                        reader.beginArray()
+                                                        writer.beginArray()
+                                                        while (reader.hasNext()) {
+                                                            tickCancel()
+                                                            reader.beginObject()
+                                                            writer.beginObject()
+                                                            while (reader.hasNext()) {
+                                                                val field = reader.nextName()
+                                                                writer.name(field)
+                                                                if (section == "inventory" && field == "imageUri" && reader.peek() == JsonToken.STRING) {
+                                                                    val raw = reader.nextString()
+                                                                    writer.value(if (raw.isBlank()) raw else imageRefMapper(raw))
+                                                                } else if ((section == "invoices" || section == "customerCredits") &&
+                                                                    (field == "itemsJson" || field == "returnedItemsJson") &&
+                                                                    reader.peek() == JsonToken.STRING
+                                                                ) {
+                                                                    val raw = reader.nextString()
+                                                                    writer.value(ProductImageStorage.rewriteGoldItemsJsonImageRefs(raw, imageRefMapper))
+                                                                } else {
+                                                                    copyPrimitiveOrNested(reader, writer)
+                                                                }
+                                                            }
+                                                            reader.endObject()
+                                                            writer.endObject()
+                                                        }
+                                                        reader.endArray()
+                                                        writer.endArray()
+                                                    }
+                                                }
+                                                else -> copyPrimitiveOrNested(reader, writer)
+                                            }
+                                        }
+                                        reader.endObject()
+                                        writer.endObject()
+                                    }
+                                }
+                                bytesWritten = counting.bytesWritten
+                                digestHex = counting.digestHex()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return bytesWritten to digestHex
     }
 
     /**

@@ -136,6 +136,31 @@ object ZipBackupManager {
         val totalZipBytes: Long
     )
 
+    data class ExportTimingMetrics(
+        val mutexWaitMs: Long,
+        val mutexHoldMs: Long,
+        val roomTxMs: Long,
+        val collectImageRefsMs: Long,
+        val writeJsonMs: Long,
+        val validateImagesMs: Long,
+        val crcShaImagesMs: Long,
+        val zipPackageMs: Long,
+        val totalExportMs: Long,
+        val referencedRefsCount: Int,
+        val uniqueImagesCount: Int
+    )
+
+    internal data class JsonSnapshotResult(
+        val tempBackupJsonFile: File,
+        val writeResult: BackupJsonStreamWriter.StreamingWriteResult,
+        val availableBeforeJson: Long,
+        val writeJsonMs: Long
+    ) {
+        fun cleanupTempFile() {
+            runCatching { tempBackupJsonFile.delete() }
+        }
+    }
+
     internal data class PreparedExportBundle(
         val tempBackupJsonFile: File,
         val manifest: BackupManifest,
@@ -204,6 +229,8 @@ object ZipBackupManager {
             override val archiveSizeBytes: Long,
             val stagingDir: File? = null,
             override val stagedBackupJsonFile: File? = null,
+            val backupJsonSize: Long = 0L,
+            val backupJsonSha256: String = "",
             private val preloadedPayload: DataBackupManager.BackupPayload? = null
         ) : InspectedBackup() {
             private val lazyPayload: DataBackupManager.BackupPayload by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -324,25 +351,139 @@ object ZipBackupManager {
     }
 
     /**
-     * فاز اول Export جریانی (قابل اجرا داخل Snapshot سازگار دیتابیس):
-     * - بررسی، هش‌گیری و deduplicate کردن تصاویر یکتا
-     * - نگارش کاملاً جریانی `backup.json` روی فایل موقت دیسک با `JsonWriter` و محاسبه هم‌زمان SHA-256 و اندازه دقیق
-     * - بازنویسی مسیر تصاویر در لحظه بدون کلون لیست‌ها
-     * - اعمال سقف‌های متقارن بازیابی (MAX_JSON_ENTRY_BYTES، MAX_MANIFEST_ENTRY_BYTES، MAX_TOTAL_RECORDS، MAX_ZIP_ENTRIES، فضای دیسک)
+     * بررسی جریانی دقیق اندازه و امضای SHA-256 یک فایل روی دیسک بدون بارگذاری در حافظه (O(1) RAM).
      */
-    internal suspend fun prepareStreamingExportBundle(
-        context: Context,
+    internal fun verifyFileSizeAndSha256Streaming(
+        file: File,
+        expectedSize: Long,
+        expectedSha256: String,
+        entryLabel: String = "backup.json"
+    ) {
+        if (!file.exists() || !file.isFile) {
+            throw IllegalArgumentException(
+                "فایل موقت $entryLabel پیش از تکمیل عملیات یافت نشد؛ لطفاً فایل پشتیبان را دوباره انتخاب کنید."
+            )
+        }
+        val cleanExpectedSha = expectedSha256.trim().lowercase()
+        if (expectedSize <= 0L || cleanExpectedSha.length != 64) {
+            throw IllegalArgumentException(
+                "مشخصات امنیتی (اندازه یا امضای SHA-256) فایل $entryLabel نامعتبر است."
+            )
+        }
+        if (file.length() != expectedSize) {
+            throw IllegalArgumentException(
+                "اندازه فایل موقت $entryLabel با مشخصات تاییدشده همخوانی ندارد؛ احتمال تغییر یا خرابی فایل وجود دارد."
+            )
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(STREAM_BUFFER_SIZE)
+        var actualRead = 0L
+        FileInputStream(file).use { fis ->
+            BufferedInputStream(fis, STREAM_BUFFER_SIZE).use { bis ->
+                while (true) {
+                    val n = bis.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                    actualRead += n
+                }
+            }
+        }
+        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+        if (actualRead != expectedSize || actualSha != cleanExpectedSha) {
+            throw IllegalArgumentException(
+                "یکپارچگی و امضای SHA-256 فایل موقت $entryLabel همخوانی ندارد یا فایل پس از بررسی تغییر کرده است."
+            )
+        }
+    }
+
+    /**
+     * فاز اول-الف Export جریانی (اجرا درون Snapshot سازگار دیتابیس و `financialMutex`):
+     * - نگارش کاملاً جریانی `backup.json` روی فایل موقت دیسک با `JsonWriter` و محاسبه هم‌زمان SHA-256 و اندازه دقیق
+     * - نرمال‌سازی مسیر تصاویر در لحظه بدون نگه داشتن لیست‌های سنگین و بدون قفل کردن دیتابیس برای هش تصاویر
+     */
+    internal suspend fun writeJsonSnapshotPhase(
         source: BackupJsonStreamWriter.StreamingBackupSource,
+        workDir: File,
+        onProgress: (BackupProgress) -> Unit
+    ): JsonSnapshotResult {
+        if (!workDir.exists()) workDir.mkdirs()
+        val tempBackupJsonFile = File(workDir, "export_backup_${UUID.randomUUID()}.json.tmp")
+        val t0Ns = System.nanoTime()
+        try {
+            currentCoroutineContext().ensureActive()
+            val availableBeforeJson = getAvailableStorageBytes(workDir)
+            if (availableBeforeJson != Long.MAX_VALUE && availableBeforeJson < STORAGE_SAFETY_MARGIN_BYTES) {
+                throw IllegalStateException(
+                    "فضای ذخیره‌سازی دستگاه برای تهیه فایل پشتیبان کافی نیست. فضای آزاد: ${formatBytesPersian(availableBeforeJson)}"
+                )
+            }
+            onProgress(BackupProgress("تولید جریانی پرونده داده‌های مالی و انبار...", 10))
+            val maxJsonBytes = effectiveMaxJsonEntryBytes()
+            val maxTotalRecords = effectiveMaxTotalRecords()
+
+            val writeResult = BackupJsonStreamWriter.writeBackupJsonToFileStreaming(
+                source = source,
+                targetFile = tempBackupJsonFile,
+                maxJsonBytes = maxJsonBytes,
+                maxTotalRecords = maxTotalRecords,
+                availableDiskBytes = availableBeforeJson,
+                imageRefMapper = { rawUri ->
+                    ProductImageStorage.normalizeToCanonicalRef(rawUri) ?: ""
+                },
+                onRecordsProgress = { written, total ->
+                    if (total > 0) {
+                        val pct = 10 + ((written.toLong() * 20L) / total.toLong()).toInt().coerceIn(0, 20)
+                        onProgress(BackupProgress("نوشتن جریانی داده‌های مالی ($written از $total)...", pct, written, total))
+                    }
+                }
+            )
+            if (writeResult.bytesWritten > maxJsonBytes) {
+                throw IllegalStateException(
+                    "حجم فایل داده‌های مالی (backup.json) از سقف مجاز بازیابی (${formatBytesPersian(maxJsonBytes)}) بیشتر است."
+                )
+            }
+            val writeJsonMs = (System.nanoTime() - t0Ns) / 1_000_000L
+            return JsonSnapshotResult(
+                tempBackupJsonFile = tempBackupJsonFile,
+                writeResult = writeResult,
+                availableBeforeJson = availableBeforeJson,
+                writeJsonMs = writeJsonMs
+            )
+        } catch (e: CancellationException) {
+            runCatching { tempBackupJsonFile.delete() }
+            throw e
+        } catch (e: Exception) {
+            runCatching { tempBackupJsonFile.delete() }
+            throw e
+        }
+    }
+
+    /**
+     * فاز اول-ب Export جریانی (قابل اجرا کاملاً خارج از `financialMutex` و تراکنش Room با حفاظت `pinImagesForBackup`):
+     * - بررسی سلامت، Decode کنترل‌شده و هش‌گیری CRC32/SHA-256 تصاویر
+     * - حذف تکرار تصاویر هم‌محتوا (Content-Addressed Deduplication)
+     * - در صورت نیاز (تصویر مفقود در حالت allowIncompleteBackup یا مسیر قدیمی)، بازنویسی جریانی ارجاعات روی دیسک با O(1) RAM
+     * - اعمال سقف‌های متقارن بازیابی
+     */
+    internal suspend fun finalizeExportBundleWithImagesPhase(
+        context: Context,
+        snapshot: JsonSnapshotResult,
         referencedRefs: Set<String>,
         workDir: File,
         allowIncompleteBackup: Boolean,
-        onProgress: (BackupProgress) -> Unit
+        onProgress: (BackupProgress) -> Unit,
+        onImageStageMetrics: ((validateImagesMs: Long, crcShaImagesMs: Long, uniqueImagesCount: Int, rewriteJsonMs: Long) -> Unit)? = null
     ): PreparedExportBundle {
-        if (!workDir.exists()) workDir.mkdirs()
-        val tempBackupJsonFile = File(workDir, "export_backup_${UUID.randomUUID()}.json.tmp")
+        var activeJsonFile = snapshot.tempBackupJsonFile
+        var activeJsonSize = snapshot.writeResult.bytesWritten
+        var activeJsonSha256 = snapshot.writeResult.sha256Hex
+        var validateImagesNs = 0L
+        var crcShaImagesNs = 0L
+        var rewriteJsonMs = 0L
+
         try {
             currentCoroutineContext().ensureActive()
-            onProgress(BackupProgress("بررسی فضای ذخیره‌سازی و تصاویر کالاها...", 5, 0, referencedRefs.size))
+            onProgress(BackupProgress("بررسی سلامت و امضای تصاویر کالاها...", 30, 0, referencedRefs.size))
 
             val refToCanonicalEntryPath = HashMap<String, String>()
             val uniqueImagesBySha = LinkedHashMap<String, Pair<File, ManifestImageEntry>>()
@@ -352,22 +493,29 @@ object ZipBackupManager {
             val refList = referencedRefs.toList()
             for ((idx, ref) in refList.withIndex()) {
                 currentCoroutineContext().ensureActive()
+                val tValStart = System.nanoTime()
                 val file = ProductImageStorage.resolveOriginalFile(context, ref)
                 if (file == null || !file.exists() || !file.isFile || file.length() <= 0L) {
+                    validateImagesNs += (System.nanoTime() - tValStart)
                     missingRefs.add(ref)
                     continue
                 }
                 if (file.length() > MAX_SINGLE_IMAGE_BYTES) {
+                    validateImagesNs += (System.nanoTime() - tValStart)
                     throw IllegalStateException(
                         "حجم تصویر «${file.name}» (${formatBytesPersian(file.length())}) از سقف مجاز بازیابی (${formatBytesPersian(MAX_SINGLE_IMAGE_BYTES)}) بیشتر است."
                     )
                 }
                 val validation = ProductImageStorage.validateImageFile(file)
+                validateImagesNs += (System.nanoTime() - tValStart)
                 if (!validation.isValid) {
                     missingRefs.add(ref)
                     continue
                 }
+
+                val tHashStart = System.nanoTime()
                 val (size, crc32, sha256) = ProductImageStorage.computeCrc32AndSha256(file)
+                crcShaImagesNs += (System.nanoTime() - tHashStart)
                 if (size > MAX_SINGLE_IMAGE_BYTES) {
                     throw IllegalStateException(
                         "حجم تصویر «${file.name}» از سقف مجاز بازیابی بیشتر است."
@@ -388,7 +536,7 @@ object ZipBackupManager {
                     totalImagesBytes += size
                 }
                 if (refList.isNotEmpty() && (idx % 25 == 0 || idx == refList.lastIndex)) {
-                    val pct = 5 + ((idx + 1) * 20 / refList.size)
+                    val pct = 30 + ((idx + 1) * 20 / refList.size)
                     onProgress(BackupProgress("محاسبه صحت تصاویر (${idx + 1}/${refList.size})...", pct, idx + 1, refList.size))
                 }
             }
@@ -408,53 +556,49 @@ object ZipBackupManager {
                 )
             }
 
-            val availableBeforeJson = getAvailableStorageBytes(workDir)
-            if (availableBeforeJson != Long.MAX_VALUE &&
-                availableBeforeJson < totalImagesBytes + STORAGE_SAFETY_MARGIN_BYTES
-            ) {
-                throw IllegalStateException(
-                    "فضای ذخیره‌سازی دستگاه برای تهیه فایل پشتیبان کافی نیست. فضای آزاد: ${formatBytesPersian(availableBeforeJson)}"
-                )
-            }
-
-            currentCoroutineContext().ensureActive()
-            onProgress(BackupProgress("تولید جریانی پرونده داده‌های مالی و انبار...", 28))
-
             val maxJsonBytes = effectiveMaxJsonEntryBytes()
-            val maxTotalRecords = effectiveMaxTotalRecords()
-            val diskAllowanceForJson = if (availableBeforeJson == Long.MAX_VALUE) {
-                Long.MAX_VALUE
-            } else {
-                (availableBeforeJson - totalImagesBytes).coerceAtLeast(0L)
-            }
-
-            val writeResult = BackupJsonStreamWriter.writeBackupJsonToFileStreaming(
-                source = source,
-                targetFile = tempBackupJsonFile,
-                maxJsonBytes = maxJsonBytes,
-                maxTotalRecords = maxTotalRecords,
-                availableDiskBytes = diskAllowanceForJson,
-                imageRefMapper = { rawUri ->
-                    val normalized = ProductImageStorage.normalizeToCanonicalRef(rawUri)
-                    if (normalized == null) "" else refToCanonicalEntryPath[normalized] ?: ""
-                },
-                onRecordsProgress = { written, total ->
-                    if (total > 0) {
-                        val pct = 28 + ((written.toLong() * 20L) / total.toLong()).toInt().coerceIn(0, 20)
-                        onProgress(BackupProgress("نوشتن جریانی داده‌های مالی ($written از $total)...", pct, written, total))
+            val needsRewrite = referencedRefs.any { ref -> refToCanonicalEntryPath[ref] != ref }
+            if (needsRewrite) {
+                val tRewriteStart = System.nanoTime()
+                val rewrittenTempFile = File(workDir, "export_backup_rewritten_${UUID.randomUUID()}.json.tmp")
+                try {
+                    val availRewrite = getAvailableStorageBytes(workDir)
+                    val diskAllowanceForRewrite = if (availRewrite == Long.MAX_VALUE) {
+                        Long.MAX_VALUE
+                    } else {
+                        (availRewrite - totalImagesBytes).coerceAtLeast(0L)
                     }
+                    val (newBytes, newSha) = BackupJsonStreamWriter.rewriteImageRefsStreaming(
+                        sourceFile = activeJsonFile,
+                        targetFile = rewrittenTempFile,
+                        maxJsonBytes = maxJsonBytes,
+                        availableDiskBytes = diskAllowanceForRewrite,
+                        imageRefMapper = { rawUri ->
+                            val normalized = ProductImageStorage.normalizeToCanonicalRef(rawUri)
+                            if (normalized == null) "" else refToCanonicalEntryPath[normalized] ?: ""
+                        }
+                    )
+                    val oldFile = activeJsonFile
+                    activeJsonFile = rewrittenTempFile
+                    activeJsonSize = newBytes
+                    activeJsonSha256 = newSha
+                    runCatching { oldFile.delete() }
+                } catch (e: Exception) {
+                    runCatching { rewrittenTempFile.delete() }
+                    throw e
                 }
-            )
+                rewriteJsonMs = (System.nanoTime() - tRewriteStart) / 1_000_000L
+            }
 
             val manifestImages = uniqueImagesBySha.values.map { it.second }
             val manifest = BackupManifest(
                 format = FORMAT_IDENTIFIER,
                 formatVersion = CURRENT_FORMAT_VERSION,
-                backupJsonVersion = writeResult.version,
-                createdAtShamsi = writeResult.createdAtShamsi,
-                timestamp = writeResult.timestamp,
-                backupJsonSize = writeResult.bytesWritten,
-                backupJsonSha256 = writeResult.sha256Hex,
+                backupJsonVersion = snapshot.writeResult.version,
+                createdAtShamsi = snapshot.writeResult.createdAtShamsi,
+                timestamp = snapshot.writeResult.timestamp,
+                backupJsonSize = activeJsonSize,
+                backupJsonSha256 = activeJsonSha256,
                 images = manifestImages,
                 missingImagesCount = missingLocalCount,
                 missingImages = missingRefs.toList()
@@ -462,7 +606,7 @@ object ZipBackupManager {
             val manifestJsonBytes = serializeManifest(manifest).toByteArray(StandardCharsets.UTF_8)
 
             // بررسی پیشگیرانه و متقارن سقف‌های بازیابی تا بکاپ ساخته‌شده هرگز در زمان Restore رد نشود
-            if (writeResult.bytesWritten > maxJsonBytes) {
+            if (activeJsonSize > maxJsonBytes) {
                 throw IllegalStateException(
                     "حجم فایل داده‌های مالی (backup.json) از سقف مجاز بازیابی (${formatBytesPersian(maxJsonBytes)}) بیشتر است."
                 )
@@ -473,14 +617,14 @@ object ZipBackupManager {
                 )
             }
             val totalUncompressedBackupBytes =
-                writeResult.bytesWritten + manifestJsonBytes.size.toLong() + totalImagesBytes
+                activeJsonSize + manifestJsonBytes.size.toLong() + totalImagesBytes
             if (totalUncompressedBackupBytes > MAX_TOTAL_EXTRACTED_BYTES) {
                 throw IllegalStateException(
                     "حجم کل داده‌ها و تصاویر پشتیبان (${formatBytesPersian(totalUncompressedBackupBytes)}) از سقف مجاز بازیابی (${formatBytesPersian(MAX_TOTAL_EXTRACTED_BYTES)}) بیشتر است."
                 )
             }
 
-            val requiredBytesForZip = totalImagesBytes + writeResult.bytesWritten + STORAGE_SAFETY_MARGIN_BYTES
+            val requiredBytesForZip = totalImagesBytes + activeJsonSize + STORAGE_SAFETY_MARGIN_BYTES
             val availableForZip = getAvailableStorageBytes(workDir)
             if (availableForZip != Long.MAX_VALUE && availableForZip < requiredBytesForZip) {
                 throw IllegalStateException(
@@ -488,8 +632,15 @@ object ZipBackupManager {
                 )
             }
 
+            onImageStageMetrics?.invoke(
+                validateImagesNs / 1_000_000L,
+                crcShaImagesNs / 1_000_000L,
+                uniqueImagesBySha.size,
+                rewriteJsonMs
+            )
+
             return PreparedExportBundle(
-                tempBackupJsonFile = tempBackupJsonFile,
+                tempBackupJsonFile = activeJsonFile,
                 manifest = manifest,
                 manifestJsonBytes = manifestJsonBytes,
                 uniqueImagesBySha = uniqueImagesBySha,
@@ -497,12 +648,40 @@ object ZipBackupManager {
                 totalImagesBytes = totalImagesBytes
             )
         } catch (e: CancellationException) {
-            runCatching { tempBackupJsonFile.delete() }
+            runCatching { activeJsonFile.delete() }
+            runCatching { snapshot.cleanupTempFile() }
             throw e
         } catch (e: Exception) {
-            runCatching { tempBackupJsonFile.delete() }
+            runCatching { activeJsonFile.delete() }
+            runCatching { snapshot.cleanupTempFile() }
             throw e
         }
+    }
+
+    /**
+     * مسیر ترکیبی Export جریانی برای تماس‌گیرنده‌های غیر ViewModel (مانند متد مستقیم ZipBackupManager.exportZipBackupToFile).
+     */
+    internal suspend fun prepareStreamingExportBundle(
+        context: Context,
+        source: BackupJsonStreamWriter.StreamingBackupSource,
+        referencedRefs: Set<String>,
+        workDir: File,
+        allowIncompleteBackup: Boolean,
+        onProgress: (BackupProgress) -> Unit
+    ): PreparedExportBundle {
+        val snapshot = writeJsonSnapshotPhase(
+            source = source,
+            workDir = workDir,
+            onProgress = onProgress
+        )
+        return finalizeExportBundleWithImagesPhase(
+            context = context,
+            snapshot = snapshot,
+            referencedRefs = referencedRefs,
+            workDir = workDir,
+            allowIncompleteBackup = allowIncompleteBackup,
+            onProgress = onProgress
+        )
     }
 
     /**
@@ -512,11 +691,13 @@ object ZipBackupManager {
     internal suspend fun packagePreparedBundleToZip(
         bundle: PreparedExportBundle,
         finalFile: File,
-        onProgress: (BackupProgress) -> Unit
+        onProgress: (BackupProgress) -> Unit,
+        onZipPackageMetrics: ((zipPackageMs: Long) -> Unit)? = null
     ): ExportResult {
         val backupDir = finalFile.parentFile ?: throw IllegalStateException("مسیر پوشه فایل پشتیبان نامعتبر است.")
         if (!backupDir.exists()) backupDir.mkdirs()
         val tempZipFile = File(backupDir, "${finalFile.name}.${System.nanoTime()}.tmp")
+        val tZipStartNs = System.nanoTime()
 
         try {
             currentCoroutineContext().ensureActive()
@@ -622,6 +803,8 @@ object ZipBackupManager {
                 preserveExistingIfValid = false
             )
 
+            val zipPackageMs = (System.nanoTime() - tZipStartNs) / 1_000_000L
+            onZipPackageMetrics?.invoke(zipPackageMs)
             onProgress(BackupProgress("فایل پشتیبان جامع آماده شد.", 100, bundle.uniqueImagesBySha.size, bundle.uniqueImagesBySha.size))
             return ExportResult(
                 zipFile = finalFile,
@@ -1102,6 +1285,7 @@ object ZipBackupManager {
             val stagedJsonFile = File(stagingDir, ENTRY_BACKUP_JSON)
             onProgress(BackupProgress("آماده‌سازی جریانی فایل پشتیبان JSON قدیمی...", 20))
             val buf = ByteArray(STREAM_BUFFER_SIZE)
+            val digest = MessageDigest.getInstance("SHA-256")
             var copied = 0L
             var chunkCounter = 0
             FileInputStream(sourceFile).use { fis ->
@@ -1116,11 +1300,13 @@ object ZipBackupManager {
                         if (copied > maxJsonBytes) {
                             throw SecurityException("حجم فایل JSON از سقف مجاز فراتر رفته است.")
                         }
+                        digest.update(buf, 0, n)
                         fos.write(buf, 0, n)
                     }
                     fos.flush()
                 }
             }
+            val legacyJsonSha256 = digest.digest().joinToString("") { "%02x".format(it) }
 
             onProgress(BackupProgress("اعتبارسنجی جریانی فایل پشتیبان JSON قدیمی...", 55))
             val summary = BackupJsonStreamReader.inspectAndValidateFile(
@@ -1145,7 +1331,9 @@ object ZipBackupManager {
                     missingLocalImagesCount = missingLocal,
                     archiveSizeBytes = sourceFile.length(),
                     stagingDir = stagingDir,
-                    stagedBackupJsonFile = stagedJsonFile
+                    stagedBackupJsonFile = stagedJsonFile,
+                    backupJsonSize = copied,
+                    backupJsonSha256 = legacyJsonSha256
                 )
             )
         } catch (e: CancellationException) {

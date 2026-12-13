@@ -102,6 +102,8 @@ internal object StreamingBackupRestoreEngine {
         payloadFallback: DataBackupManager.BackupPayload?,
         expectedTotalRecords: Int,
         restoreCoroutineJob: Job?,
+        expectedJsonSize: Long? = null,
+        expectedJsonSha256: String? = null,
         onJustBeforeCommit: (suspend () -> Unit)? = null,
         onProgress: (ZipBackupManager.BackupProgress) -> Unit = {}
     ): CommitSummary {
@@ -830,6 +832,8 @@ internal object StreamingBackupRestoreEngine {
                     jsonFile = stagedBackupJsonFile,
                     batchSize = RESTORE_BATCH_SIZE,
                     normalizeImageRefs = true,
+                    expectedSize = expectedJsonSize,
+                    expectedSha256 = expectedJsonSha256,
                     canConsumeSection = { sec ->
                         when (sec) {
                             "customers", "inventory", "cheques", "priceAlerts" -> true
@@ -866,6 +870,8 @@ internal object StreamingBackupRestoreEngine {
                                     jsonFile = stagedBackupJsonFile,
                                     sectionName = "customers",
                                     batchSize = RESTORE_BATCH_SIZE,
+                                    expectedSize = expectedJsonSize,
+                                    expectedSha256 = expectedJsonSha256,
                                     itemReader = { BackupJsonStreamReader.readCustomer(it) },
                                     onBatch = { handleCustomersBatch(it) }
                                 )
@@ -876,6 +882,8 @@ internal object StreamingBackupRestoreEngine {
                                     jsonFile = stagedBackupJsonFile,
                                     sectionName = "inventory",
                                     batchSize = RESTORE_BATCH_SIZE,
+                                    expectedSize = expectedJsonSize,
+                                    expectedSha256 = expectedJsonSha256,
                                     itemReader = { BackupJsonStreamReader.readInventoryItem(it, normalizeImageRefs = true) },
                                     filter = { it.barcode.isNotBlank() },
                                     onBatch = { handleInventoryBatch(it) }
@@ -887,6 +895,8 @@ internal object StreamingBackupRestoreEngine {
                                     jsonFile = stagedBackupJsonFile,
                                     sectionName = "invoices",
                                     batchSize = RESTORE_BATCH_SIZE,
+                                    expectedSize = expectedJsonSize,
+                                    expectedSha256 = expectedJsonSha256,
                                     itemReader = { BackupJsonStreamReader.readInvoice(it, normalizeImageRefs = true) },
                                     onBatch = { handleInvoicesBatch(it) }
                                 )
@@ -897,6 +907,8 @@ internal object StreamingBackupRestoreEngine {
                                     jsonFile = stagedBackupJsonFile,
                                     sectionName = "customerCredits",
                                     batchSize = RESTORE_BATCH_SIZE,
+                                    expectedSize = expectedJsonSize,
+                                    expectedSha256 = expectedJsonSha256,
                                     itemReader = { BackupJsonStreamReader.readCustomerCredit(it, normalizeImageRefs = true) },
                                     onBatch = { handleCreditsBatch(it) }
                                 )
@@ -907,6 +919,8 @@ internal object StreamingBackupRestoreEngine {
                                     jsonFile = stagedBackupJsonFile,
                                     sectionName = "meltBatches",
                                     batchSize = RESTORE_BATCH_SIZE,
+                                    expectedSize = expectedJsonSize,
+                                    expectedSha256 = expectedJsonSha256,
                                     itemReader = { BackupJsonStreamReader.readMeltBatch(it) },
                                     onBatch = { handleMeltBatchesBatch(it) }
                                 )
@@ -917,6 +931,8 @@ internal object StreamingBackupRestoreEngine {
                                     jsonFile = stagedBackupJsonFile,
                                     sectionName = "cheques",
                                     batchSize = RESTORE_BATCH_SIZE,
+                                    expectedSize = expectedJsonSize,
+                                    expectedSha256 = expectedJsonSha256,
                                     itemReader = { BackupJsonStreamReader.readCheque(it) },
                                     onBatch = { handleChequesBatch(it) }
                                 )
@@ -927,6 +943,8 @@ internal object StreamingBackupRestoreEngine {
                                     jsonFile = stagedBackupJsonFile,
                                     sectionName = "priceAlerts",
                                     batchSize = RESTORE_BATCH_SIZE,
+                                    expectedSize = expectedJsonSize,
+                                    expectedSha256 = expectedJsonSha256,
                                     itemReader = { BackupJsonStreamReader.readPriceAlert(it) },
                                     onBatch = { handleAlertsBatch(it) }
                                 )

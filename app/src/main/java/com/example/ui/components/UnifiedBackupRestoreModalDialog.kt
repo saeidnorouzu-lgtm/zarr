@@ -266,10 +266,24 @@ fun UnifiedBackupRestoreModalDialog(
                     val outcome = restoreOutcome
                     if (outcome != null) {
                         val (success, msg) = outcome
-                        statusMessage = msg
                         if (success) {
+                            statusMessage = msg
+                            parseError = null
                             inspectedBackup = null
                             selectedBackupUri = null
+                        } else {
+                            statusMessage = null
+                            parseError = msg
+                            val isIntegrityOrMissingError =
+                                msg.contains("SHA-256") ||
+                                    msg.contains("دستکاری") ||
+                                    msg.contains("همخوانی ندارد") ||
+                                    msg.contains("حذف شده") ||
+                                    msg.contains("نامعتبر است")
+                            if (selectedBackupUri == null || isIntegrityOrMissingError) {
+                                inspectedBackup = null
+                                selectedBackupUri = null
+                            }
                         }
                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                         isProcessing = false

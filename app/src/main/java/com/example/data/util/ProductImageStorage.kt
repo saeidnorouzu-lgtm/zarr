@@ -383,6 +383,9 @@ object ProductImageStorage {
         val canonicalRef = "$IMAGES_DIR_NAME/$fileName"
 
         synchronized(fileMutationLock) {
+            if (!stagedFile.exists() || !stagedFile.isFile || stagedFile.length() <= 0L) {
+                throw IllegalArgumentException("فایل تصویر موقت «${stagedFile.name}» در دسترس نیست یا خالی است.")
+            }
             val dir = getImagesDir(context)
             val destFile = File(dir, fileName)
             if (!isFileStrictlyInsideDir(dir, destFile)) {
@@ -395,17 +398,36 @@ object ProductImageStorage {
                 computeSha256(destFile) == cleanSha
 
             if (alreadyValid) {
+                val stagedSha = computeSha256(stagedFile)
+                if (!stagedSha.equals(cleanSha, ignoreCase = true)) {
+                    throw IllegalArgumentException(
+                        "امضای SHA-256 فایل تصویر موقت «${stagedFile.name}» با مشخصات تاییدشده همخوانی ندارد؛ احتمال دستکاری وجود دارد."
+                    )
+                }
                 return Pair(canonicalRef, false)
             }
 
             val tmp = File(dir, "$fileName.${System.nanoTime()}.tmp")
             try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(16 * 1024)
                 FileInputStream(stagedFile).use { input ->
                     FileOutputStream(tmp).use { output ->
-                        input.copyTo(output, bufferSize = 16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            digest.update(buf, 0, n)
+                            output.write(buf, 0, n)
+                        }
                         output.flush()
                         runCatching { output.fd.sync() }
                     }
+                }
+                val copiedSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!copiedSha.equals(cleanSha, ignoreCase = true)) {
+                    throw IllegalArgumentException(
+                        "امضای SHA-256 فایل تصویر موقت «${stagedFile.name}» با مشخصات تاییدشده همخوانی ندارد؛ احتمال دستکاری وجود دارد."
+                    )
                 }
                 atomicMoveToDestination(
                     tempFile = tmp,

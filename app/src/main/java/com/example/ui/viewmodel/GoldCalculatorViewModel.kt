@@ -6705,10 +6705,17 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    @androidx.annotation.VisibleForTesting
+    internal var onExportTimingForTest: ((com.example.data.backup.ZipBackupManager.ExportTimingMetrics) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var onExportPhase2EnteredForTest: (() -> Unit)? = null
+
     /**
-     * تهیه فایل پشتیبان جامع ZIP به‌صورت کاملاً جریانی (Streaming + Paged DB Snapshot) با قفل تصاویر تا پایان عملیات.
-     * - درون تراکنش خواندنی دیتابیس، جداول فقط در صفحات ۵۰۰تایی خوانده و مستقیم به فایل موقت `backup.json` نوشته می‌شوند.
-     * - پس از اتمام Snapshot و قفل تصاویر، قفل دیتابیس آزاد و فشرده‌سازی ZIP به‌صورت جریانی انجام می‌شود.
+     * تهیه فایل پشتیبان جامع ZIP به‌صورت کاملاً جریانی (Streaming + Paged DB Snapshot) با حداقل زمان قفل `financialMutex`:
+     * - فقط شمارش رکوردها، جمع‌آوری ارجاعات تصاویر، پین‌کردن و نگارش جریانی `backup.json` درون قفل تراکنشی دیتابیس انجام می‌شوند.
+     * - بلافاصله پس از پایان Snapshot، قفل `financialMutex` و تراکنش SQLite آزاد می‌شوند تا عملیات مالی کاربر مسدود نماند.
+     * - اعتبارسنجی تصاویر، هش‌گیری CRC32/SHA-256، حذف تکرار محتوا و بسته‌بندی ZIP کاملاً خارج از قفل و زیر حفاظت `pinImagesForBackup` اجرا می‌شوند.
      */
     suspend fun exportZipBackupToFile(
         outputFile: java.io.File? = null,
@@ -6720,10 +6727,28 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         val finalFile = com.example.data.backup.ZipBackupManager.resolveDefaultBackupFile(app, outputFile)
         val workDir = finalFile.parentFile ?: java.io.File(app.cacheDir, "backups").apply { if (!exists()) mkdirs() }
         val storeSettings = buildCurrentStoreBackupSettings()
+
+        val totalStartNs = System.nanoTime()
+        var mutexWaitMs = 0L
+        var mutexHoldMs = 0L
+        var roomTxMs = 0L
+        var collectImageRefsMs = 0L
+        var writeJsonMs = 0L
+        var validateImagesMs = 0L
+        var crcShaImagesMs = 0L
+        var zipPackageMs = 0L
+        var referencedRefs: Set<String> = emptySet()
+        var uniqueImagesCount = 0
+
+        var snapshot: com.example.data.backup.ZipBackupManager.JsonSnapshotResult? = null
         var preparedBundle: com.example.data.backup.ZipBackupManager.PreparedExportBundle? = null
         try {
-            preparedBundle = financialMutex.withLock {
-                db.withTransaction {
+            val tBeforeLockNs = System.nanoTime()
+            val lockedResult = financialMutex.withLock {
+                val tLockAcquiredNs = System.nanoTime()
+                mutexWaitMs = (tLockAcquiredNs - tBeforeLockNs) / 1_000_000L
+                val tTxStartNs = System.nanoTime()
+                val txOut = db.withTransaction {
                     val customersCount = customerDao.getCustomersCount()
                     val invoicesCount = salesInvoiceDao.getInvoicesCount()
                     val inventoryCount = inventoryDao.getInventoryCount()
@@ -6732,9 +6757,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     val chequesCount = chequeDao.getChequesCount()
                     val priceAlertsCount = priceAlertDao.getAlertsCount()
 
-                    val referencedRefs = com.example.data.util.ProductImageStorage.collectAllReferencedImageRefsFromDb(db)
+                    val tCollectStartNs = System.nanoTime()
+                    val refs = com.example.data.util.ProductImageStorage.collectAllReferencedImageRefsFromDb(db)
+                    collectImageRefsMs = (System.nanoTime() - tCollectStartNs) / 1_000_000L
                     // قفل کردن تمام تصاویر ارجاع‌شده پیش از آزادسازی تراکنش و قفل دیتابیس
-                    com.example.data.util.ProductImageStorage.pinImagesForBackup(opId, referencedRefs)
+                    com.example.data.util.ProductImageStorage.pinImagesForBackup(opId, refs)
 
                     val pagedSource = com.example.data.backup.BackupJsonStreamWriter.PagedDatabaseBackupSource(
                         db = db,
@@ -6747,24 +6774,65 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         priceAlertsCount = priceAlertsCount,
                         storeSettings = storeSettings
                     )
-                    com.example.data.backup.ZipBackupManager.prepareStreamingExportBundle(
-                        context = app,
+                    val snap = com.example.data.backup.ZipBackupManager.writeJsonSnapshotPhase(
                         source = pagedSource,
-                        referencedRefs = referencedRefs,
                         workDir = workDir,
-                        allowIncompleteBackup = allowIncompleteBackup,
                         onProgress = onProgress
                     )
+                    Pair(refs, snap)
                 }
+                val tTxEndNs = System.nanoTime()
+                roomTxMs = (tTxEndNs - tTxStartNs) / 1_000_000L
+                mutexHoldMs = (tTxEndNs - tLockAcquiredNs) / 1_000_000L
+                txOut
             }
+            referencedRefs = lockedResult.first
+            snapshot = lockedResult.second
+            writeJsonMs = snapshot.writeJsonMs
 
-            com.example.data.backup.ZipBackupManager.packagePreparedBundleToZip(
+            onExportPhase2EnteredForTest?.invoke()
+
+            preparedBundle = com.example.data.backup.ZipBackupManager.finalizeExportBundleWithImagesPhase(
+                context = app,
+                snapshot = snapshot,
+                referencedRefs = referencedRefs,
+                workDir = workDir,
+                allowIncompleteBackup = allowIncompleteBackup,
+                onProgress = onProgress,
+                onImageStageMetrics = { valMs, hashMs, uniqCount, rewriteMs ->
+                    validateImagesMs = valMs
+                    crcShaImagesMs = hashMs
+                    uniqueImagesCount = uniqCount
+                    writeJsonMs += rewriteMs
+                }
+            )
+
+            val result = com.example.data.backup.ZipBackupManager.packagePreparedBundleToZip(
                 bundle = preparedBundle,
                 finalFile = finalFile,
-                onProgress = onProgress
+                onProgress = onProgress,
+                onZipPackageMetrics = { zipMs -> zipPackageMs = zipMs }
             )
+            val totalExportMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+            onExportTimingForTest?.invoke(
+                com.example.data.backup.ZipBackupManager.ExportTimingMetrics(
+                    mutexWaitMs = mutexWaitMs,
+                    mutexHoldMs = mutexHoldMs,
+                    roomTxMs = roomTxMs,
+                    collectImageRefsMs = collectImageRefsMs,
+                    writeJsonMs = writeJsonMs,
+                    validateImagesMs = validateImagesMs,
+                    crcShaImagesMs = crcShaImagesMs,
+                    zipPackageMs = zipPackageMs,
+                    totalExportMs = totalExportMs,
+                    referencedRefsCount = referencedRefs.size,
+                    uniqueImagesCount = uniqueImagesCount
+                )
+            )
+            result
         } finally {
             preparedBundle?.cleanupTempFile()
+            snapshot?.cleanupTempFile()
             com.example.data.util.ProductImageStorage.unpinImagesForBackup(opId)
         }
     }
@@ -6892,14 +6960,34 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             10
                         )
                     )
+                    val expectedJsonSize: Long?
+                    val expectedJsonSha256: String?
                     if (stagedBackupJsonFile != null) {
                         if (!stagedBackupJsonFile.exists() || !stagedBackupJsonFile.isFile) {
                             throw IllegalArgumentException("فایل موقت داده‌های مالی (backup.json) پیش از بازیابی حذف شده است؛ لطفاً فایل پشتیبان را دوباره انتخاب کنید.")
                         }
-                        if (stagedZipBackup != null && stagedBackupJsonFile.length() != stagedZipBackup.manifest.backupJsonSize) {
-                            throw IllegalArgumentException("اندازه فایل موقت backup.json با مشخصات manifest همخوانی ندارد.")
+                        when {
+                            stagedZipBackup != null -> {
+                                expectedJsonSize = stagedZipBackup.manifest.backupJsonSize
+                                expectedJsonSha256 = stagedZipBackup.manifest.backupJsonSha256
+                            }
+                            inspectedToCleanup is com.example.data.backup.ZipBackupManager.InspectedBackup.LegacyJsonBackup -> {
+                                expectedJsonSize = inspectedToCleanup.backupJsonSize
+                                expectedJsonSha256 = inspectedToCleanup.backupJsonSha256
+                            }
+                            else -> {
+                                throw IllegalArgumentException("مشخصات امنیتی و امضای SHA-256 فایل پشتیبان در دسترس نیست؛ لطفاً فایل پشتیبان را دوباره انتخاب کنید.")
+                            }
                         }
+                        com.example.data.backup.ZipBackupManager.verifyFileSizeAndSha256Streaming(
+                            file = stagedBackupJsonFile,
+                            expectedSize = expectedJsonSize,
+                            expectedSha256 = expectedJsonSha256,
+                            entryLabel = "backup.json"
+                        )
                     } else if (payloadFallback != null) {
+                        expectedJsonSize = null
+                        expectedJsonSha256 = null
                         com.example.data.backup.DataBackupManager.validateBackupPayload(
                             payload = payloadFallback,
                             strictReferentialIntegrity = replaceExisting
@@ -6986,6 +7074,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 payloadFallback = payloadFallback,
                                 expectedTotalRecords = expectedTotalRecords,
                                 restoreCoroutineJob = restoreCoroutineJob,
+                                expectedJsonSize = expectedJsonSize,
+                                expectedJsonSha256 = expectedJsonSha256,
                                 onJustBeforeCommit = onJustBeforeRoomTransactionCommitForTest,
                                 onProgress = onProgress
                             ).also {
