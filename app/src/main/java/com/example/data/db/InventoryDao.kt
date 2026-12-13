@@ -85,19 +85,37 @@ interface InventoryDao {
     @Update
     suspend fun updateItem(item: GoldItemEntity)
 
+    @Update
+    suspend fun updateItemReturningCount(item: GoldItemEntity): Int
+
     @Delete
     suspend fun deleteItem(item: GoldItemEntity)
 
     @Query("DELETE FROM inventory WHERE id = :id")
     suspend fun deleteById(id: Long)
 
-    @Query("UPDATE inventory SET status = :status WHERE barcode = :barcode COLLATE NOCASE")
+    @Query("UPDATE inventory SET status = :status WHERE id = :id")
+    suspend fun updateStatusById(id: Long, status: String): Int
+
+    @Query("UPDATE inventory SET status = 'در حال فروش' WHERE id = :id AND status = 'موجود'")
+    suspend fun lockItemForSaleById(id: Long): Int
+
+    @Query("UPDATE inventory SET status = 'موجود' WHERE id = :id AND status = 'در حال فروش'")
+    suspend fun unlockItemById(id: Long): Int
+
+    @Query("UPDATE inventory SET status = 'فروخته شده', soldTimestamp = :timestamp, soldInvoiceNumber = :invoiceNumber WHERE id = :id")
+    suspend fun markItemAsSoldById(id: Long, invoiceNumber: String, timestamp: Long): Int
+
+    @Deprecated("Use updateStatusById(id, status) to avoid mutating colliding legacy barcodes.")
+    @Query("UPDATE inventory SET status = :status WHERE barcode = :barcode COLLATE NOCASE AND (SELECT COUNT(*) FROM inventory WHERE barcode = :barcode COLLATE NOCASE) = 1")
     suspend fun updateStatusByBarcode(barcode: String, status: String)
 
-    @Query("UPDATE inventory SET status = 'در حال فروش' WHERE barcode = :barcode COLLATE NOCASE AND status = 'موجود'")
+    @Deprecated("Use lockItemForSaleById(id) to avoid mutating colliding legacy barcodes.")
+    @Query("UPDATE inventory SET status = 'در حال فروش' WHERE barcode = :barcode COLLATE NOCASE AND status = 'موجود' AND (SELECT COUNT(*) FROM inventory WHERE barcode = :barcode COLLATE NOCASE) = 1")
     suspend fun lockItemForSale(barcode: String): Int
 
-    @Query("UPDATE inventory SET status = 'موجود' WHERE barcode = :barcode COLLATE NOCASE AND status = 'در حال فروش'")
+    @Deprecated("Use unlockItemById(id) to avoid mutating colliding legacy barcodes.")
+    @Query("UPDATE inventory SET status = 'موجود' WHERE barcode = :barcode COLLATE NOCASE AND status = 'در حال فروش' AND (SELECT COUNT(*) FROM inventory WHERE barcode = :barcode COLLATE NOCASE) = 1")
     suspend fun unlockItem(barcode: String): Int
 
     @Query("UPDATE inventory SET status = 'موجود' WHERE status = 'در حال فروش'")
@@ -109,7 +127,8 @@ interface InventoryDao {
     @Query("UPDATE inventory SET location = 'گاوصندوق' WHERE location = 'مرجوعی' OR (status = 'مرجوعی' AND location = 'کوره ذوب')")
     suspend fun normalizeLegacyReturnedLocations(): Int
 
-    @Query("UPDATE inventory SET status = 'فروخته شده', soldTimestamp = :timestamp, soldInvoiceNumber = :invoiceNumber WHERE barcode = :barcode COLLATE NOCASE")
+    @Deprecated("Use markItemAsSoldById(id, invoiceNumber, timestamp) to avoid mutating colliding legacy barcodes.")
+    @Query("UPDATE inventory SET status = 'فروخته شده', soldTimestamp = :timestamp, soldInvoiceNumber = :invoiceNumber WHERE barcode = :barcode COLLATE NOCASE AND (SELECT COUNT(*) FROM inventory WHERE barcode = :barcode COLLATE NOCASE) = 1")
     suspend fun markItemAsSold(barcode: String, invoiceNumber: String, timestamp: Long): Int
 
     @Query("SELECT * FROM inventory")

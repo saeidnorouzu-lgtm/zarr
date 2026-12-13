@@ -40,6 +40,27 @@ object InvoicePaginationRepository {
         return sb.toString()
     }
 
+    private const val UNICODE_FALLBACK_CHUNK_SIZE = 200
+
+    internal fun hasNonAsciiCasedChars(query: String, locale: Locale = Locale.getDefault()): Boolean {
+        for (ch in query) {
+            if (ch.code > 127) {
+                if (ch.lowercaseChar() != ch.uppercaseChar()) return true
+                val s = ch.toString()
+                if (s.lowercase(locale) != s.uppercase(locale)) return true
+            }
+        }
+        return false
+    }
+
+    private fun matchesKotlinSearchQuery(invoice: SalesInvoiceEntity, trimmedQuery: String): Boolean {
+        return invoice.customerName.contains(trimmedQuery, ignoreCase = true) ||
+            invoice.customerPhone.contains(trimmedQuery) ||
+            invoice.invoiceNumber.contains(trimmedQuery, ignoreCase = true) ||
+            invoice.itemTitle.contains(trimmedQuery, ignoreCase = true) ||
+            invoice.itemsJson.contains(trimmedQuery, ignoreCase = true)
+    }
+
     suspend fun loadPage(
         dao: SalesInvoiceDao,
         selectedFilterTab: Int,
@@ -52,13 +73,51 @@ object InvoicePaginationRepository {
     ): InvoicePageResult {
         val safePageSize = pageSize.coerceAtLeast(1)
         val fetchLimit = safePageSize + 1
-        val escapedQuery = escapeSqlLike(searchQuery)
+        val trimmedQuery = searchQuery.trim()
+        val escapedQuery = escapeSqlLike(trimmedQuery)
         val isUnfiltered = selectedFilterTab == 0 &&
             selectedTypeFilter == "ALL" &&
             escapedQuery.isEmpty()
 
         val rawRows = withContext(Dispatchers.IO) {
-            if (cursorTimestamp == null || cursorId == null) {
+            if (trimmedQuery.isNotEmpty() && hasNonAsciiCasedChars(trimmedQuery, locale)) {
+                // SQLite LIKE فقط برای حروف ASCII غیرحساس به بزرگ/کوچکی است؛ برای حروف یونیکد دارای Case (مانند É/é، Ü/ü، Б/б)
+                // با پیمایش Keyset صفحه‌بندی‌شده دقیقاً همان منطق Kotlin contains(q, ignoreCase = true) اعمال می‌شود.
+                val collected = ArrayList<SalesInvoiceEntity>(fetchLimit)
+                var scanTs = cursorTimestamp
+                var scanId = cursorId
+                while (collected.size < fetchLimit) {
+                    val chunk = if (scanTs == null || scanId == null) {
+                        dao.getFilteredInvoicesFirstPage(
+                            tab = selectedFilterTab,
+                            typeFilter = selectedTypeFilter,
+                            escapedQuery = "",
+                            limit = UNICODE_FALLBACK_CHUNK_SIZE
+                        )
+                    } else {
+                        dao.getFilteredInvoicesNextPage(
+                            tab = selectedFilterTab,
+                            typeFilter = selectedTypeFilter,
+                            escapedQuery = "",
+                            cursorTimestamp = scanTs,
+                            cursorId = scanId,
+                            limit = UNICODE_FALLBACK_CHUNK_SIZE
+                        )
+                    }
+                    if (chunk.isEmpty()) break
+                    for (row in chunk) {
+                        if (matchesKotlinSearchQuery(row, trimmedQuery)) {
+                            collected.add(row)
+                            if (collected.size >= fetchLimit) break
+                        }
+                    }
+                    if (chunk.size < UNICODE_FALLBACK_CHUNK_SIZE) break
+                    val last = chunk.last()
+                    scanTs = last.timestamp
+                    scanId = last.id
+                }
+                collected
+            } else if (cursorTimestamp == null || cursorId == null) {
                 if (isUnfiltered) {
                     dao.getAllInvoicesFirstPage(fetchLimit)
                 } else {

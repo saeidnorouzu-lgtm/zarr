@@ -65,15 +65,23 @@ interface CustomerCreditDao {
         """
         SELECT * FROM customer_credits
         WHERE customerId = 0
-          AND (customerPhone IN (:phone1, :phone2)
-               OR customerPhone GLOB '*[^0-9]*'
-               OR (TRIM(customerPhone) = '' AND TRIM(customerName) = :customerName COLLATE NOCASE))
+          AND (
+              (:phone1 != '' AND customerPhone IN (:phone1, :phone2))
+              OR customerPhone GLOB '*[^0-9]*'
+              OR ((:phone1 = '' OR customerPhone = '') AND :customerName != '' AND (
+                  TRIM(customerName) = :customerName COLLATE NOCASE
+                  OR customerName LIKE '%' || :escapedName || '%' ESCAPE '\'
+                  OR :unicodeNameFallback = 1
+              ))
+          )
         """
     )
     suspend fun getLegacyUnlinkedCreditsForCustomer(
         phone1: String,
         phone2: String,
-        customerName: String
+        customerName: String,
+        escapedName: String,
+        unicodeNameFallback: Int
     ): List<CustomerCreditEntity>
 
     @Query(
@@ -82,16 +90,24 @@ interface CustomerCreditDao {
         WHERE status = 'ACTIVE'
           AND (customerId = :customerId
                OR (customerId = 0
-                   AND (customerPhone IN (:phone1, :phone2)
-                        OR customerPhone GLOB '*[^0-9]*'
-                        OR (TRIM(customerPhone) = '' AND TRIM(customerName) = :customerName COLLATE NOCASE))))
+                   AND (
+                       (:phone1 != '' AND customerPhone IN (:phone1, :phone2))
+                       OR customerPhone GLOB '*[^0-9]*'
+                       OR ((:phone1 = '' OR customerPhone = '') AND :customerName != '' AND (
+                           TRIM(customerName) = :customerName COLLATE NOCASE
+                           OR customerName LIKE '%' || :escapedName || '%' ESCAPE '\'
+                           OR :unicodeNameFallback = 1
+                       ))
+                   )))
         """
     )
     suspend fun getActiveCreditsForCustomerCandidates(
         customerId: Long,
         phone1: String,
         phone2: String,
-        customerName: String
+        customerName: String,
+        escapedName: String,
+        unicodeNameFallback: Int
     ): List<CustomerCreditEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

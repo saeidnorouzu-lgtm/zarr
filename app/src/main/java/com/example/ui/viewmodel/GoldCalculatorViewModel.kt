@@ -50,12 +50,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -232,7 +234,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     val customersFlow = customerDao.getAllCustomers()
     val salesInvoicesFlow = salesInvoiceDao.getAllInvoices()
     val invoiceTabCountsFlow = salesInvoiceDao.observeInvoiceTabCounts()
-    val salesInvoicesInvalidationFlow = db.invalidationTracker.createFlow("sales_invoices", emitInitialState = true)
+    // جریان نسل یکنواخت افزایشی برای تازه‌سازی قطعی لیست فاکتورها پس از هر تغییر در جدول sales_invoices
+    // (جلوگیری از برابر شدن Set<String> متوالی در Compose و از دست رفتن آپدیت کارت‌ها)
+    private val salesInvoicesInvalidationCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    val salesInvoicesInvalidationFlow: Flow<Long> = db.invalidationTracker
+        .createFlow("sales_invoices", emitInitialState = true)
+        .map { salesInvoicesInvalidationCounter.incrementAndGet() }
     val inventoryFlow = inventoryDao.getAllInventoryFlow()
     val chequesFlow = chequeDao.getAllChequesFlow()
     val meltBatchesFlow = meltBatchDao.getAllMeltBatchesFlow()
@@ -799,41 +806,27 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    private fun resolveInventoryItemFromList(
+    private fun resolveInventoryItemFromListStrict(
         items: List<com.example.data.db.GoldItemEntity>,
         rawBarcode: String
-    ): com.example.data.db.GoldItemEntity? {
-        val clean = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(rawBarcode)
-        if (clean.isBlank()) return null
-        val matches = items.filter {
-            com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it.barcode) == clean ||
-                com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(it, clean)
-        }
-        if (matches.isNotEmpty()) {
-            return matches.firstOrNull {
-                it.isActive &&
-                    com.example.data.util.GoldBarcodeUtil.resolveMatchedActiveSerial(it, clean) != null && (
-                    it.status == com.example.data.db.GoldItemEntity.STATUS_IN_SALE ||
-                        it.status == com.example.data.db.GoldItemEntity.STATUS_AVAILABLE
-                    )
-            } ?: matches.firstOrNull {
-                it.isActive && (
-                    it.status == com.example.data.db.GoldItemEntity.STATUS_IN_SALE ||
-                        it.status == com.example.data.db.GoldItemEntity.STATUS_AVAILABLE
-                    )
-            } ?: matches.firstOrNull { it.isActive } ?: matches.first()
-        }
-        val numId = clean.toLongOrNull()
-        return if (numId != null) items.firstOrNull { it.id == numId } else null
+    ): com.example.data.db.InventoryLookupResult {
+        return com.example.data.db.DatabaseTargetedQueries.resolveInventoryFromListStrict(
+            items = items,
+            rawBarcode = rawBarcode
+        )
     }
 
-    private suspend fun resolveInventoryItemByBarcodeOrSerial(
+    private suspend fun resolveInventoryItemByBarcodeOrSerialStrict(
         rawBarcode: String
-    ): com.example.data.db.GoldItemEntity? {
-        return com.example.data.db.DatabaseTargetedQueries.resolveInventoryByBarcodeOrSerial(
+    ): com.example.data.db.InventoryLookupResult {
+        return com.example.data.db.DatabaseTargetedQueries.resolveInventoryByBarcodeOrSerialStrict(
             inventoryDao = inventoryDao,
             rawBarcode = rawBarcode
         )
+    }
+
+    private fun formatAmbiguousBarcodeMessage(rawBarcode: String, matchCount: Int): String {
+        return "⛔ بارکد «$rawBarcode» بین ${PersianFormatters.toPersianDigits(matchCount.toString())} کالای متداخل در انبار مشترک است؛ برای جلوگیری از تغییر اشتباه موجودی، عملیات متوقف شد."
     }
 
     fun emitToast(message: String) {
@@ -3182,7 +3175,21 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         if (cleanBarcode.isBlank()) return
 
         viewModelScope.launch(Dispatchers.IO) {
-            val item = resolveInventoryItemByBarcodeOrSerial(cleanBarcode)
+            val lookup = resolveInventoryItemByBarcodeOrSerialStrict(cleanBarcode)
+            val item = when (lookup) {
+                is com.example.data.db.InventoryLookupResult.Found -> lookup.item
+                is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                    val msg = formatAmbiguousBarcodeMessage(cleanBarcode, lookup.matches.size)
+                    _toastEvents.emit(msg)
+                    withContext(Dispatchers.Main) {
+                        com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                        _uiState.update { it.copy(outOfStockAlertMessage = msg) }
+                        onComplete?.invoke(false)
+                    }
+                    return@launch
+                }
+                is com.example.data.db.InventoryLookupResult.NotFound -> null
+            }
             if (item == null || !item.isActive) {
                 _toastEvents.emit("❌ کالا با بارکد «$cleanBarcode» در انبار یافت نشد!")
                 withContext(Dispatchers.Main) { onComplete?.invoke(false) }
@@ -3381,8 +3388,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 finalPrice = rawGoldPrice + wage + profit + tax
             }
 
-            val assignedSerialBarcode = com.example.data.util.GoldBarcodeUtil.resolveMatchedActiveSerial(item, cleanBarcode)
-                ?: item.barcode
+            val assignedSerialBarcode = if (isPackagedBatch) {
+                com.example.data.util.GoldBarcodeUtil.resolveMatchedActiveSerial(item, cleanBarcode)
+                    ?: item.barcode.trim()
+            } else {
+                item.barcode.trim()
+            }
             val invoiceItem = com.example.data.model.InvoiceGoldItem(
                 id = "${assignedSerialBarcode}_${java.util.UUID.randomUUID()}",
                 rowIndex = state.invoiceGoldItems.size,
@@ -3461,14 +3472,28 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         if (cleanBarcode.isBlank()) return
 
         viewModelScope.launch(Dispatchers.IO) {
-            val item = resolveInventoryItemByBarcodeOrSerial(cleanBarcode)
+            val lookup = resolveInventoryItemByBarcodeOrSerialStrict(cleanBarcode)
+            val item = when (lookup) {
+                is com.example.data.db.InventoryLookupResult.Found -> lookup.item
+                is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                    val msg = formatAmbiguousBarcodeMessage(cleanBarcode, lookup.matches.size)
+                    _toastEvents.emit(msg)
+                    withContext(Dispatchers.Main) {
+                        com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                        _uiState.update { it.copy(outOfStockAlertMessage = msg) }
+                    }
+                    return@launch
+                }
+                is com.example.data.db.InventoryLookupResult.NotFound -> null
+            }
             if (item == null || !item.isActive) {
                 _toastEvents.emit("❌ کالا با بارکد «$cleanBarcode» در انبار یافت نشد!")
                 return@launch
             }
 
+            // حفظ دقیق حروف بارکد کالای یافت‌شده تا در بارکدهای قدیمی متداخل (مثلاً zn-dup-99 در کنار ZN-DUP-99) به رکورد دیگر تغییر نکند
             val resolvedSerialBarcode = com.example.data.util.GoldBarcodeUtil.resolveMatchedActiveSerial(item, cleanBarcode)
-                ?: com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(cleanBarcode).ifBlank { item.barcode }
+                ?: item.barcode.trim().ifBlank { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(cleanBarcode) }
             val isThisSerialSold = com.example.data.util.GoldBarcodeUtil.isSpecificSerialSold(item, cleanBarcode)
 
             // بررسی وضعیت اتمام موجودی (وزن، تعداد و فروش) با در نظر گرفتن دسته‌بندی‌های وزنی
@@ -3678,7 +3703,16 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         val normActualBc = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(actualBarcode)
         var isPackagedBatchForCart = !isBuy && (isStandardCoin || isIngot || isParsian) && normActualBc.isNotBlank()
         if (!isBuy && actualBarcode.isNotBlank()) {
-            val invItem = resolveInventoryItemFromList(cachedInventoryList, actualBarcode)
+            val invItem = when (val lookup = resolveInventoryItemFromListStrict(cachedInventoryList, actualBarcode)) {
+                is com.example.data.db.InventoryLookupResult.Found -> lookup.item
+                is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                    viewModelScope.launch {
+                        _toastEvents.emit(formatAmbiguousBarcodeMessage(actualBarcode, lookup.matches.size))
+                    }
+                    return
+                }
+                is com.example.data.db.InventoryLookupResult.NotFound -> null
+            }
             if (invItem != null) {
                 if (com.example.data.util.GoldBarcodeUtil.isSpecificSerialSold(invItem, actualBarcode)) {
                     viewModelScope.launch {
@@ -4315,12 +4349,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     val grouped = linkedMapOf<Long, Pair<com.example.data.db.GoldItemEntity, MutableList<String>>>()
                                     val unresolvedSerials = mutableListOf<String>()
                                     for (ser in itemSerials) {
-                                        val resolvedInv = resolveInventoryItemByBarcodeOrSerial(ser)
-                                        if (resolvedInv != null) {
-                                            val entry = grouped.getOrPut(resolvedInv.id) { resolvedInv to mutableListOf() }
-                                            entry.second.add(ser)
-                                        } else {
-                                            unresolvedSerials.add(ser)
+                                        when (val lookup = resolveInventoryItemByBarcodeOrSerialStrict(ser)) {
+                                            is com.example.data.db.InventoryLookupResult.Found -> {
+                                                val entry = grouped.getOrPut(lookup.item.id) { lookup.item to mutableListOf() }
+                                                entry.second.add(ser)
+                                            }
+                                            is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                                                throw InvoiceValidationAbortException(
+                                                    formatAmbiguousBarcodeMessage(ser, lookup.matches.size)
+                                                )
+                                            }
+                                            is com.example.data.db.InventoryLookupResult.NotFound -> {
+                                                unresolvedSerials.add(ser)
+                                            }
                                         }
                                     }
                                     buildList {
@@ -4328,7 +4369,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         if (unresolvedSerials.isNotEmpty()) add(null to unresolvedSerials.toList())
                                     }
                                 } else {
-                                    val singleInv = resolveInventoryItemByBarcodeOrSerial(primaryBarcode)
+                                    val singleInv = when (val lookup = resolveInventoryItemByBarcodeOrSerialStrict(primaryBarcode)) {
+                                        is com.example.data.db.InventoryLookupResult.Found -> lookup.item
+                                        is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                                            throw InvoiceValidationAbortException(
+                                                formatAmbiguousBarcodeMessage(primaryBarcode, lookup.matches.size)
+                                            )
+                                        }
+                                        is com.example.data.db.InventoryLookupResult.NotFound -> null
+                                    }
                                     listOf(singleInv to itemSerials.ifEmpty { listOf(primaryBarcode) })
                                 }
 
@@ -4629,17 +4678,24 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         continue
                     }
 
-                    // گروه‌بندی سریال‌های یک ردیف (حتی اگر از پارت‌های هم‌مشخصات باشند) بر اساس شناسه پارت در انبار
+                    // گروه‌بندی سریال‌های یک ردیف بر اساس شناسه قطعی پارت در انبار (توقف و Rollback در صورت ابهام بارکد)
                     val deductionChunks: List<Pair<com.example.data.db.GoldItemEntity?, List<String>>> = if (itemSerials.size > 1) {
                         val grouped = linkedMapOf<Long, Pair<com.example.data.db.GoldItemEntity, MutableList<String>>>()
                         val unresolvedSerials = mutableListOf<String>()
                         for (ser in itemSerials) {
-                            val resolvedInv = resolveInventoryItemByBarcodeOrSerial(ser)
-                            if (resolvedInv != null) {
-                                val entry = grouped.getOrPut(resolvedInv.id) { resolvedInv to mutableListOf() }
-                                entry.second.add(ser)
-                            } else {
-                                unresolvedSerials.add(ser)
+                            when (val lookup = resolveInventoryItemByBarcodeOrSerialStrict(ser)) {
+                                is com.example.data.db.InventoryLookupResult.Found -> {
+                                    val entry = grouped.getOrPut(lookup.item.id) { lookup.item to mutableListOf() }
+                                    entry.second.add(ser)
+                                }
+                                is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                                    throw InvoiceValidationAbortException(
+                                        formatAmbiguousBarcodeMessage(ser, lookup.matches.size)
+                                    )
+                                }
+                                is com.example.data.db.InventoryLookupResult.NotFound -> {
+                                    unresolvedSerials.add(ser)
+                                }
                             }
                         }
                         buildList {
@@ -4647,7 +4703,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             if (unresolvedSerials.isNotEmpty()) add(null to unresolvedSerials.toList())
                         }
                     } else {
-                        val singleInv = resolveInventoryItemByBarcodeOrSerial(primaryBarcode)
+                        val singleInv = when (val lookup = resolveInventoryItemByBarcodeOrSerialStrict(primaryBarcode)) {
+                            is com.example.data.db.InventoryLookupResult.Found -> lookup.item
+                            is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                                throw InvoiceValidationAbortException(
+                                    formatAmbiguousBarcodeMessage(primaryBarcode, lookup.matches.size)
+                                )
+                            }
+                            is com.example.data.db.InventoryLookupResult.NotFound -> null
+                        }
                         listOf(singleInv to itemSerials.ifEmpty { listOf(primaryBarcode) })
                     }
 
@@ -4707,7 +4771,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             }
 
                             if (remainingQuantity <= 0 || isMeltedSale) {
-                                inventoryDao.updateItem(
+                                val updatedRows = inventoryDao.updateItemReturningCount(
                                     invItem.copy(
                                         quantity = 0,
                                         weight = 0.0,
@@ -4720,6 +4784,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         soldSerialBarcodes = nextSoldSerialsCsv
                                     )
                                 )
+                                if (updatedRows != 1) {
+                                    throw InvoiceValidationAbortException(
+                                        "⛔ عدم تطابق تعداد ردیف به‌روزرسانی‌شده در انبار برای «${invItem.title}»؛ تراکنش جهت حفظ صحت موجودی بازگردانی شد."
+                                    )
+                                }
                             } else {
                                 val unitWeightInInv = if (invItem.quantity > 0) invItem.weight / invItem.quantity.toDouble() else 0.0
                                 val unitNetInInv = if (invItem.quantity > 0) invItem.netWeight / invItem.quantity.toDouble() else 0.0
@@ -4794,7 +4863,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     } else {
                                         nextSoldSerialsCsv
                                     }
-                                    inventoryDao.updateItem(
+                                    val updatedRows = inventoryDao.updateItemReturningCount(
                                         invItem.copy(
                                             quantity = 0,
                                             weight = 0.0,
@@ -4807,8 +4876,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             soldSerialBarcodes = finalizedSoldSerials
                                         )
                                     )
+                                    if (updatedRows != 1) {
+                                        throw InvoiceValidationAbortException(
+                                            "⛔ عدم تطابق تعداد ردیف به‌روزرسانی‌شده در انبار برای «${invItem.title}»؛ تراکنش جهت حفظ صحت موجودی بازگردانی شد."
+                                        )
+                                    }
                                 } else {
-                                    inventoryDao.updateItem(
+                                    val updatedRows = inventoryDao.updateItemReturningCount(
                                         invItem.copy(
                                             quantity = remainingQuantity,
                                             weight = remainingGrossWeight,
@@ -4819,16 +4893,38 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             soldSerialBarcodes = nextSoldSerialsCsv
                                         )
                                     )
+                                    if (updatedRows != 1) {
+                                        throw InvoiceValidationAbortException(
+                                            "⛔ عدم تطابق تعداد ردیف به‌روزرسانی‌شده در انبار برای «${invItem.title}»؛ تراکنش جهت حفظ صحت موجودی بازگردانی شد."
+                                        )
+                                    }
                                 }
                             }
                         } else {
+                            // هرگز از markItemAsSold بر اساس بارکد استفاده نمی‌کنیم تا بارکدهای متداخل قدیمی (COLLATE NOCASE)
+                            // به‌صورت دسته‌جمعی تغییر نکنند؛ در صورت تطابق قطعی و یکتا صرفاً بر اساس id به‌روزرسانی می‌شود.
                             chunkSerials.forEach { fallbackCode ->
                                 if (fallbackCode.isNotBlank()) {
-                                    inventoryDao.markItemAsSold(
-                                        barcode = fallbackCode,
-                                        invoiceNumber = savedInvoice.invoiceNumber,
-                                        timestamp = nowTime
-                                    )
+                                    when (val strictFallback = resolveInventoryItemByBarcodeOrSerialStrict(fallbackCode)) {
+                                        is com.example.data.db.InventoryLookupResult.Found -> {
+                                            val updatedRows = inventoryDao.markItemAsSoldById(
+                                                id = strictFallback.item.id,
+                                                invoiceNumber = savedInvoice.invoiceNumber,
+                                                timestamp = nowTime
+                                            )
+                                            if (updatedRows != 1) {
+                                                throw InvoiceValidationAbortException(
+                                                    "⛔ خطا در به‌روزرسانی تک‌ردیفه کالای «${strictFallback.item.title}»؛ تراکنش بازگردانی شد."
+                                                )
+                                            }
+                                        }
+                                        is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                                            throw InvoiceValidationAbortException(
+                                                formatAmbiguousBarcodeMessage(fallbackCode, strictFallback.matches.size)
+                                            )
+                                        }
+                                        is com.example.data.db.InventoryLookupResult.NotFound -> Unit
+                                    }
                                 }
                             }
                         }
@@ -5825,12 +5921,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 val grouped = linkedMapOf<Long, Pair<com.example.data.db.GoldItemEntity, MutableList<String>>>()
                                 val fallbackList = mutableListOf<String>()
                                 for (ser in itemSerials) {
-                                    val ex = resolveInventoryItemByBarcodeOrSerial(ser)
-                                    if (ex != null) {
-                                        val entry = grouped.getOrPut(ex.id) { ex to mutableListOf() }
-                                        entry.second.add(ser)
-                                    } else {
-                                        fallbackList.add(ser)
+                                    when (val lookup = resolveInventoryItemByBarcodeOrSerialStrict(ser)) {
+                                        is com.example.data.db.InventoryLookupResult.Found -> {
+                                            val entry = grouped.getOrPut(lookup.item.id) { lookup.item to mutableListOf() }
+                                            entry.second.add(ser)
+                                        }
+                                        is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                                            throw InvoiceValidationAbortException(
+                                                formatAmbiguousBarcodeMessage(ser, lookup.matches.size)
+                                            )
+                                        }
+                                        is com.example.data.db.InventoryLookupResult.NotFound -> {
+                                            fallbackList.add(ser)
+                                        }
                                     }
                                 }
                                 buildList {
@@ -5838,8 +5941,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     if (fallbackList.isNotEmpty()) add(null to fallbackList.toList())
                                 }
                             } else {
-                                val cleanBarcode = itemSerials.firstOrNull() ?: item.barcode.trim().ifBlank { item.id.trim() }
-                                val existing = if (cleanBarcode.isNotBlank()) resolveInventoryItemByBarcodeOrSerial(cleanBarcode) else null
+                                // اولویت با item.barcode خام (با حفظ دقیق حروف کوچک/بزرگ) برای تفکیک قطعی بارکدهای قدیمی متداخل
+                                val cleanBarcode = item.barcode.trim().ifBlank { itemSerials.firstOrNull().orEmpty() }.ifBlank { item.id.trim() }
+                                val existing = if (cleanBarcode.isNotBlank()) {
+                                    when (val lookup = resolveInventoryItemByBarcodeOrSerialStrict(cleanBarcode)) {
+                                        is com.example.data.db.InventoryLookupResult.Found -> lookup.item
+                                        is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                                            throw InvoiceValidationAbortException(
+                                                formatAmbiguousBarcodeMessage(cleanBarcode, lookup.matches.size)
+                                            )
+                                        }
+                                        is com.example.data.db.InventoryLookupResult.NotFound -> null
+                                    }
+                                } else null
                                 listOf(existing to listOf(cleanBarcode))
                             }
 

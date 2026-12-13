@@ -96,11 +96,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.delay
@@ -194,7 +196,7 @@ fun SellerInvoicesBottomSheet(
     val colors = LocalAppColors.current
     val context = LocalContext.current
     val tabCounts by viewModel.invoiceTabCountsFlow.collectAsState(initial = com.example.data.db.InvoiceTabCounts())
-    val invoiceDbInvalidationTick by viewModel.salesInvoicesInvalidationFlow.collectAsState(initial = emptySet())
+    val invoiceDbInvalidationTick by viewModel.salesInvoicesInvalidationFlow.collectAsState(initial = 0L)
     val uiState by viewModel.uiState.collectAsState()
     val live18kMarketPrice = remember(uiState.marketItems, uiState.goldPriceInput, uiState.goldType) {
         com.example.data.util.CustomerCreditCalculator.resolveToday18kPrice(
@@ -236,43 +238,52 @@ fun SellerInvoicesBottomSheet(
     }
 
     val todayStartMs = PersianFormatters.getStartOfDayMillis(0)
-    var loadedInvoiceCards by remember { mutableStateOf<List<com.example.data.util.InvoiceCardUiModel>>(emptyList()) }
-    var hasMoreInvoices by remember { mutableStateOf(false) }
-    var lastCursorTimestamp by remember { mutableStateOf(0L) }
-    var lastCursorId by remember { mutableStateOf(0L) }
-    var isComputingInvoiceList by remember { mutableStateOf(true) }
-    var isLoadingMoreInvoices by remember { mutableStateOf(false) }
-    var loadedWindowSize by remember { mutableStateOf(com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE) }
-    var activeFilterKey by remember { mutableStateOf("") }
+    val paginationScope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val paginationController = remember(viewModel, paginationScope) {
+        com.example.data.db.SellerInvoicesPaginationController(
+            scope = paginationScope,
+            pageSize = com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE,
+            pageLoader = { tab, typeFilter, query, cursorTs, cursorId, size ->
+                viewModel.loadSalesInvoicesPage(
+                    selectedFilterTab = tab,
+                    selectedTypeFilter = typeFilter,
+                    searchQuery = query,
+                    cursorTimestamp = cursorTs,
+                    cursorId = cursorId,
+                    pageSize = size
+                )
+            }
+        )
+    }
+    DisposableEffect(paginationController) {
+        onDispose { paginationController.cancelAll() }
+    }
+    val paginationState by paginationController.state.collectAsState()
 
-    // بارگذاری صفحه اول (یا بروزرسانی پنجره فعلی پس از هر تغییر در دیتابیس) بدون خواندن کل ۵۰٬۰۰۰ رکورد (PERF-02)
-    LaunchedEffect(effectiveSearchQuery, selectedFilterTab, selectedTypeFilter, todayStartMs, invoiceDbInvalidationTick) {
-        val filterKey = "$selectedFilterTab|$selectedTypeFilter|$effectiveSearchQuery"
-        val isFilterChanged = filterKey != activeFilterKey
-        if (isFilterChanged) {
-            activeFilterKey = filterKey
-            loadedWindowSize = com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE
-            isComputingInvoiceList = true
-        }
-        val targetSize = if (isFilterChanged) {
-            com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE
-        } else {
-            loadedWindowSize.coerceAtLeast(com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE)
-        }
-        val pageResult = viewModel.loadSalesInvoicesPage(
+    // هماهنگی یکپارچه Refresh هنگام تغییر فیلتر، جستجو یا هر تغییر دیتابیس (با نسل یکنواخت افزایشی و بدون Race Condition)
+    LaunchedEffect(paginationController, effectiveSearchQuery, selectedFilterTab, selectedTypeFilter, todayStartMs, invoiceDbInvalidationTick) {
+        val visibleEnd = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        paginationController.requestRefresh(
             selectedFilterTab = selectedFilterTab,
             selectedTypeFilter = selectedTypeFilter,
             searchQuery = effectiveSearchQuery,
-            cursorTimestamp = null,
-            cursorId = null,
-            pageSize = targetSize
+            visibleEndIndex = visibleEnd
         )
-        loadedInvoiceCards = pageResult.items
-        hasMoreInvoices = pageResult.hasMore
-        lastCursorTimestamp = pageResult.lastTimestamp
-        lastCursorId = pageResult.lastId
-        isComputingInvoiceList = false
-        isLoadingMoreInvoices = false
+    }
+
+    var lastScrolledFilterKey by remember { mutableStateOf("") }
+    LaunchedEffect(paginationState.activeFilterKey, paginationState.isRefreshing) {
+        if (!paginationState.isRefreshing &&
+            paginationState.activeFilterKey.isNotEmpty() &&
+            paginationState.activeFilterKey != lastScrolledFilterKey
+        ) {
+            val isFirstInit = lastScrolledFilterKey.isEmpty()
+            lastScrolledFilterKey = paginationState.activeFilterKey
+            if (!isFirstInit) {
+                listState.scrollToItem(0)
+            }
+        }
     }
 
     val totalInvoicesCount = tabCounts.totalCount
@@ -280,38 +291,26 @@ fun SellerInvoicesBottomSheet(
     val buyInvoicesCount = tabCounts.buyCount
     val unsettledCount = tabCounts.unsettledCount
     val voidedCount = tabCounts.voidedCount
-    val filteredInvoiceCards = loadedInvoiceCards
+    val filteredInvoiceCards = paginationState.items
+    val isComputingInvoiceList = paginationState.isRefreshing
+    val isLoadingMoreInvoices = paginationState.isLoadingMore
 
-    val listState = rememberLazyListState()
-
-    // بارگذاری خودکار صفحه بعدی هنگام نزدیک شدن به انتهای لیست (Keyset Pagination)
-    LaunchedEffect(listState, hasMoreInvoices, isLoadingMoreInvoices, isComputingInvoiceList, lastCursorTimestamp, lastCursorId, effectiveSearchQuery, selectedFilterTab, selectedTypeFilter) {
+    // بارگذاری خودکار صفحه بعدی هنگام نزدیک شدن به انتهای لیست بدون قرار دادن isLoadingMore در کلیدهای LaunchedEffect
+    LaunchedEffect(listState, paginationController) {
         snapshotFlow {
             val layoutInfo = listState.layoutInfo
             val totalItems = layoutInfo.totalItemsCount
             val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            totalItems > 0 && lastVisible >= totalItems - 8
-        }.collect { nearEnd ->
-            if (nearEnd && hasMoreInvoices && !isLoadingMoreInvoices && !isComputingInvoiceList && lastCursorId > 0L) {
-                isLoadingMoreInvoices = true
-                val next = viewModel.loadSalesInvoicesPage(
-                    selectedFilterTab = selectedFilterTab,
-                    selectedTypeFilter = selectedTypeFilter,
-                    searchQuery = effectiveSearchQuery,
-                    cursorTimestamp = lastCursorTimestamp,
-                    cursorId = lastCursorId,
-                    pageSize = com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE
-                )
-                if (next.items.isNotEmpty()) {
-                    val existingIds = loadedInvoiceCards.asSequence().map { it.invoice.id }.toHashSet()
-                    val deduped = next.items.filter { it.invoice.id !in existingIds }
-                    loadedInvoiceCards = loadedInvoiceCards + deduped
-                    loadedWindowSize = loadedInvoiceCards.size
-                    lastCursorTimestamp = next.lastTimestamp
-                    lastCursorId = next.lastId
-                }
-                hasMoreInvoices = next.hasMore
-                isLoadingMoreInvoices = false
+            val s = paginationState
+            totalItems > 0 &&
+                lastVisible >= totalItems - 8 &&
+                s.hasMore &&
+                !s.isRefreshing &&
+                !s.isLoadingMore &&
+                s.lastCursorId > 0L
+        }.collect { shouldLoadMore ->
+            if (shouldLoadMore) {
+                paginationController.requestLoadMore()
             }
         }
     }
@@ -547,7 +546,7 @@ fun SellerInvoicesBottomSheet(
                             title = "همه (${PersianFormatters.toPersianDigits(totalInvoicesCount.toString())})",
                             isSelected = selectedFilterTab == 0,
                             onClick = { selectedFilterTab = 0 },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).testTag("seller_invoices_tab_all")
                         )
                         InvoiceFilterTab(
                             title = "تسویه نشده",
@@ -555,13 +554,13 @@ fun SellerInvoicesBottomSheet(
                             isWarning = unsettledCount > 0,
                             isSelected = selectedFilterTab == 1,
                             onClick = { selectedFilterTab = 1 },
-                            modifier = Modifier.weight(1.1f)
+                            modifier = Modifier.weight(1.1f).testTag("seller_invoices_tab_unsettled")
                         )
                         InvoiceFilterTab(
                             title = "تسویه شده",
                             isSelected = selectedFilterTab == 2,
                             onClick = { selectedFilterTab = 2 },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).testTag("seller_invoices_tab_settled")
                         )
                         InvoiceFilterTab(
                             title = "ابطال و مرجوعی",
@@ -569,7 +568,7 @@ fun SellerInvoicesBottomSheet(
                             isWarning = false,
                             isSelected = selectedFilterTab == 3,
                             onClick = { selectedFilterTab = 3 },
-                            modifier = Modifier.weight(1.25f)
+                            modifier = Modifier.weight(1.25f).testTag("seller_invoices_tab_voided")
                         )
                     }
 
@@ -749,7 +748,7 @@ fun SellerInvoicesBottomSheet(
                         focusedTextColor = colors.textPrimary,
                         unfocusedTextColor = colors.textPrimary
                     ),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("seller_invoices_search_input")
                 )
             }
 
@@ -829,6 +828,7 @@ fun SellerInvoicesBottomSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
+                        .testTag("seller_invoices_list")
                         .nestedScroll(collapsibleScrollConnection)
                         .padding(horizontal = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -836,6 +836,7 @@ fun SellerInvoicesBottomSheet(
                 ) {
                     items(filteredInvoiceCards, key = { it.invoice.id }) { cardUiModel ->
                         val invoice = cardUiModel.invoice
+                        Box(modifier = Modifier.testTag("seller_invoice_card_${invoice.id}")) {
                         InvoiceCardItem(
                             cardUiModel = cardUiModel,
                             onViewDetails = { invoiceForDetails = invoice },
@@ -873,12 +874,14 @@ fun SellerInvoicesBottomSheet(
                                 }
                             }
                         )
+                        }
                     }
                     if (isLoadingMoreInvoices) {
                         item(key = "loading_more_invoices") {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .testTag("seller_invoices_loading_more")
                                     .padding(vertical = 12.dp),
                                 contentAlignment = Alignment.Center
                             ) {

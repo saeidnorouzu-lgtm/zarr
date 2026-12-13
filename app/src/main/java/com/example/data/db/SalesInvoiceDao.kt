@@ -143,15 +143,23 @@ interface SalesInvoiceDao {
         """
         SELECT * FROM sales_invoices
         WHERE customerId = 0
-          AND (customerPhone IN (:phone1, :phone2)
-               OR customerPhone GLOB '*[^0-9]*'
-               OR (TRIM(customerPhone) = '' AND TRIM(customerName) = :customerName COLLATE NOCASE))
+          AND (
+              (:phone1 != '' AND customerPhone IN (:phone1, :phone2))
+              OR customerPhone GLOB '*[^0-9]*'
+              OR ((:phone1 = '' OR customerPhone = '') AND :customerName != '' AND (
+                  TRIM(customerName) = :customerName COLLATE NOCASE
+                  OR customerName LIKE '%' || :escapedName || '%' ESCAPE '\'
+                  OR :unicodeNameFallback = 1
+              ))
+          )
         """
     )
     suspend fun getLegacyUnlinkedInvoicesForCustomer(
         phone1: String,
         phone2: String,
-        customerName: String
+        customerName: String,
+        escapedName: String,
+        unicodeNameFallback: Int
     ): List<SalesInvoiceEntity>
 
     @Query(
@@ -162,9 +170,15 @@ interface SalesInvoiceDao {
           AND remainingAmount > :tolerance
           AND (customerId = :customerId
                OR (customerId = 0
-                   AND (customerPhone IN (:phone1, :phone2)
-                        OR customerPhone GLOB '*[^0-9]*'
-                        OR (TRIM(customerPhone) = '' AND TRIM(customerName) = :customerName COLLATE NOCASE))))
+                   AND (
+                       (:phone1 != '' AND customerPhone IN (:phone1, :phone2))
+                       OR customerPhone GLOB '*[^0-9]*'
+                       OR ((:phone1 = '' OR customerPhone = '') AND :customerName != '' AND (
+                           TRIM(customerName) = :customerName COLLATE NOCASE
+                           OR customerName LIKE '%' || :escapedName || '%' ESCAPE '\'
+                           OR :unicodeNameFallback = 1
+                       ))
+                   )))
         """
     )
     suspend fun getUnsettledInvoicesForCustomerCandidates(
@@ -172,6 +186,8 @@ interface SalesInvoiceDao {
         phone1: String,
         phone2: String,
         customerName: String,
+        escapedName: String,
+        unicodeNameFallback: Int,
         tolerance: Long
     ): List<SalesInvoiceEntity>
 
@@ -204,6 +220,30 @@ interface SalesInvoiceDao {
         t2: String,
         t3: String
     ): List<SalesInvoiceEntity>
+
+    @Query("SELECT * FROM sales_invoices WHERE TRIM(invoiceNumber) = :invoiceNumber COLLATE NOCASE")
+    suspend fun getInvoicesByNumberTrimmedIgnoreCase(invoiceNumber: String): List<SalesInvoiceEntity>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM sales_invoices WHERE TRIM(invoiceNumber) = :invoiceNumber COLLATE NOCASE)")
+    suspend fun existsByInvoiceNumberTrimmedIgnoreCase(invoiceNumber: String): Boolean
+
+    @Query(
+        """
+        SELECT id, timestamp, invoiceNumber, invoiceType, isVoided, replacedByInvoiceNumber, itemsJson, returnedItemsJson
+        FROM sales_invoices
+        WHERE (:hasCursor = 0 OR timestamp < :cursorTimestamp OR (timestamp = :cursorTimestamp AND id < :cursorId))
+          AND LOWER(invoiceType) != 'buy'
+          AND (isVoided = 0 OR (replacedByInvoiceNumber = '' AND returnedItemsJson != ''))
+        ORDER BY timestamp DESC, id DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getActiveSellDeleteCheckPage(
+        hasCursor: Int,
+        cursorTimestamp: Long,
+        cursorId: Long,
+        limit: Int
+    ): List<InvoiceDeleteCheckRow>
 
     @Query(
         """
@@ -303,6 +343,17 @@ data class InvoiceMergeRef(
     val id: Long,
     val invoiceNumber: String,
     val customerId: Long
+)
+
+data class InvoiceDeleteCheckRow(
+    val id: Long,
+    val timestamp: Long,
+    val invoiceNumber: String,
+    val invoiceType: String,
+    val isVoided: Boolean,
+    val replacedByInvoiceNumber: String,
+    val itemsJson: String,
+    val returnedItemsJson: String
 )
 
 data class InvoiceCreditLinkRow(

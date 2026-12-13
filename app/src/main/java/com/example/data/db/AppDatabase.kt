@@ -939,6 +939,19 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_34_35 = object : Migration(34, 35) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // 1) بازسازی بدون اتلاف جدول inventory برای هم‌ترازی COLLATE NOCASE روی ستون barcode (PERF-06)
+                // حفظ مقدار AUTOINCREMENT در sqlite_sequence پیش از حذف جدول تا شناسه‌های حذف‌شده هرگز بازتولید نشوند
+                var previousInventorySeq = 0L
+                var hasSqliteSequence = false
+                db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence' LIMIT 1").use { c ->
+                    hasSqliteSequence = c.moveToFirst()
+                }
+                if (hasSqliteSequence) {
+                    db.query("SELECT seq FROM sqlite_sequence WHERE name = 'inventory' LIMIT 1").use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) {
+                            previousInventorySeq = c.getLong(0)
+                        }
+                    }
+                }
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS `inventory_v35` (
@@ -995,6 +1008,29 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                 db.execSQL("DROP TABLE `inventory`")
                 db.execSQL("ALTER TABLE `inventory_v35` RENAME TO `inventory`")
+                // بازنشانی ایمن sqlite_sequence برای inventory پس از بازسازی جدول
+                var hasSeqAfterRename = hasSqliteSequence
+                if (!hasSeqAfterRename) {
+                    db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence' LIMIT 1").use { c ->
+                        hasSeqAfterRename = c.moveToFirst()
+                    }
+                }
+                if (hasSeqAfterRename) {
+                    var currentMaxId = 0L
+                    db.query("SELECT COALESCE(MAX(id), 0) FROM `inventory`").use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) {
+                            currentMaxId = c.getLong(0)
+                        }
+                    }
+                    val preservedSeq = maxOf(previousInventorySeq, currentMaxId)
+                    db.execSQL("DELETE FROM sqlite_sequence WHERE name IN ('inventory', 'inventory_v35')")
+                    if (preservedSeq > 0L) {
+                        db.execSQL(
+                            "INSERT INTO sqlite_sequence(name, seq) VALUES('inventory', ?)",
+                            arrayOf<Any>(preservedSeq)
+                        )
+                    }
+                }
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_barcode` ON `inventory` (`barcode`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_status_isActive` ON `inventory` (`status`, `isActive`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_location` ON `inventory` (`location`)")

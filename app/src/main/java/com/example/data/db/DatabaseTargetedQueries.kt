@@ -7,14 +7,20 @@ import com.example.data.util.InventoryStockChecker
 import com.example.data.util.InvoicePaymentLogic
 import com.example.ui.components.PersianFormatters
 
+sealed class InventoryLookupResult {
+    data class Found(val item: GoldItemEntity) : InventoryLookupResult()
+    data object NotFound : InventoryLookupResult()
+    data class Ambiguous(val query: String, val matches: List<GoldItemEntity>) : InventoryLookupResult()
+}
+
 /**
  * کوئری‌ها و الگوریتم‌های هدفمند دیتابیس برای حذف اسکن کامل جداول درون financialMutex (PERF-06 و PERF-12)
- * با حفظ ۱۰۰٪ معادل‌بودن رفتاری، اعداد فارسی/عربی، حروف کوچک/بزرگ، سریال‌ها و ساختار JSON فاکتورها.
+ * با حفظ ۱۰۰٪ معادل‌بودن رفتاری، اعداد فارسی/عربی، حروف کوچک/بزرگ، سریال‌ها، ساختار JSON فاکتورها
+ * و سخت‌سازی کامل در برابر بارکدهای قدیمی متداخل (مثلاً zn-dup-99 در کنار ZN-DUP-99).
  */
 object DatabaseTargetedQueries {
 
     private const val STREAM_PAGE_SIZE = 500
-    private const val MAX_DIRECT_TOKEN_PREFILTER_GROUPS = 12
 
     fun escapeSqlLike(raw: String): String = InvoicePaginationRepository.escapeSqlLike(raw)
 
@@ -30,9 +36,117 @@ object DatabaseTargetedQueries {
         return sb.toString()
     }
 
+    private fun normalizeBarcodeChar(ch: Char): Char = when {
+        ch in '۰'..'۹' -> '0' + (ch - '۰')
+        ch in '٠'..'٩' -> '0' + (ch - '٠')
+        else -> ch.uppercaseChar()
+    }
+
+    /**
+     * تطابق بدون از دست رفتن (Lossless) و بدون تخصیص رشته جدید روی JSON خام:
+     * هر توکن نرمال‌شده (حاصل GoldBarcodeUtil.normalizeBarcodeToken که فاصله‌های یونیکد را حذف،
+     * ارقام فارسی/عربی را انگلیسی و حروف را بزرگ می‌کند) را در JSON بررسی می‌کند.
+     * تمام escapeهای JSON از جمله `\t`, `\n`, `\r`, `\f`, `\/`, `\\`, `\"`, `\b` را بدون خطا
+     * تفسیر می‌کند و در صورت وجود escape یونیکد `\u` بلافاصله true برمی‌گرداند تا پارس کامل JSON انجام شود.
+     */
+    internal fun mayJsonContainAnyNormalizedToken(
+        json: String,
+        normalizedTokens: Collection<String>
+    ): Boolean {
+        if (json.isBlank() || normalizedTokens.isEmpty()) return false
+        if (json.contains("\\u")) return true
+
+        val len = json.length
+        for (token in normalizedTokens) {
+            val tLen = token.length
+            if (tLen == 0) continue
+            val firstChar = token[0]
+            var i = 0
+            while (i < len) {
+                val ch = json[i]
+                if (ch.isWhitespace()) {
+                    i++
+                    continue
+                }
+                val decodedStartChar: Char
+                val startStep: Int
+                if (ch == '\\' && i + 1 < len) {
+                    val next = json[i + 1]
+                    if (next == 't' || next == 'n' || next == 'r' || next == 'f') {
+                        i += 2
+                        continue
+                    } else if (next == '/' || next == '\\' || next == '"') {
+                        decodedStartChar = next
+                        startStep = 2
+                    } else if (next == 'b') {
+                        decodedStartChar = '\b'
+                        startStep = 2
+                    } else {
+                        decodedStartChar = ch
+                        startStep = 1
+                    }
+                } else {
+                    decodedStartChar = ch
+                    startStep = 1
+                }
+                if (normalizeBarcodeChar(decodedStartChar) == firstChar) {
+                    var k = 1
+                    var j = i + startStep
+                    while (k < tLen && j < len) {
+                        val cj = json[j]
+                        if (cj.isWhitespace()) {
+                            j++
+                            continue
+                        }
+                        val decodedChar: Char
+                        val step: Int
+                        if (cj == '\\' && j + 1 < len) {
+                            val next = json[j + 1]
+                            if (next == 't' || next == 'n' || next == 'r' || next == 'f') {
+                                j += 2
+                                continue
+                            } else if (next == '/' || next == '\\' || next == '"') {
+                                decodedChar = next
+                                step = 2
+                            } else if (next == 'b') {
+                                decodedChar = '\b'
+                                step = 2
+                            } else {
+                                decodedChar = cj
+                                step = 1
+                            }
+                        } else {
+                            decodedChar = cj
+                            step = 1
+                        }
+                        if (normalizeBarcodeChar(decodedChar) != token[k]) {
+                            break
+                        }
+                        k++
+                        j += step
+                    }
+                    if (k == tLen) return true
+                }
+                i += startStep
+            }
+        }
+        return false
+    }
+
+    private fun hasNonSpaceEdgeWhitespace(raw: String): Boolean {
+        if (raw.isEmpty()) return false
+        val first = raw.first()
+        val last = raw.last()
+        return (first.isWhitespace() && first != ' ') || (last.isWhitespace() && last != ' ')
+    }
+
+    private fun hasUnicodeCaseSensitivityRisk(raw: String): Boolean {
+        return InvoicePaginationRepository.hasNonAsciiCasedChars(raw)
+    }
+
     /**
      * یافتن مشتری بر اساس شماره تلفن نرمال‌شده با استفاده از ایندکس customers(phone)
-     * و پوشش کامل داده‌های قدیمی دارای ارقام فارسی یا فاصله.
+     * و پوشش کامل داده‌های قدیمی دارای ارقام فارسی/عربی یا فاصله.
      */
     suspend fun findCustomerByNormalizedPhone(
         customerDao: CustomerDao,
@@ -61,94 +175,123 @@ object DatabaseTargetedQueries {
     }
 
     /**
-     * بازیابی کالا بر اساس بارکد یا سریال (با حفظ کامل حروف کوچک/بزرگ، اعداد فارسی/عربی،
-     * بارکدهای قدیمی، سریال‌های فعال/فروخته‌شده و شناسه عددی) بدون بارگذاری کل جدول inventory.
+     * بازیابی قطعی و بدون ابهام کالا از لیست حافظه‌ای (هم‌رفتار با resolveInventoryByBarcodeOrSerialStrict):
+     * - اگر دقیقاً یک کالا تطابق داشته باشد -> Found.
+     * - اگر چند کالای متداخل وجود داشته باشد (مثلاً zn-dup-99 و ZN-DUP-99)، تنها در صورت تطابق دقیق
+     *   یکتا (حساس به حروف کوچک/بزرگ روی barcode یا serial یا id عددی) کالا انتخاب می‌شود؛
+     *   در غیر این صورت بدون انتخاب خودسرانه Ambiguous برمی‌گرداند.
      */
-    suspend fun resolveInventoryByBarcodeOrSerial(
+    fun resolveInventoryFromListStrict(
+        items: List<GoldItemEntity>,
+        rawBarcode: String
+    ): InventoryLookupResult {
+        val trimmed = rawBarcode.trim()
+        if (trimmed.isBlank() || items.isEmpty()) return InventoryLookupResult.NotFound
+        val norm = GoldBarcodeUtil.normalizeBarcodeToken(trimmed)
+        if (norm.isBlank()) return InventoryLookupResult.NotFound
+
+        val matched = items.filter { item ->
+            GoldBarcodeUtil.matchesAnyBatchBarcode(item, norm) ||
+                item.barcode.trim().equals(trimmed, ignoreCase = true) ||
+                item.id.toString() == trimmed
+        }.distinctBy { it.id }
+
+        if (matched.isEmpty()) return InventoryLookupResult.NotFound
+        if (matched.size == 1) return InventoryLookupResult.Found(matched.first())
+
+        // تفکیک قطعی بر اساس تطابق دقیق (case-sensitive) بارکد اصلی
+        val exactBarcodeMatches = matched.filter { it.barcode.trim() == trimmed }
+        if (exactBarcodeMatches.size == 1) {
+            return InventoryLookupResult.Found(exactBarcodeMatches.first())
+        }
+
+        // تفکیک قطعی بر اساس تطابق دقیق (case-sensitive) یکی از سریال‌های بسته‌بندی‌شده
+        val exactSerialMatches = matched.filter { item ->
+            item.serialBarcodes.split(",", "،", ";", "\n", "|").any { it.trim() == trimmed } ||
+                item.soldSerialBarcodes.split(",", "،", ";", "\n", "|").any { it.trim() == trimmed }
+        }
+        if (exactSerialMatches.size == 1) {
+            return InventoryLookupResult.Found(exactSerialMatches.first())
+        }
+
+        // تفکیک قطعی بر اساس شناسه عددی یکتا
+        val numericId = trimmed.toLongOrNull()
+        if (numericId != null && numericId > 0L) {
+            val idMatch = matched.firstOrNull { it.id == numericId }
+            if (idMatch != null) return InventoryLookupResult.Found(idMatch)
+        }
+
+        return InventoryLookupResult.Ambiguous(query = trimmed, matches = matched)
+    }
+
+    /**
+     * بازیابی سخت‌گیرانه کالا بر اساس بارکد یا سریال از دیتابیس بدون بارگذاری کل جدول inventory:
+     * - هرگز با LIMIT 1 به صورت خودسرانه یکی از دو بارکد قدیمی متداخل (مثل zn-dup-99 و ZN-DUP-99) را انتخاب نمی‌کند.
+     * - تمام نامزدهای هم‌بارکد/هم‌سریال را جمع‌آوری کرده و نتیجه قطعی (Found / NotFound / Ambiguous) برمی‌گرداند.
+     */
+    suspend fun resolveInventoryByBarcodeOrSerialStrict(
         inventoryDao: InventoryDao,
         rawBarcode: String
-    ): GoldItemEntity? {
+    ): InventoryLookupResult {
         val trimmed = rawBarcode.trim()
-        if (trimmed.isBlank()) return null
+        if (trimmed.isBlank()) return InventoryLookupResult.NotFound
 
         val norm = GoldBarcodeUtil.normalizeBarcodeToken(trimmed)
+        if (norm.isBlank()) return InventoryLookupResult.NotFound
         val persianNorm = PersianFormatters.toPersianDigits(norm)
         val arabicNorm = toArabicIndicDigits(norm)
 
-        // ۱. جستجوی مستقیم ایندکس‌شده روی ستون barcode (COLLATE NOCASE)
-        inventoryDao.findAvailableItemByBarcode(trimmed, norm)?.let { return it }
-        if (persianNorm != trimmed && persianNorm != norm) {
-            inventoryDao.findAvailableItemByBarcode(persianNorm, arabicNorm)?.let { return it }
-        }
+        val candidatesById = LinkedHashMap<Long, GoldItemEntity>()
 
+        // ۱. جستجوی مستقیم ایندکس‌شده روی ستون barcode (COLLATE NOCASE تمام حالات بزرگ/کوچک را برمی‌گرداند)
         val barcodeVariants = listOf(trimmed, norm, persianNorm, arabicNorm)
             .filter { it.isNotBlank() }
             .distinct()
-        val directMatches = inventoryDao.getItemsByBarcodes(barcodeVariants)
-        if (directMatches.isNotEmpty()) {
-            resolveInventoryFromCandidates(directMatches, trimmed)?.let { return it }
-        }
+        inventoryDao.getItemsByBarcodes(barcodeVariants).forEach { candidatesById[it.id] = it }
 
         // ۲. بررسی شناسه عددی مستقیم (PK lookup)
         val numericId = trimmed.toLongOrNull() ?: norm.toLongOrNull()
         if (numericId != null && numericId > 0L) {
-            inventoryDao.getItemById(numericId)?.let { return it }
+            inventoryDao.getItemById(numericId)?.let { candidatesById[it.id] = it }
         }
 
         // ۳. جستجوی هدفمند در ردیف‌های دارای سریال بسته‌بندی‌شده (فعال یا فروخته‌شده)
         val escapedNorm = escapeSqlLike(norm)
         val escapedRaw = escapeSqlLike(trimmed)
         if (escapedNorm.isNotEmpty() || escapedRaw.isNotEmpty()) {
-            val serialMatches = inventoryDao.getItemsWithSerialToken(
+            inventoryDao.getItemsWithSerialToken(
                 escapedToken1 = escapedNorm.ifEmpty { escapedRaw },
                 escapedToken2 = escapedRaw.ifEmpty { escapedNorm }
-            )
-            if (serialMatches.isNotEmpty()) {
-                resolveInventoryFromCandidates(serialMatches, trimmed)?.let { return it }
-            }
+            ).forEach { candidatesById[it.id] = it }
             if (persianNorm != norm && persianNorm.isNotBlank()) {
-                val persianSerialMatches = inventoryDao.getItemsWithSerialToken(
+                inventoryDao.getItemsWithSerialToken(
                     escapedToken1 = escapeSqlLike(persianNorm),
                     escapedToken2 = escapeSqlLike(arabicNorm)
-                )
-                if (persianSerialMatches.isNotEmpty()) {
-                    resolveInventoryFromCandidates(persianSerialMatches, trimmed)?.let { return it }
-                }
+                ).forEach { candidatesById[it.id] = it }
             }
         }
 
-        // ۴. پوشش نهایی بارکدهای قدیمی غیرمتعارف (مثلاً دارای فاصله در وسط بارکد)
+        // ۴. پوشش بارکدهای قدیمی غیرمتعارف (مثلاً دارای فاصله در وسط بارکد یا کاراکترهای غیرASCII)
+        // اگر نامزدی یافت نشد یا ورودی غیرمتعارف است یا جدول رکورد غیرمتعارف دارد، بررسی شود تا هیچ برخوردی پنهان نماند
         val nonStandardCandidates = inventoryDao.getItemsWithNonStandardBarcodesOrSerials()
-        return resolveInventoryFromCandidates(nonStandardCandidates, trimmed)
+        nonStandardCandidates.forEach { candidatesById[it.id] = it }
+
+        return resolveInventoryFromListStrict(candidatesById.values.toList(), trimmed)
     }
 
-    private fun resolveInventoryFromCandidates(
-        items: List<GoldItemEntity>,
+    /**
+     * بازیابی کالا بر اساس بارکد یا سریال (در صورت ابهام بین دو بارکد قدیمی متداخل، null برمی‌گرداند
+     * و هرگز یکی را خودسرانه انتخاب نمی‌کند).
+     */
+    suspend fun resolveInventoryByBarcodeOrSerial(
+        inventoryDao: InventoryDao,
         rawBarcode: String
     ): GoldItemEntity? {
-        if (items.isEmpty()) return null
-        val trimmed = rawBarcode.trim()
-        val norm = GoldBarcodeUtil.normalizeBarcodeToken(trimmed)
-        if (norm.isBlank()) return null
-
-        val matched = items.filter { item ->
-            GoldBarcodeUtil.matchesAnyBatchBarcode(item, norm) ||
-                item.barcode.trim().equals(trimmed, ignoreCase = true) ||
-                item.id.toString() == trimmed
+        return when (val result = resolveInventoryByBarcodeOrSerialStrict(inventoryDao, rawBarcode)) {
+            is InventoryLookupResult.Found -> result.item
+            is InventoryLookupResult.NotFound,
+            is InventoryLookupResult.Ambiguous -> null
         }
-        if (matched.isEmpty()) return null
-        return matched.sortedWith(
-            compareByDescending<GoldItemEntity> { it.isActive }
-                .thenBy {
-                    when (it.status) {
-                        GoldItemEntity.STATUS_IN_SALE -> 0
-                        GoldItemEntity.STATUS_AVAILABLE -> 1
-                        else -> 2
-                    }
-                }
-                .thenByDescending { it.quantity }
-                .thenByDescending { it.id }
-        ).first()
     }
 
     /**
@@ -166,7 +309,6 @@ object DatabaseTargetedQueries {
         if (normalizedTokens.isEmpty()) return false
         val tokenSet = normalizedTokens.toSet()
 
-        // ۱. بررسی سریع روی ستون ایندکس‌شده barcode (هم انگلیسی و هم ارقام فارسی/عربی)
         val lookupVariants = buildList(normalizedTokens.size * 3) {
             for (t in normalizedTokens) {
                 add(t)
@@ -188,7 +330,6 @@ object DatabaseTargetedQueries {
             }
         }
 
-        // ۲. بررسی در ردیف‌های دارای سریال بسته‌بندی‌شده
         for (t in normalizedTokens) {
             val escapedEng = escapeSqlLike(t)
             val escapedFa = escapeSqlLike(PersianFormatters.toPersianDigits(t))
@@ -202,7 +343,6 @@ object DatabaseTargetedQueries {
             }
         }
 
-        // ۳. بررسی رکوردهای قدیمی با فاصله در بارکد
         val nonStandard = inventoryDao.getItemsWithNonStandardBarcodesOrSerials()
         return nonStandard.any { item ->
             item.id != excludeItemId &&
@@ -240,7 +380,6 @@ object DatabaseTargetedQueries {
             }
         }.distinct()
         if (candidateCodes.isEmpty()) return null
-        val candidateSet = candidateCodes.toSet()
 
         val lookupVariants = buildList(candidateCodes.size * 3) {
             for (t in candidateCodes) {
@@ -282,7 +421,7 @@ object DatabaseTargetedQueries {
             if (hit != null) return hit
         }
 
-        return if (candidateSet.isEmpty()) null else null
+        return null
     }
 
     /**
@@ -333,9 +472,13 @@ object DatabaseTargetedQueries {
     }
 
     /**
-     * بررسی مجوز حذف کالای انبار بدون بارگذاری تمام ۵۰٬۰۰۰ فاکتور در RAM.
-     * نکته حیاتی: SQL LIKE صرفاً به‌عنوان پیش‌فیلتر ایمن (همراه با پوشش ارقام فارسی و escape اسلش JSON)
-     * به کار می‌رود و تصمیم قطعی منحصراً پس از پارس ساختاری JSON در InventoryStockChecker گرفته می‌شود.
+     * بررسی ۱۰۰٪ بدون اتلاف (Lossless) مجوز حذف کالای انبار بدون بارگذاری کل ۵۰٬۰۰۰ فاکتور در RAM:
+     * - مراحل ۱ تا ۳ (وضعیت‌های قفل‌شده و سبد باز) در O(1) بدون دسترسی به جدول فاکتورها.
+     * - مرحله ۴ الف: بررسی سریع شماره فاکتور متصل با `TRIM(invoiceNumber) = :soldInvNo COLLATE NOCASE`.
+     * - مرحله ۴ ب: اسکن صفحه‌بندی‌شده سبک (فقط ۷ ستون ضروری در صفحات ۵۰۰ تایی با مصرف حافظه ثابت ~۱MB)
+     *   همراه با پیش‌فیلتر ریاضیِ بدون اتلاف روی جریان کاراکترهای نرمال‌شده (پوشش کامل فاصله داخلی،
+     *   فاصله‌های یونیکد، ارقام فارسی/عربی، حروف کوچک/بزرگ، escape اسلش/یونیکد، سریال‌ها و پیشوند id)
+     *   و تصمیم نهایی دقیقاً هم‌ارز با InventoryStockChecker.checkDeletePermission.
      */
     suspend fun checkInventoryDeletePermissionTargeted(
         salesInvoiceDao: SalesInvoiceDao,
@@ -357,19 +500,15 @@ object DatabaseTargetedQueries {
             )
         }
 
-        val candidatesById = LinkedHashMap<Long, SalesInvoiceEntity>()
-
-        // ۱. بررسی سریع و ایندکس‌شده شماره فاکتور فروش متصل
+        // ۴-الف: بررسی سریع شماره فاکتور فروش متصل (با TRIM و ignoreCase)
         val soldInvNo = item.soldInvoiceNumber.trim()
         if (soldInvNo.isNotBlank()) {
-            salesInvoiceDao.getInvoicesByNumber(soldInvNo).forEach { inv ->
-                candidatesById[inv.id] = inv
-            }
-            if (candidatesById.isNotEmpty()) {
+            val quickByNo = salesInvoiceDao.getInvoicesByNumberTrimmedIgnoreCase(soldInvNo)
+            if (quickByNo.isNotEmpty()) {
                 val quickDecision = InventoryStockChecker.checkDeletePermission(
                     item = item,
                     activeInvoiceCartItems = activeInvoiceCartItems,
-                    allSalesInvoices = candidatesById.values.toList()
+                    allSalesInvoices = quickByNo
                 )
                 if (quickDecision is InventoryStockChecker.DeleteDecision.Blocked) {
                     return quickDecision
@@ -377,56 +516,89 @@ object DatabaseTargetedQueries {
             }
         }
 
-        // ۲. استخراج توکن‌های حداقلی برای پیش‌فیلتر ایمن روی itemsJson
-        val minimalTokens = extractMinimalSearchTokensForBatches(listOf(item))
-        if (minimalTokens == null) {
-            // حالت نادر: بارکد خالی یا تعداد بسیار زیاد سریال مستقل -> اسکن صفحه‌بندی‌شده کم‌حافظه با خروج زودهنگام
-            var lastId = 0L
-            while (true) {
-                val page = salesInvoiceDao.getActiveSellInvoicesPage(lastId, STREAM_PAGE_SIZE)
-                if (page.isEmpty()) break
-                val pageDecision = InventoryStockChecker.checkDeletePermission(
-                    item = item,
-                    activeInvoiceCartItems = activeInvoiceCartItems,
-                    allSalesInvoices = page
-                )
-                if (pageDecision is InventoryStockChecker.DeleteDecision.Blocked) {
-                    return pageDecision
-                }
-                lastId = page.last().id
-                if (page.size < STREAM_PAGE_SIZE) break
-            }
-            return InventoryStockChecker.checkDeletePermission(
-                item = item,
-                activeInvoiceCartItems = activeInvoiceCartItems,
-                allSalesInvoices = emptyList()
+        // ۴-ب: پیمایش صفحه‌بندی‌شده سبک و ۱۰۰٪ بدون اتلاف (حداکثر ۵۰۰ ردیف ۷-ستونی در لحظه)
+        val batchTokens = GoldBarcodeUtil.resolveAllBatchBarcodes(item)
+        val needFullSoldNoScan = soldInvNo.isNotBlank() &&
+            (hasNonSpaceEdgeWhitespace(item.soldInvoiceNumber) || hasUnicodeCaseSensitivityRisk(soldInvNo))
+        var firstItemMatchInvoiceNumber: String? = null
+
+        var hasCursor = 0
+        var cursorTs = Long.MAX_VALUE
+        var cursorId = Long.MAX_VALUE
+        while (true) {
+            val page = salesInvoiceDao.getActiveSellDeleteCheckPage(
+                hasCursor = hasCursor,
+                cursorTimestamp = cursorTs,
+                cursorId = cursorId,
+                limit = STREAM_PAGE_SIZE
             )
+            if (page.isEmpty()) break
+
+            for (row in page) {
+                if (row.invoiceType.equals("BUY", ignoreCase = true)) continue
+
+                val sameSoldNo = soldInvNo.isNotBlank() &&
+                    row.invoiceNumber.trim().equals(soldInvNo, ignoreCase = true)
+
+                val mightMatchItems = batchTokens.isNotEmpty() &&
+                    row.itemsJson.isNotBlank() &&
+                    mayJsonContainAnyNormalizedToken(row.itemsJson, batchTokens)
+
+                if (!sameSoldNo && !mightMatchItems) continue
+
+                val parsedItems = if (row.itemsJson.isNotBlank()) {
+                    InvoiceGoldItem.listFromJson(row.itemsJson)
+                } else {
+                    emptyList()
+                }
+                val effectiveActiveItems = when {
+                    !row.isVoided -> parsedItems
+                    row.replacedByInvoiceNumber.isNotBlank() -> emptyList()
+                    row.returnedItemsJson.isNotBlank() && parsedItems.isNotEmpty() -> {
+                        val retItems = InvoiceGoldItem.listFromJson(row.returnedItemsJson)
+                        InvoiceGoldItem.computeRemainingItemsAfterReturn(parsedItems, retItems)
+                    }
+                    else -> emptyList()
+                }
+
+                val isInvoiceStillActive = !row.isVoided || effectiveActiveItems.isNotEmpty()
+                if (!isInvoiceStillActive) continue
+
+                if (sameSoldNo && (!row.isVoided || effectiveActiveItems.any { it.containsAnyBatchMatch(item) })) {
+                    return InventoryStockChecker.DeleteDecision.Blocked(
+                        reason = "این کالا متصل به فاکتور فعال شماره ${row.invoiceNumber} است. برای جلوگیری از اختلال در کاردکس و مرجوعی، ابتدا فاکتور مربوطه را ابطال یا حذف کنید."
+                    )
+                }
+
+                if (firstItemMatchInvoiceNumber == null && effectiveActiveItems.any { it.containsAnyBatchMatch(item) }) {
+                    firstItemMatchInvoiceNumber = row.invoiceNumber
+                    if (!needFullSoldNoScan) {
+                        val subjectLabel = if (item.status == GoldItemEntity.STATUS_SOLD) "این کالا" else "بخشی از این پارت"
+                        return InventoryStockChecker.DeleteDecision.Blocked(
+                            reason = "$subjectLabel متصل به فاکتور فعال شماره $firstItemMatchInvoiceNumber است. برای جلوگیری از اختلال در کاردکس و مرجوعی، ابتدا فاکتور مربوطه را ابطال یا حذف کنید."
+                        )
+                    }
+                }
+            }
+
+            val lastRow = page.last()
+            hasCursor = 1
+            cursorTs = lastRow.timestamp
+            cursorId = lastRow.id
+            if (page.size < STREAM_PAGE_SIZE) break
         }
 
-        for (token in minimalTokens) {
-            val variants = buildJsonLikeVariants(token)
-            val matched = salesInvoiceDao.getActiveSellInvoicesMatchingTokens(
-                t1 = variants[0],
-                t2 = variants[1],
-                t3 = variants[2]
+        if (firstItemMatchInvoiceNumber != null) {
+            val subjectLabel = if (item.status == GoldItemEntity.STATUS_SOLD) "این کالا" else "بخشی از این پارت"
+            return InventoryStockChecker.DeleteDecision.Blocked(
+                reason = "$subjectLabel متصل به فاکتور فعال شماره $firstItemMatchInvoiceNumber است. برای جلوگیری از اختلال در کاردکس و مرجوعی، ابتدا فاکتور مربوطه را ابطال یا حذف کنید."
             )
-            matched.forEach { inv -> candidatesById[inv.id] = inv }
-            if (matched.isNotEmpty()) {
-                val interim = InventoryStockChecker.checkDeletePermission(
-                    item = item,
-                    activeInvoiceCartItems = activeInvoiceCartItems,
-                    allSalesInvoices = candidatesById.values.toList()
-                )
-                if (interim is InventoryStockChecker.DeleteDecision.Blocked) {
-                    return interim
-                }
-            }
         }
 
         return InventoryStockChecker.checkDeletePermission(
             item = item,
             activeInvoiceCartItems = activeInvoiceCartItems,
-            allSalesInvoices = candidatesById.values.toList()
+            allSalesInvoices = emptyList()
         )
     }
 
@@ -441,13 +613,13 @@ object DatabaseTargetedQueries {
     ): Boolean {
         if (familyBatches.isEmpty()) return false
 
-        // ۱. بررسی سریع و ایندکس‌شده شماره فاکتورهای فروش ثبت‌شده روی پارت‌ها
+        // ۱. بررسی سریع و ایندکس‌شده شماره فاکتورهای فروش ثبت‌شده روی پارت‌ها (با TRIM و ignoreCase)
         val soldNumbers = familyBatches
             .map { it.soldInvoiceNumber.trim() }
             .filter { it.isNotBlank() }
             .distinct()
         for (invNo in soldNumbers) {
-            if (salesInvoiceDao.existsByInvoiceNumber(invNo)) {
+            if (salesInvoiceDao.existsByInvoiceNumberTrimmedIgnoreCase(invNo)) {
                 return true
             }
         }
@@ -467,7 +639,7 @@ object DatabaseTargetedQueries {
             for (inv in page) {
                 val matchSoldNum = familyBatches.any { b ->
                     inv.invoiceNumber.isNotBlank() && b.soldInvoiceNumber.isNotBlank() &&
-                        inv.invoiceNumber.trim() == b.soldInvoiceNumber.trim()
+                        inv.invoiceNumber.trim().equals(b.soldInvoiceNumber.trim(), ignoreCase = true)
                 }
                 if (matchSoldNum) return true
 
@@ -512,57 +684,21 @@ object DatabaseTargetedQueries {
         return false
     }
 
-    /**
-     * استخراج کوچک‌ترین مجموعه توکن‌های پوشش‌دهنده برای پیش‌فیلتر ایمن SQL LIKE.
-     * اگر هر پارت بارکد خالی داشت یا تعداد توکن‌های مستقل از حد مجاز بیشتر شد، null برمی‌گرداند تا اسکن صفحه‌بندی‌شده اجرا شود.
-     */
-    private fun extractMinimalSearchTokensForBatches(batches: List<GoldItemEntity>): List<String>? {
-        val allTokens = LinkedHashSet<String>()
-        for (batch in batches) {
-            val resolved = GoldBarcodeUtil.resolveAllBatchBarcodes(batch)
-            if (resolved.isEmpty()) return null
-            // اگر بارکد اصلی پارت شامل کاراکتر غیرمعمول یا فاصله باشد، به fallback صفحه‌بندی‌شده برو
-            if (batch.barcode.contains(' ')) return null
-            allTokens.addAll(resolved)
-        }
-        // حذف توکن‌های زیرمجموعه: اگر "ZN-001" وجود دارد، "ZN-001-S1" به‌طور خودکار با LIKE '%ZN-001%' پوشش داده می‌شود
-        val sortedByLen = allTokens.sortedBy { it.length }
-        val minimal = mutableListOf<String>()
-        for (tok in sortedByLen) {
-            if (minimal.none { shorter -> tok.contains(shorter, ignoreCase = true) }) {
-                minimal.add(tok)
-            }
-        }
-        if (minimal.isEmpty() || minimal.size > MAX_DIRECT_TOKEN_PREFILTER_GROUPS) {
-            return null
-        }
-        return minimal
-    }
-
-    private fun buildJsonLikeVariants(normToken: String): Array<String> {
-        val escapedEng = escapeSqlLike(normToken)
-        val persian = PersianFormatters.toPersianDigits(normToken)
-        val escapedFa = if (persian != normToken) escapeSqlLike(persian) else ""
-        // در org.json کاراکتر '/' می‌تواند به‌صورت '\/' ذخیره شود
-        val jsonEscapedSlash = if (normToken.contains('/')) {
-            escapeSqlLike(normToken.replace("/", "\\/"))
-        } else {
-            val arabic = toArabicIndicDigits(normToken)
-            if (arabic != normToken) escapeSqlLike(arabic) else ""
-        }
-        return arrayOf(escapedEng, escapedFa, jsonEscapedSlash)
-    }
-
     suspend fun findLegacyUnlinkedInvoicesForCustomer(
         salesInvoiceDao: SalesInvoiceDao,
         customer: CustomerEntity
     ): List<SalesInvoiceEntity> {
         val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone).trim()
         val persianPhone = PersianFormatters.toPersianDigits(cleanPhone)
+        val cleanName = customer.name.trim()
+        val escapedName = escapeSqlLike(cleanName)
+        val unicodeFallback = if (cleanName.isNotEmpty() && hasUnicodeCaseSensitivityRisk(cleanName)) 1 else 0
         val candidates = salesInvoiceDao.getLegacyUnlinkedInvoicesForCustomer(
             phone1 = cleanPhone,
             phone2 = persianPhone,
-            customerName = customer.name.trim()
+            customerName = cleanName,
+            escapedName = escapedName,
+            unicodeNameFallback = unicodeFallback
         )
         return candidates.filter { inv ->
             inv.customerId == 0L && CustomerCreditCalculator.invoiceBelongsToCustomer(inv, customer)
@@ -575,10 +711,15 @@ object DatabaseTargetedQueries {
     ): List<CustomerCreditEntity> {
         val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone).trim()
         val persianPhone = PersianFormatters.toPersianDigits(cleanPhone)
+        val cleanName = customer.name.trim()
+        val escapedName = escapeSqlLike(cleanName)
+        val unicodeFallback = if (cleanName.isNotEmpty() && hasUnicodeCaseSensitivityRisk(cleanName)) 1 else 0
         val candidates = customerCreditDao.getLegacyUnlinkedCreditsForCustomer(
             phone1 = cleanPhone,
             phone2 = persianPhone,
-            customerName = customer.name.trim()
+            customerName = cleanName,
+            escapedName = escapedName,
+            unicodeNameFallback = unicodeFallback
         )
         return candidates.filter { cr ->
             cr.customerId == 0L && CustomerCreditCalculator.creditBelongsToCustomer(cr, customer)
@@ -591,11 +732,16 @@ object DatabaseTargetedQueries {
     ): Int {
         val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone).trim()
         val persianPhone = PersianFormatters.toPersianDigits(cleanPhone)
+        val cleanName = customer.name.trim()
+        val escapedName = escapeSqlLike(cleanName)
+        val unicodeFallback = if (cleanName.isNotEmpty() && hasUnicodeCaseSensitivityRisk(cleanName)) 1 else 0
         val candidates = salesInvoiceDao.getUnsettledInvoicesForCustomerCandidates(
             customerId = customer.id,
             phone1 = cleanPhone,
             phone2 = persianPhone,
-            customerName = customer.name.trim(),
+            customerName = cleanName,
+            escapedName = escapedName,
+            unicodeNameFallback = unicodeFallback,
             tolerance = InvoicePaymentLogic.SETTLEMENT_TOLERANCE
         )
         return candidates.count { inv ->
@@ -612,11 +758,16 @@ object DatabaseTargetedQueries {
     ): Int {
         val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone).trim()
         val persianPhone = PersianFormatters.toPersianDigits(cleanPhone)
+        val cleanName = customer.name.trim()
+        val escapedName = escapeSqlLike(cleanName)
+        val unicodeFallback = if (cleanName.isNotEmpty() && hasUnicodeCaseSensitivityRisk(cleanName)) 1 else 0
         val candidates = customerCreditDao.getActiveCreditsForCustomerCandidates(
             customerId = customer.id,
             phone1 = cleanPhone,
             phone2 = persianPhone,
-            customerName = customer.name.trim()
+            customerName = cleanName,
+            escapedName = escapedName,
+            unicodeNameFallback = unicodeFallback
         )
         return candidates.count { credit ->
             CustomerCreditCalculator.isCreditCurrentlyActive(credit) &&
