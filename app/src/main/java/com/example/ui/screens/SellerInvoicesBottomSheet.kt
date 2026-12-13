@@ -307,6 +307,7 @@ fun SellerInvoicesBottomSheet(
                 s.hasMore &&
                 !s.isRefreshing &&
                 !s.isLoadingMore &&
+                !s.isRefreshError &&
                 !s.autoLoadMorePaused &&
                 s.lastCursorId > 0L
         }.collect { shouldLoadMore ->
@@ -837,6 +838,37 @@ fun SellerInvoicesBottomSheet(
                     }
                 }
             } else {
+                if (paginationState.isRefreshError && paginationState.lastErrorMessage != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFEF4444).copy(alpha = 0.12f))
+                            .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "خطا در تازه‌سازی فهرست فاکتورها",
+                            color = colors.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        TextButton(
+                            onClick = { paginationController.retry() },
+                            modifier = Modifier.testTag("seller_invoices_retry_refresh_banner")
+                        ) {
+                            Text(
+                                text = "تلاش مجدد",
+                                color = GoldPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
@@ -906,7 +938,7 @@ fun SellerInvoicesBottomSheet(
                                 )
                             }
                         }
-                    } else if (paginationState.autoLoadMorePaused && paginationState.lastErrorMessage != null && paginationState.hasMore) {
+                    } else if (!paginationState.isRefreshError && paginationState.autoLoadMorePaused && paginationState.lastErrorMessage != null && paginationState.hasMore) {
                         item(key = "retry_load_more_invoices") {
                             Box(
                                 modifier = Modifier

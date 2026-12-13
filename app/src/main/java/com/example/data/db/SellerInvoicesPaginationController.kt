@@ -194,6 +194,7 @@ class SellerInvoicesPaginationController(
                                 isRefreshing = false,
                                 showBlockingLoading = false,
                                 isLoadingMore = false,
+                                autoLoadMorePaused = true,
                                 isRefreshError = true,
                                 lastErrorMessage = t.message ?: t::class.java.simpleName
                             )
@@ -239,6 +240,7 @@ class SellerInvoicesPaginationController(
             val snap = _state.value
             if (snap.isRefreshing ||
                 snap.isLoadingMore ||
+                snap.isRefreshError ||
                 !snap.hasMore ||
                 snap.lastCursorId <= 0L ||
                 snap.activeGeneration == 0L ||

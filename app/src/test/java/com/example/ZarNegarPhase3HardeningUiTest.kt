@@ -678,4 +678,104 @@ class ZarNegarPhase3HardeningUiTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun t05_sameFilterRefreshFailureOnNonEmptyListBlocksLoadMorePreservesListAndRecoversCleanly(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            fun card(id: Long, ts: Long, name: String): InvoiceCardUiModel =
+                SellerInvoicesListProcessor.buildCardUiModel(
+                    makeInvoice("INV-$id", name, ts).copy(id = id)
+                )
+
+            var refreshAttempt = 0
+            var loadMoreCalls = 0
+
+            val controller = SellerInvoicesPaginationController(
+                scope = scope,
+                pageSize = 2
+            ) { _, _, _, _, cursorId, _ ->
+                if (cursorId == null) {
+                    refreshAttempt++
+                    when (refreshAttempt) {
+                        1 -> InvoicePageResult(
+                            items = listOf(card(100L, 10_000L, "اول"), card(99L, 9_000L, "دوم")),
+                            hasMore = true,
+                            lastTimestamp = 9_000L,
+                            lastId = 99L
+                        )
+                        2 -> throw IllegalStateException("Same-filter refresh DB failure")
+                        else -> InvoicePageResult(
+                            items = listOf(card(101L, 11_000L, "جدید"), card(100L, 10_000L, "اول"), card(99L, 9_000L, "دوم")),
+                            hasMore = true,
+                            lastTimestamp = 9_000L,
+                            lastId = 99L
+                        )
+                    }
+                } else {
+                    loadMoreCalls++
+                    when (cursorId) {
+                        99L -> InvoicePageResult(
+                            items = listOf(card(98L, 8_000L, "سوم"), card(97L, 7_000L, "چهارم")),
+                            hasMore = true,
+                            lastTimestamp = 7_000L,
+                            lastId = 97L
+                        )
+                        97L -> InvoicePageResult(
+                            items = listOf(card(96L, 6_000L, "پنجم")),
+                            hasMore = false,
+                            lastTimestamp = 6_000L,
+                            lastId = 96L
+                        )
+                        else -> InvoicePageResult(emptyList(), false, 0L, 0L)
+                    }
+                }
+            }
+
+            // ۱) بارگذاری موفق اولیه: لیست غیرخالی با hasMore = true
+            controller.requestRefresh(0, "ALL", "", visibleEndIndex = -1).join()
+            assertEquals(listOf(100L, 99L), controller.state.value.items.map { it.invoice.id })
+            assertTrue(controller.state.value.hasMore)
+            assertFalse(controller.state.value.isRefreshError)
+            assertFalse(controller.state.value.autoLoadMorePaused)
+
+            // ۲) شکست Refresh با فیلتر ثابت و لیست غیرخالی -> لیست حفظ می‌شود، خطا ثبت می‌شود و LoadMore کاملاً مسدود می‌شود
+            controller.requestRefresh(0, "ALL", "", visibleEndIndex = 1).join()
+            val failedState = controller.state.value
+            assertEquals("Existing list items must be preserved on same-filter Refresh failure", listOf(100L, 99L), failedState.items.map { it.invoice.id })
+            assertTrue("hasMore must remain intact", failedState.hasMore)
+            assertTrue("isRefreshError must be true", failedState.isRefreshError)
+            assertTrue("autoLoadMorePaused must be true after Refresh failure", failedState.autoLoadMorePaused)
+            assertTrue(failedState.lastErrorMessage?.contains("Same-filter refresh DB failure") == true)
+            assertFalse(failedState.isRefreshing)
+            assertFalse(failedState.showBlockingLoading)
+
+            // ۳) تلاش برای LoadMore (هم خودکار و هم دستی) تا پیش از Refresh موفق ممنوع است و خطای Refresh را پاک نمی‌کند
+            assertEquals(null, controller.requestLoadMore(isManualRetry = false))
+            assertEquals(null, controller.requestLoadMore(isManualRetry = true))
+            assertEquals("LoadMore must NOT execute while Refresh is in error state", 0, loadMoreCalls)
+            assertTrue("Refresh error must NOT be cleared by blocked LoadMore", controller.state.value.isRefreshError)
+            assertTrue(controller.state.value.lastErrorMessage?.contains("Same-filter refresh DB failure") == true)
+
+            // ۴) Retry موفق Refresh -> خطا پاک می‌شود و لیست به‌روزرسانی می‌گردد
+            val retryJob = controller.retry()
+            assertTrue("retry() must launch Refresh recovery", retryJob != null)
+            retryJob!!.join()
+            val recoveredState = controller.state.value
+            assertFalse(recoveredState.isRefreshError)
+            assertFalse(recoveredState.autoLoadMorePaused)
+            assertEquals(null, recoveredState.lastErrorMessage)
+            assertEquals(listOf(101L, 100L, 99L), recoveredState.items.map { it.invoice.id })
+            assertTrue(recoveredState.hasMore)
+
+            // ۵) پس از Retry موفق، ادامه صفحه‌بندی تا انتها بدون رکورد تکراری یا جاافتاده
+            controller.requestLoadMore()!!.join()
+            controller.requestLoadMore()!!.join()
+            assertEquals(2, loadMoreCalls)
+            assertFalse(controller.state.value.hasMore)
+            assertEquals(listOf(101L, 100L, 99L, 98L, 97L, 96L), controller.state.value.items.map { it.invoice.id })
+        } finally {
+            scope.cancel()
+        }
+    }
 }
