@@ -16,8 +16,14 @@ data class SellerInvoicesPaginationState(
     val hasMore: Boolean = false,
     val lastCursorTimestamp: Long = 0L,
     val lastCursorId: Long = 0L,
+    /** هر زمان هر عملیات Refresh (چه با تغییر فیلتر و چه تازه‌سازی پس‌زمینه با فیلتر ثابت) در حال اجرا باشد true است. */
     val isRefreshing: Boolean = true,
+    /** تنها برای نمایش نشانگر بارگذاری تمام‌صفحه (بارگذاری اولیه یا تغییر فیلتر) true است تا در تازه‌سازی عادی، لیست و اسکرول پرش نداشته باشند. */
+    val showBlockingLoading: Boolean = true,
     val isLoadingMore: Boolean = false,
+    /** پس از خطای LoadMore برابر true می‌شود تا از حلقه Retry خودکار بی‌پایان جلوگیری شود؛ با تلاش مجدد دستی یا Refresh پاک می‌شود. */
+    val autoLoadMorePaused: Boolean = false,
+    val isRefreshError: Boolean = false,
     val loadedWindowSize: Int = InvoicePaginationRepository.DEFAULT_PAGE_SIZE,
     val activeFilterKey: String = "",
     val activeGeneration: Long = 0L,
@@ -26,11 +32,13 @@ data class SellerInvoicesPaginationState(
 
 /**
  * هماهنگ‌کننده تک‌مسیره و مقاوم در برابر Race Condition برای Refresh و LoadMore لیست فاکتورها:
- * - تنها یک generation یکنواخت افزایشی (`requestGeneration`) تمام درخواست‌ها را اعتبارسنجی می‌کند.
- * - تغییر فیلتر/جستجو یا invalidation دیتابیس، هر عملیات LoadMore یا Refresh قدیمی در حال اجرا را
- *   بلافاصله لغو می‌کند تا هیچ نتیجه قدیمی وارد وضعیت جدید نشود.
- * - آزادسازی پرچم‌های `isRefreshing` و `isLoadingMore` با `try / finally` در صورت خطا یا لغو تضمین می‌شود.
- * - LoadMore هرگز خود را در اثر تغییر وضعیت `isLoadingMore` لغو نمی‌کند.
+ * - وضعیت اجرای Refresh (`isRefreshing`) از نمایش Loading تمام‌صفحه (`showBlockingLoading`) کاملاً تفکیک شده است.
+ * - هنگام اجرای هر Refresh (حتی با فیلتر ثابت و لیست غیرخالی)، شروع `LoadMore` کاملاً ممنوع است.
+ * - هر درخواست Refresh یا LoadMore شماره نسل یکتا و یکنواخت افزایشی (`requestGeneration`) می‌گیرد و
+ *   تحت قفل `stateLock` در هر لحظه فقط یک درخواست معتبر اجازه تغییر لیست و Cursor را دارد.
+ * - هنگام تغییر فیلتر، آیتم‌های فیلتر قبلی فوراً پاک می‌شوند تا زیر عنوان فیلتر جدید نمایش داده نشوند.
+ * - در صورت خطا، پرچم‌ها با `try / finally` آزاد می‌شوند، حلقه Retry خودکار بی‌پایان ایجاد نمی‌شود و
+ *   امکان تلاش مجدد دستی از طریق `retry()` فراهم است.
  */
 class SellerInvoicesPaginationController(
     private val scope: CoroutineScope,
@@ -57,6 +65,7 @@ class SellerInvoicesPaginationController(
         val filterKey: String get() = "$selectedFilterTab|$selectedTypeFilter|$searchQuery"
     }
 
+    private val stateLock = Any()
     private val requestGeneration = AtomicLong(0L)
     private val _state = MutableStateFlow(
         SellerInvoicesPaginationState(
@@ -67,6 +76,9 @@ class SellerInvoicesPaginationController(
 
     @Volatile
     private var currentParams: QueryParams = QueryParams()
+
+    @Volatile
+    private var lastVisibleEndIndex: Int = -1
 
     @Volatile
     private var activeJob: Job? = null
@@ -82,34 +94,65 @@ class SellerInvoicesPaginationController(
             selectedTypeFilter = selectedTypeFilter,
             searchQuery = searchQuery
         )
-        val gen = requestGeneration.incrementAndGet()
-        val prevState = _state.value
-        val isFilterChanged = nextParams.filterKey != prevState.activeFilterKey
-        currentParams = nextParams
-
-        // لغو قطعی هر Refresh یا LoadMore قبلی در حال اجرا
-        activeJob?.cancel()
-
         val safePageSize = pageSize.coerceAtLeast(1)
-        val targetSize = if (isFilterChanged) {
-            safePageSize
-        } else {
-            computeBoundedRefreshWindow(
-                loadedWindowSize = prevState.loadedWindowSize,
-                visibleEndIndex = visibleEndIndex,
-                safePageSize = safePageSize
-            )
-        }
+        val gen: Long
+        val targetSize: Int
 
-        _state.update { s ->
-            s.copy(
-                activeFilterKey = nextParams.filterKey,
-                activeGeneration = gen,
-                loadedWindowSize = if (isFilterChanged) safePageSize else targetSize,
-                isRefreshing = isFilterChanged || s.items.isEmpty(),
-                isLoadingMore = false,
-                lastErrorMessage = null
-            )
+        synchronized(stateLock) {
+            gen = requestGeneration.incrementAndGet()
+            val prevState = _state.value
+            val isFilterChanged = nextParams.filterKey != prevState.activeFilterKey
+            currentParams = nextParams
+            lastVisibleEndIndex = if (isFilterChanged) -1 else visibleEndIndex
+
+            // لغو قطعی هر Refresh یا LoadMore قبلی در حال اجرا
+            activeJob?.cancel()
+            activeJob = null
+
+            targetSize = if (isFilterChanged) {
+                safePageSize
+            } else {
+                computeBoundedRefreshWindow(
+                    loadedWindowSize = prevState.loadedWindowSize,
+                    visibleEndIndex = visibleEndIndex,
+                    safePageSize = safePageSize
+                )
+            }
+
+            _state.update { s ->
+                if (isFilterChanged) {
+                    // هنگام تغییر فیلتر، آیتم‌ها و Cursor قبلی فوراً پاک می‌شوند تا زیر عنوان فیلتر جدید نمایش داده نشوند
+                    s.copy(
+                        items = emptyList(),
+                        hasMore = false,
+                        lastCursorTimestamp = 0L,
+                        lastCursorId = 0L,
+                        activeFilterKey = nextParams.filterKey,
+                        activeGeneration = gen,
+                        loadedWindowSize = safePageSize,
+                        isRefreshing = true,
+                        showBlockingLoading = true,
+                        isLoadingMore = false,
+                        autoLoadMorePaused = false,
+                        isRefreshError = false,
+                        lastErrorMessage = null
+                    )
+                } else {
+                    // در Refresh با فیلتر ثابت، لیست فعلی برای حفظ اسکرول باقی می‌ماند ولی isRefreshing=true
+                    // مانع شروع هرگونه LoadMore هم‌زمان با Cursor قبلی می‌شود.
+                    s.copy(
+                        activeFilterKey = nextParams.filterKey,
+                        activeGeneration = gen,
+                        loadedWindowSize = targetSize,
+                        isRefreshing = true,
+                        showBlockingLoading = s.items.isEmpty(),
+                        isLoadingMore = false,
+                        autoLoadMorePaused = false,
+                        isRefreshError = false,
+                        lastErrorMessage = null
+                    )
+                }
+            }
         }
 
         val job = scope.launch {
@@ -122,11 +165,9 @@ class SellerInvoicesPaginationController(
                     null,
                     targetSize
                 )
-                if (requestGeneration.get() != gen) return@launch
-                _state.update { s ->
-                    if (requestGeneration.get() != gen) {
-                        s
-                    } else {
+                synchronized(stateLock) {
+                    if (requestGeneration.get() != gen) return@launch
+                    _state.update { s ->
                         s.copy(
                             items = pageResult.items,
                             hasMore = pageResult.hasMore,
@@ -134,7 +175,10 @@ class SellerInvoicesPaginationController(
                             lastCursorId = pageResult.lastId,
                             loadedWindowSize = pageResult.items.size.coerceAtLeast(safePageSize),
                             isRefreshing = false,
+                            showBlockingLoading = false,
                             isLoadingMore = false,
+                            autoLoadMorePaused = false,
+                            isRefreshError = false,
                             activeGeneration = gen,
                             lastErrorMessage = null
                         )
@@ -143,51 +187,82 @@ class SellerInvoicesPaginationController(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                if (requestGeneration.get() == gen) {
-                    _state.update { s ->
-                        s.copy(
-                            isRefreshing = false,
-                            isLoadingMore = false,
-                            lastErrorMessage = t.message ?: t::class.java.simpleName
-                        )
+                synchronized(stateLock) {
+                    if (requestGeneration.get() == gen) {
+                        _state.update { s ->
+                            s.copy(
+                                isRefreshing = false,
+                                showBlockingLoading = false,
+                                isLoadingMore = false,
+                                isRefreshError = true,
+                                lastErrorMessage = t.message ?: t::class.java.simpleName
+                            )
+                        }
                     }
                 }
             } finally {
-                if (requestGeneration.get() == gen) {
-                    _state.update { s ->
-                        if (s.isRefreshing || s.isLoadingMore) {
-                            s.copy(isRefreshing = false, isLoadingMore = false)
-                        } else {
-                            s
+                synchronized(stateLock) {
+                    if (requestGeneration.get() == gen) {
+                        _state.update { s ->
+                            if (s.isRefreshing || s.showBlockingLoading || s.isLoadingMore) {
+                                s.copy(
+                                    isRefreshing = false,
+                                    showBlockingLoading = false,
+                                    isLoadingMore = false
+                                )
+                            } else {
+                                s
+                            }
                         }
                     }
                 }
             }
         }
-        activeJob = job
+        synchronized(stateLock) {
+            if (requestGeneration.get() == gen) {
+                activeJob = job
+            } else {
+                job.cancel()
+            }
+        }
         return job
     }
 
-    fun requestLoadMore(): Job? {
-        val snap = _state.value
-        if (snap.isRefreshing || snap.isLoadingMore || !snap.hasMore || snap.lastCursorId <= 0L) {
-            return null
-        }
-        val expectedGen = requestGeneration.get()
-        if (expectedGen == 0L) return null
-        val params = currentParams
-        val cursorTs = snap.lastCursorTimestamp
-        val cursorId = snap.lastCursorId
+    fun requestLoadMore(isManualRetry: Boolean = false): Job? {
         val safePageSize = pageSize.coerceAtLeast(1)
+        val loadGen: Long
+        val params: QueryParams
+        val cursorTs: Long
+        val cursorId: Long
 
-        _state.update { s ->
-            if (requestGeneration.get() != expectedGen || s.isRefreshing || s.isLoadingMore || !s.hasMore) {
-                s
-            } else {
-                s.copy(isLoadingMore = true, lastErrorMessage = null)
+        synchronized(stateLock) {
+            val snap = _state.value
+            if (snap.isRefreshing ||
+                snap.isLoadingMore ||
+                !snap.hasMore ||
+                snap.lastCursorId <= 0L ||
+                snap.activeGeneration == 0L ||
+                (!isManualRetry && snap.autoLoadMorePaused)
+            ) {
+                return null
+            }
+
+            // اختصاص شماره نسل جدید و یکتا به LoadMore تا هرگز با Refresh هم‌نسل نباشد
+            loadGen = requestGeneration.incrementAndGet()
+            params = currentParams
+            cursorTs = snap.lastCursorTimestamp
+            cursorId = snap.lastCursorId
+
+            _state.update { s ->
+                s.copy(
+                    isLoadingMore = true,
+                    autoLoadMorePaused = false,
+                    isRefreshError = false,
+                    lastErrorMessage = null,
+                    activeGeneration = loadGen
+                )
             }
         }
-        if (!_state.value.isLoadingMore) return null
 
         val job = scope.launch {
             try {
@@ -199,67 +274,110 @@ class SellerInvoicesPaginationController(
                     cursorId,
                     safePageSize
                 )
-                if (requestGeneration.get() != expectedGen) return@launch
-                _state.update { s ->
-                    if (requestGeneration.get() != expectedGen) {
-                        s
-                    } else if (next.items.isEmpty()) {
-                        s.copy(
-                            hasMore = false,
-                            isLoadingMore = false,
-                            lastErrorMessage = null
-                        )
-                    } else {
-                        val existingIds = HashSet<Long>(s.items.size + next.items.size)
-                        for (card in s.items) {
-                            existingIds.add(card.invoice.id)
-                        }
-                        val deduped = ArrayList<InvoiceCardUiModel>(next.items.size)
-                        for (card in next.items) {
-                            if (existingIds.add(card.invoice.id)) {
-                                deduped.add(card)
+                synchronized(stateLock) {
+                    if (requestGeneration.get() != loadGen) return@launch
+                    _state.update { s ->
+                        if (next.items.isEmpty()) {
+                            s.copy(
+                                hasMore = false,
+                                isLoadingMore = false,
+                                autoLoadMorePaused = false,
+                                isRefreshError = false,
+                                lastErrorMessage = null
+                            )
+                        } else {
+                            val existingIds = HashSet<Long>(s.items.size + next.items.size)
+                            for (card in s.items) {
+                                existingIds.add(card.invoice.id)
                             }
+                            val deduped = ArrayList<InvoiceCardUiModel>(next.items.size)
+                            for (card in next.items) {
+                                if (existingIds.add(card.invoice.id)) {
+                                    deduped.add(card)
+                                }
+                            }
+                            val merged = if (deduped.isEmpty()) s.items else s.items + deduped
+                            s.copy(
+                                items = merged,
+                                hasMore = next.hasMore,
+                                lastCursorTimestamp = next.lastTimestamp,
+                                lastCursorId = next.lastId,
+                                loadedWindowSize = merged.size,
+                                isLoadingMore = false,
+                                autoLoadMorePaused = false,
+                                isRefreshError = false,
+                                lastErrorMessage = null
+                            )
                         }
-                        val merged = if (deduped.isEmpty()) s.items else s.items + deduped
-                        s.copy(
-                            items = merged,
-                            hasMore = next.hasMore,
-                            lastCursorTimestamp = next.lastTimestamp,
-                            lastCursorId = next.lastId,
-                            loadedWindowSize = merged.size,
-                            isLoadingMore = false,
-                            lastErrorMessage = null
-                        )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                if (requestGeneration.get() == expectedGen) {
-                    _state.update { s ->
-                        s.copy(
-                            isLoadingMore = false,
-                            lastErrorMessage = t.message ?: t::class.java.simpleName
-                        )
+                synchronized(stateLock) {
+                    if (requestGeneration.get() == loadGen) {
+                        _state.update { s ->
+                            s.copy(
+                                isLoadingMore = false,
+                                autoLoadMorePaused = true,
+                                isRefreshError = false,
+                                lastErrorMessage = t.message ?: t::class.java.simpleName
+                            )
+                        }
                     }
                 }
             } finally {
-                if (requestGeneration.get() == expectedGen) {
-                    _state.update { s ->
-                        if (s.isLoadingMore) s.copy(isLoadingMore = false) else s
+                synchronized(stateLock) {
+                    if (requestGeneration.get() == loadGen) {
+                        _state.update { s ->
+                            if (s.isLoadingMore) s.copy(isLoadingMore = false) else s
+                        }
                     }
                 }
             }
         }
-        activeJob = job
+        synchronized(stateLock) {
+            if (requestGeneration.get() == loadGen) {
+                activeJob = job
+            } else {
+                job.cancel()
+            }
+        }
         return job
     }
 
+    /**
+     * تلاش مجدد دستی پس از خطای Refresh یا LoadMore بدون ایجاد حلقه Retry خودکار بی‌پایان.
+     */
+    fun retry(): Job? {
+        val snap = _state.value
+        if (snap.isRefreshing || snap.isLoadingMore) return null
+        return if (snap.isRefreshError || snap.items.isEmpty()) {
+            val params = currentParams
+            requestRefresh(
+                selectedFilterTab = params.selectedFilterTab,
+                selectedTypeFilter = params.selectedTypeFilter,
+                searchQuery = params.searchQuery,
+                visibleEndIndex = lastVisibleEndIndex
+            )
+        } else {
+            requestLoadMore(isManualRetry = true)
+        }
+    }
+
     fun cancelAll() {
-        requestGeneration.incrementAndGet()
-        activeJob?.cancel()
-        activeJob = null
-        _state.update { it.copy(isRefreshing = false, isLoadingMore = false) }
+        synchronized(stateLock) {
+            requestGeneration.incrementAndGet()
+            activeJob?.cancel()
+            activeJob = null
+            _state.update {
+                it.copy(
+                    isRefreshing = false,
+                    showBlockingLoading = false,
+                    isLoadingMore = false
+                )
+            }
+        }
     }
 
     private fun computeBoundedRefreshWindow(

@@ -53,6 +53,21 @@ object InvoicePaginationRepository {
         return false
     }
 
+    /**
+     * تنها حروف ASCII که در استاندارد Unicode/JVM دارای معادل غیرASCII تحت ignoreCase هستند:
+     * - K/k ↔ K (U+212A Kelvin Sign)
+     * - S/s ↔ ſ (U+017F Latin Small Letter Long S)
+     * - I/i ↔ İ (U+0130) و ı (U+0131)
+     */
+    internal fun hasAsciiCrossScriptFoldChars(query: String): Boolean {
+        for (ch in query) {
+            if (ch == 'k' || ch == 'K' || ch == 's' || ch == 'S' || ch == 'i' || ch == 'I') {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun matchesKotlinSearchQuery(invoice: SalesInvoiceEntity, trimmedQuery: String): Boolean {
         return invoice.customerName.contains(trimmedQuery, ignoreCase = true) ||
             invoice.customerPhone.contains(trimmedQuery) ||
@@ -78,6 +93,7 @@ object InvoicePaginationRepository {
         val isUnfiltered = selectedFilterTab == 0 &&
             selectedTypeFilter == "ALL" &&
             escapedQuery.isEmpty()
+        val crossScriptFold = if (escapedQuery.isNotEmpty() && hasAsciiCrossScriptFoldChars(trimmedQuery)) 1 else 0
 
         val rawRows = withContext(Dispatchers.IO) {
             if (trimmedQuery.isNotEmpty() && hasNonAsciiCasedChars(trimmedQuery, locale)) {
@@ -125,7 +141,8 @@ object InvoicePaginationRepository {
                         tab = selectedFilterTab,
                         typeFilter = selectedTypeFilter,
                         escapedQuery = escapedQuery,
-                        limit = fetchLimit
+                        limit = fetchLimit,
+                        crossScriptFold = crossScriptFold
                     )
                 }
             } else {
@@ -142,7 +159,8 @@ object InvoicePaginationRepository {
                         escapedQuery = escapedQuery,
                         cursorTimestamp = cursorTimestamp,
                         cursorId = cursorId,
-                        limit = fetchLimit
+                        limit = fetchLimit,
+                        crossScriptFold = crossScriptFold
                     )
                 }
             }

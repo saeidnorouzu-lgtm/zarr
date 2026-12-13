@@ -987,4 +987,75 @@ class ZarNegarPhase3HardeningCoreTest {
             }
         }
     }
+
+    @Test
+    fun t06_asciiQueryMatchesStoredUnicodeEquivalentsWithExactKotlinParity(): Unit = runBlocking {
+        // ۱) اثبات ریاضی روی تمام ۶۵٬۵۳۶ کاراکتر BMP: تنها کاراکترهای غیرASCII که تحت Kotlin ignoreCase
+        //    معادل حروف ASCII هستند دقیقاً {İ (U+0130), ı (U+0131), ſ (U+017F), K (U+212A)} هستند.
+        val discoveredNonAsciiFolds = linkedSetOf<Int>()
+        for (code in 128..0xFFFF) {
+            val ch = code.toChar()
+            for (ascii in 'A'..'Z') {
+                if (ch.equals(ascii, ignoreCase = true) || ch.equals(ascii.lowercaseChar(), ignoreCase = true)) {
+                    discoveredNonAsciiFolds.add(code)
+                    break
+                }
+            }
+        }
+        assertEquals(
+            "Unexpected non-ASCII BMP char folding to ASCII under Kotlin ignoreCase",
+            setOf(0x0130, 0x0131, 0x017F, 0x212A),
+            discoveredNonAsciiFolds
+        )
+
+        // ۲) درج رکوردهای دارای معادل‌های Unicode (K، ſ، İ، ı) در کنار رکوردهای عادی ASCII/فارسی
+        val dao = db.salesInvoiceDao()
+        val invoices = listOf(
+            makeInvoice(invoiceNumber = "INV-\u212A99", customerName = "\u212Aarat Gold", customerPhone = "09121000001", itemTitle = "سکه \u212A", timestamp = 20_000L, itemsJson = """[{"id":"u1","title":"t","barcode":"%212A_%"}]"""),
+            makeInvoice(invoiceNumber = "INV-W1", customerName = "علی", customerPhone = "09121000002", itemTitle = "گردنبند %\u212A_", timestamp = 19_000L, itemsJson = """[{"id":"u2","title":"t","barcode":"ZN-\u212A-18"}]"""),
+            makeInvoice(invoiceNumber = "INV-S1", customerName = "\u017Faleh Rezaei", customerPhone = "09121000003", itemTitle = "دستبند \u017F", timestamp = 18_000L, itemsJson = """[{"id":"u3","title":"t","barcode":"ZN-\u017F7"}]"""),
+            makeInvoice(invoiceNumber = "INV-\u013012", customerName = "\u0130stanbul Jewel", customerPhone = "09121000004", itemTitle = "النگو", timestamp = 17_000L, itemsJson = """[{"id":"u4","title":"t","barcode":"ZN-\u0130-1"}]"""),
+            makeInvoice(invoiceNumber = "INV-\u013134", customerName = "N\u0131da Kaya", customerPhone = "09121000005", itemTitle = "\u0131tem-750", timestamp = 16_000L, itemsJson = """[{"id":"u5","title":"t","barcode":"ZN-\u0131-2"}]"""),
+            makeInvoice(invoiceNumber = "INV-ASCII", customerName = "Karat Sale Istanbul Item", customerPhone = "09121000006", itemTitle = "طلای ۱۸ عیار", timestamp = 15_000L, itemsJson = """[{"id":"u6","title":"t","barcode":"ZN-KSI-9"}]"""),
+            makeInvoice(invoiceNumber = "INV-FA", customerName = "زهرا کریمی", customerPhone = "09121000007", itemTitle = "انگشتر برلیان", timestamp = 14_000L, itemsJson = """[{"id":"u7","title":"t","barcode":"ZN-FA-1"}]""")
+        )
+        dao.insertInvoices(invoices)
+        val allOrdered = dao.getAllInvoicesList()
+
+        val queries = listOf(
+            "K", "k", "karat", "KARAT", "inv-k99", "zn-k-18", "%k_",
+            "S", "s", "saleh", "SALEH", "zn-s7",
+            "I", "i", "istanbul", "ISTANBUL", "item-750", "ITEM-750", "inv-i12", "inv-i34", "nida", "NIDA",
+            "\u212A", "\u212Aarat", "\u017F", "\u0130", "\u0131", "زهرا"
+        )
+
+        for (q in queries) {
+            val expectedIds = SellerInvoicesListProcessor.computeSellerInvoicesListSnapshot(
+                allInvoices = allOrdered,
+                searchQuery = q,
+                selectedFilterTab = 0,
+                selectedTypeFilter = "ALL"
+            ).items.map { it.invoice.id }
+
+            val pagedIds = mutableListOf<Long>()
+            var cursorTs: Long? = null
+            var cursorId: Long? = null
+            while (true) {
+                val page = InvoicePaginationRepository.loadPage(
+                    dao = dao,
+                    selectedFilterTab = 0,
+                    selectedTypeFilter = "ALL",
+                    searchQuery = q,
+                    cursorTimestamp = cursorTs,
+                    cursorId = cursorId,
+                    pageSize = 2
+                )
+                pagedIds.addAll(page.items.map { it.invoice.id })
+                if (!page.hasMore) break
+                cursorTs = page.lastTimestamp
+                cursorId = page.lastId
+            }
+            assertEquals("ASCII-to-Unicode search parity mismatch for query='$q'", expectedIds, pagedIds)
+        }
+    }
 }

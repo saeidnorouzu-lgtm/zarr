@@ -96,7 +96,13 @@ interface SalesInvoiceDao {
                OR customerPhone LIKE '%' || :escapedQuery || '%' ESCAPE '\'
                OR invoiceNumber LIKE '%' || :escapedQuery || '%' ESCAPE '\'
                OR itemTitle LIKE '%' || :escapedQuery || '%' ESCAPE '\'
-               OR itemsJson LIKE '%' || :escapedQuery || '%' ESCAPE '\')
+               OR itemsJson LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+               OR (:crossScriptFold = 1 AND (
+                      REPLACE(REPLACE(REPLACE(REPLACE(customerName, char(8490), 'K'), char(383), 'S'), char(304), 'I'), char(305), 'I') LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+                   OR REPLACE(REPLACE(REPLACE(REPLACE(invoiceNumber, char(8490), 'K'), char(383), 'S'), char(304), 'I'), char(305), 'I') LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+                   OR REPLACE(REPLACE(REPLACE(REPLACE(itemTitle, char(8490), 'K'), char(383), 'S'), char(304), 'I'), char(305), 'I') LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+                   OR REPLACE(REPLACE(REPLACE(REPLACE(itemsJson, char(8490), 'K'), char(383), 'S'), char(304), 'I'), char(305), 'I') LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+               )))
         ORDER BY timestamp DESC, id DESC
         LIMIT :limit
         """
@@ -105,7 +111,8 @@ interface SalesInvoiceDao {
         tab: Int,
         typeFilter: String,
         escapedQuery: String,
-        limit: Int
+        limit: Int,
+        crossScriptFold: Int = 0
     ): List<SalesInvoiceEntity>
 
     @Query(
@@ -123,7 +130,13 @@ interface SalesInvoiceDao {
                OR customerPhone LIKE '%' || :escapedQuery || '%' ESCAPE '\'
                OR invoiceNumber LIKE '%' || :escapedQuery || '%' ESCAPE '\'
                OR itemTitle LIKE '%' || :escapedQuery || '%' ESCAPE '\'
-               OR itemsJson LIKE '%' || :escapedQuery || '%' ESCAPE '\')
+               OR itemsJson LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+               OR (:crossScriptFold = 1 AND (
+                      REPLACE(REPLACE(REPLACE(REPLACE(customerName, char(8490), 'K'), char(383), 'S'), char(304), 'I'), char(305), 'I') LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+                   OR REPLACE(REPLACE(REPLACE(REPLACE(invoiceNumber, char(8490), 'K'), char(383), 'S'), char(304), 'I'), char(305), 'I') LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+                   OR REPLACE(REPLACE(REPLACE(REPLACE(itemTitle, char(8490), 'K'), char(383), 'S'), char(304), 'I'), char(305), 'I') LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+                   OR REPLACE(REPLACE(REPLACE(REPLACE(itemsJson, char(8490), 'K'), char(383), 'S'), char(304), 'I'), char(305), 'I') LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+               )))
           AND (timestamp < :cursorTimestamp
                OR (timestamp = :cursorTimestamp AND id < :cursorId))
         ORDER BY timestamp DESC, id DESC
@@ -136,7 +149,8 @@ interface SalesInvoiceDao {
         escapedQuery: String,
         cursorTimestamp: Long,
         cursorId: Long,
-        limit: Int
+        limit: Int,
+        crossScriptFold: Int = 0
     ): List<SalesInvoiceEntity>
 
     @Query(

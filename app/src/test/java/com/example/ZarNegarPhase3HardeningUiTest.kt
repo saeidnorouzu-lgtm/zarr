@@ -510,4 +510,172 @@ class ZarNegarPhase3HardeningUiTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun t04_slowSameFilterRefreshBlocksLoadMorePreventsFilterLeakageAndSupportsSafeRetry(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            fun card(id: Long, ts: Long, name: String): InvoiceCardUiModel =
+                SellerInvoicesListProcessor.buildCardUiModel(
+                    makeInvoice("INV-$id", name, ts).copy(id = id)
+                )
+
+            val slowSameFilterRefreshGate = CompletableDeferred<Unit>()
+            val slowFilterChangeGate = CompletableDeferred<Unit>()
+            var refreshRound = 0
+            var loadMoreCalls = 0
+            var failNextLoadMore = false
+            var failNextRefresh = false
+
+            val controller = SellerInvoicesPaginationController(
+                scope = scope,
+                pageSize = 2
+            ) { tab, _, query, _, cursorId, _ ->
+                if (cursorId == null) {
+                    if (failNextRefresh) {
+                        throw IllegalStateException("Transient refresh failure")
+                    }
+                    when (tab) {
+                        0 -> {
+                            refreshRound++
+                            if (refreshRound == 1) {
+                                InvoicePageResult(
+                                    items = listOf(card(100L, 10_000L, "اول"), card(99L, 9_000L, "دوم")),
+                                    hasMore = true,
+                                    lastTimestamp = 9_000L,
+                                    lastId = 99L
+                                )
+                            } else {
+                                // Refresh کند با فیلتر ثابت و لیست غیرخالی
+                                slowSameFilterRefreshGate.await()
+                                InvoicePageResult(
+                                    items = listOf(card(101L, 11_000L, "جدید"), card(100L, 10_000L, "اول"), card(99L, 9_000L, "دوم")),
+                                    hasMore = true,
+                                    lastTimestamp = 9_000L,
+                                    lastId = 99L
+                                )
+                            }
+                        }
+                        2 -> {
+                            slowFilterChangeGate.await()
+                            InvoicePageResult(
+                                items = listOf(card(200L, 20_000L, "تسویه‌شده")),
+                                hasMore = false,
+                                lastTimestamp = 20_000L,
+                                lastId = 200L
+                            )
+                        }
+                        else -> InvoicePageResult(emptyList(), false, 0L, 0L)
+                    }
+                } else {
+                    loadMoreCalls++
+                    if (failNextLoadMore) {
+                        throw IllegalStateException("Transient loadMore failure")
+                    }
+                    if (cursorId == 99L) {
+                        InvoicePageResult(
+                            items = listOf(card(98L, 8_000L, "سوم"), card(97L, 7_000L, "چهارم")),
+                            hasMore = true,
+                            lastTimestamp = 7_000L,
+                            lastId = 97L
+                        )
+                    } else {
+                        InvoicePageResult(
+                            items = listOf(card(96L, 6_000L, "پنجم")),
+                            hasMore = false,
+                            lastTimestamp = 6_000L,
+                            lastId = 96L
+                        )
+                    }
+                }
+            }
+
+            // ۱) بارگذاری اولیه لیست غیرخالی
+            controller.requestRefresh(0, "ALL", "", visibleEndIndex = -1).join()
+            assertEquals(listOf(100L, 99L), controller.state.value.items.map { it.invoice.id })
+            assertFalse(controller.state.value.isRefreshing)
+            assertFalse(controller.state.value.showBlockingLoading)
+
+            // ۲) شروع Refresh کند با فیلتر ثابت و اسکرول نزدیک انتهای لیست (visibleEndIndex = 1)
+            val sameFilterRefreshJob = controller.requestRefresh(0, "ALL", "", visibleEndIndex = 1)
+            val duringSlowRefresh = controller.state.value
+            assertTrue("isRefreshing must be true during same-filter refresh", duringSlowRefresh.isRefreshing)
+            assertFalse("showBlockingLoading must stay false on same-filter non-empty refresh to preserve list/scroll", duringSlowRefresh.showBlockingLoading)
+            assertEquals("Existing items must stay visible during same-filter refresh", listOf(100L, 99L), duringSlowRefresh.items.map { it.invoice.id })
+
+            // تلاش هم‌زمان LoadMore با Cursor قبلی هنگام اجرای Refresh کند -> باید کاملاً مسدود شود
+            val blockedLoadMore = controller.requestLoadMore()
+            assertEquals("LoadMore MUST be blocked while same-filter Refresh is in flight", null, blockedLoadMore)
+            assertEquals("Loader must NOT execute LoadMore during in-flight Refresh", 0, loadMoreCalls)
+            assertFalse(controller.state.value.isLoadingMore)
+
+            // اتمام Refresh کند -> وضعیت تازه می‌شود و سپس LoadMore با Generation جدید و یکتا مجاز می‌شود
+            slowSameFilterRefreshGate.complete(Unit)
+            sameFilterRefreshJob.join()
+            val genAfterRefresh = controller.state.value.activeGeneration
+            assertFalse(controller.state.value.isRefreshing)
+            assertFalse(controller.state.value.showBlockingLoading)
+            assertEquals(listOf(101L, 100L, 99L), controller.state.value.items.map { it.invoice.id })
+
+            val validLoadMore = controller.requestLoadMore()
+            assertTrue("LoadMore must succeed after Refresh completes", validLoadMore != null)
+            validLoadMore!!.join()
+            assertEquals(1, loadMoreCalls)
+            assertTrue("LoadMore must receive a strictly newer unique generation", controller.state.value.activeGeneration > genAfterRefresh)
+            assertEquals(listOf(101L, 100L, 99L, 98L, 97L), controller.state.value.items.map { it.invoice.id })
+
+            // ۳) خطای LoadMore -> جلوگیری از حلقه Retry خودکار بی‌پایان + موفقیت Retry دستی
+            failNextLoadMore = true
+            controller.requestLoadMore()!!.join()
+            assertEquals(2, loadMoreCalls)
+            assertFalse(controller.state.value.isLoadingMore)
+            assertTrue(controller.state.value.autoLoadMorePaused)
+            assertTrue(controller.state.value.lastErrorMessage?.contains("Transient loadMore failure") == true)
+
+            // فراخوانی‌های خودکار مجدد نباید حلقه Retry بی‌پایان بسازند
+            assertEquals(null, controller.requestLoadMore(isManualRetry = false))
+            assertEquals(null, controller.requestLoadMore(isManualRetry = false))
+            assertEquals(2, loadMoreCalls)
+
+            // تلاش مجدد دستی پس از رفع خطا باید صفحه بعدی را بارگذاری کند
+            failNextLoadMore = false
+            val manualRetryJob = controller.retry()
+            assertTrue(manualRetryJob != null)
+            manualRetryJob!!.join()
+            assertEquals(3, loadMoreCalls)
+            assertFalse(controller.state.value.autoLoadMorePaused)
+            assertEquals(null, controller.state.value.lastErrorMessage)
+            assertEquals(listOf(101L, 100L, 99L, 98L, 97L, 96L), controller.state.value.items.map { it.invoice.id })
+
+            // ۴) تغییر فیلتر -> آیتم‌های فیلتر قبلی فوراً پاک می‌شوند تا زیر عنوان فیلتر جدید نمایش داده نشوند
+            val filterChangeJob = controller.requestRefresh(2, "ALL", "")
+            val duringFilterChange = controller.state.value
+            assertTrue("Previous filter items must NOT remain visible under new filter", duringFilterChange.items.isEmpty())
+            assertTrue(duringFilterChange.isRefreshing)
+            assertTrue(duringFilterChange.showBlockingLoading)
+            assertEquals(0L, duringFilterChange.lastCursorId)
+            assertEquals(null, controller.requestLoadMore())
+
+            slowFilterChangeGate.complete(Unit)
+            filterChangeJob.join()
+            assertEquals(listOf(200L), controller.state.value.items.map { it.invoice.id })
+            assertFalse(controller.state.value.isRefreshing)
+            assertFalse(controller.state.value.showBlockingLoading)
+
+            // ۵) خطای Refresh + تلاش مجدد دستی با retry()
+            failNextRefresh = true
+            controller.requestRefresh(1, "ALL", "").join()
+            assertTrue(controller.state.value.isRefreshError)
+            assertTrue(controller.state.value.lastErrorMessage?.contains("Transient refresh failure") == true)
+            assertFalse(controller.state.value.isRefreshing)
+            assertFalse(controller.state.value.showBlockingLoading)
+
+            failNextRefresh = false
+            controller.retry()!!.join()
+            assertFalse(controller.state.value.isRefreshError)
+            assertEquals(null, controller.state.value.lastErrorMessage)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

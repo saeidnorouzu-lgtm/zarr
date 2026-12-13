@@ -292,7 +292,7 @@ fun SellerInvoicesBottomSheet(
     val unsettledCount = tabCounts.unsettledCount
     val voidedCount = tabCounts.voidedCount
     val filteredInvoiceCards = paginationState.items
-    val isComputingInvoiceList = paginationState.isRefreshing
+    val showBlockingInvoiceLoading = paginationState.showBlockingLoading
     val isLoadingMoreInvoices = paginationState.isLoadingMore
 
     // بارگذاری خودکار صفحه بعدی هنگام نزدیک شدن به انتهای لیست بدون قرار دادن isLoadingMore در کلیدهای LaunchedEffect
@@ -307,6 +307,7 @@ fun SellerInvoicesBottomSheet(
                 s.hasMore &&
                 !s.isRefreshing &&
                 !s.isLoadingMore &&
+                !s.autoLoadMorePaused &&
                 s.lastCursorId > 0L
         }.collect { shouldLoadMore ->
             if (shouldLoadMore) {
@@ -781,7 +782,7 @@ fun SellerInvoicesBottomSheet(
             }
 
             // Invoices List
-            if (isComputingInvoiceList && filteredInvoiceCards.isEmpty() && totalInvoicesCount > 0) {
+            if (showBlockingInvoiceLoading && filteredInvoiceCards.isEmpty() && totalInvoicesCount > 0) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -812,7 +813,8 @@ fun SellerInvoicesBottomSheet(
                             modifier = Modifier.size(44.dp)
                         )
                         Text(
-                            text = if (searchQuery.isNotBlank()) "فاکتوری با این مشخصات یافت نشد"
+                            text = if (paginationState.lastErrorMessage != null) "خطا در بارگذاری فهرست فاکتورها"
+                            else if (searchQuery.isNotBlank()) "فاکتوری با این مشخصات یافت نشد"
                             else if (selectedFilterTab == 1) "تمامی فاکتورها تسویه شده‌اند و بدهی معوق وجود ندارد."
                             else "هنوز فاکتور فروشی ثبت نکرده‌اید",
                             color = colors.textSecondary,
@@ -820,6 +822,18 @@ fun SellerInvoicesBottomSheet(
                             fontWeight = FontWeight.Medium,
                             textAlign = TextAlign.Center
                         )
+                        if (paginationState.lastErrorMessage != null) {
+                            TextButton(
+                                onClick = { paginationController.retry() },
+                                modifier = Modifier.testTag("seller_invoices_retry_refresh")
+                            ) {
+                                Text(
+                                    text = "تلاش مجدد",
+                                    color = GoldPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     }
                 }
             } else {
@@ -890,6 +904,27 @@ fun SellerInvoicesBottomSheet(
                                     strokeWidth = 2.dp,
                                     modifier = Modifier.size(22.dp)
                                 )
+                            }
+                        }
+                    } else if (paginationState.autoLoadMorePaused && paginationState.lastErrorMessage != null && paginationState.hasMore) {
+                        item(key = "retry_load_more_invoices") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                TextButton(
+                                    onClick = { paginationController.retry() },
+                                    modifier = Modifier.testTag("seller_invoices_retry_load_more")
+                                ) {
+                                    Text(
+                                        text = "خطا در بارگذاری ادامه لیست • تلاش مجدد",
+                                        color = GoldPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                     }
