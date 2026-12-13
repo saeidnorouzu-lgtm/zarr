@@ -450,11 +450,46 @@ class ZarNegarPerformanceAuditBenchmarkTest {
             println("EXPLAIN_PLAN | %-48s | %s".format(Locale.US, label, joined))
         }
 
-        // اثبات قطعی: کوئری‌های حساس فعلی بدون ایندکس یا با COLLATE NOCASE وارد SCAN می‌شوند
-        assertTrue(plans["InventoryDao.getItemByBarcode (COLLATE NOCASE)"]!!.contains("SCAN"))
-        assertTrue(plans["InventoryDao.getItemByBarcode (EXACT BINARY)"]!!.contains("SEARCH"))
-        assertTrue(plans["SalesInvoiceDao.getAllInvoices"]!!.contains("TEMP B-TREE"))
-        assertTrue(plans["CustomerDao.getCustomerByPhone"]!!.contains("SCAN"))
+        // اثبات قطعی پس از فاز سوم (نسخه ۳۵ - PERF-02, PERF-06, PERF-16):
+        // در Baseline نسخه ۳۴ موارد زیر وارد SCAN یا TEMP B-TREE می‌شدند؛ اکنون باید از ایندکس‌ها استفاده کنند.
+        assertTrue(
+            "Expected indexed SEARCH for COLLATE NOCASE barcode lookup, got: ${plans["InventoryDao.getItemByBarcode (COLLATE NOCASE)"]}",
+            plans["InventoryDao.getItemByBarcode (COLLATE NOCASE)"]!!.contains("SEARCH") &&
+                plans["InventoryDao.getItemByBarcode (COLLATE NOCASE)"]!!.contains("index_inventory_barcode")
+        )
+        assertTrue(
+            "Expected indexed SEARCH for exact barcode lookup, got: ${plans["InventoryDao.getItemByBarcode (EXACT BINARY)"]}",
+            plans["InventoryDao.getItemByBarcode (EXACT BINARY)"]!!.contains("SEARCH") &&
+                plans["InventoryDao.getItemByBarcode (EXACT BINARY)"]!!.contains("index_inventory_barcode")
+        )
+        assertTrue(
+            "Expected SalesInvoiceDao.getAllInvoices to avoid TEMP B-TREE, got: ${plans["SalesInvoiceDao.getAllInvoices"]}",
+            !plans["SalesInvoiceDao.getAllInvoices"]!!.contains("TEMP B-TREE") &&
+                plans["SalesInvoiceDao.getAllInvoices"]!!.contains("index_sales_invoices_timestamp")
+        )
+        assertTrue(
+            "Expected indexed SEARCH for CustomerDao.getCustomerByPhone, got: ${plans["CustomerDao.getCustomerByPhone"]}",
+            plans["CustomerDao.getCustomerByPhone"]!!.contains("SEARCH") &&
+                plans["CustomerDao.getCustomerByPhone"]!!.contains("index_customers_phone")
+        )
+        assertTrue(
+            "Expected indexed SEARCH without TEMP B-TREE for CustomerCreditDao.getActiveCreditsFlow, got: ${plans["CustomerCreditDao.getActiveCreditsFlow"]}",
+            plans["CustomerCreditDao.getActiveCreditsFlow"]!!.contains("SEARCH") &&
+                !plans["CustomerCreditDao.getActiveCreditsFlow"]!!.contains("TEMP B-TREE")
+        )
+        assertTrue(
+            "Expected indexed SEARCH without TEMP B-TREE for ChequeDao.getChequesByTypeFlow, got: ${plans["ChequeDao.getChequesByTypeFlow"]}",
+            plans["ChequeDao.getChequesByTypeFlow"]!!.contains("SEARCH") &&
+                !plans["ChequeDao.getChequesByTypeFlow"]!!.contains("TEMP B-TREE")
+        )
+        assertTrue(
+            "Expected indexed SEARCH for PriceAlertDao.getActiveAlerts, got: ${plans["PriceAlertDao.getActiveAlerts"]}",
+            plans["PriceAlertDao.getActiveAlerts"]!!.contains("SEARCH")
+        )
+        assertTrue(
+            "Expected CalculationDao.getAllHistory to avoid TEMP B-TREE, got: ${plans["CalculationDao.getAllHistory"]}",
+            !plans["CalculationDao.getAllHistory"]!!.contains("TEMP B-TREE")
+        )
     }
 
     @Test

@@ -48,6 +48,52 @@ interface CustomerCreditDao {
     @Query("SELECT * FROM customer_credits WHERE sourceInvoiceId = :invoiceId ORDER BY id DESC")
     suspend fun getCreditsBySourceInvoiceId(invoiceId: Long): List<CustomerCreditEntity>
 
+    @Query(
+        """
+        SELECT * FROM customer_credits
+        WHERE (:invoiceId > 0 AND (sourceInvoiceId = :invoiceId OR consumedInvoiceId = :invoiceId))
+           OR (:invoiceNumber != '' AND (TRIM(sourceInvoiceNumber) = :invoiceNumber COLLATE NOCASE
+                                         OR TRIM(consumedInvoiceNumber) = :invoiceNumber COLLATE NOCASE))
+        """
+    )
+    suspend fun getCreditsLinkedToInvoice(
+        invoiceId: Long,
+        invoiceNumber: String
+    ): List<CustomerCreditEntity>
+
+    @Query(
+        """
+        SELECT * FROM customer_credits
+        WHERE customerId = 0
+          AND (customerPhone IN (:phone1, :phone2)
+               OR customerPhone GLOB '*[^0-9]*'
+               OR (TRIM(customerPhone) = '' AND TRIM(customerName) = :customerName COLLATE NOCASE))
+        """
+    )
+    suspend fun getLegacyUnlinkedCreditsForCustomer(
+        phone1: String,
+        phone2: String,
+        customerName: String
+    ): List<CustomerCreditEntity>
+
+    @Query(
+        """
+        SELECT * FROM customer_credits
+        WHERE status = 'ACTIVE'
+          AND (customerId = :customerId
+               OR (customerId = 0
+                   AND (customerPhone IN (:phone1, :phone2)
+                        OR customerPhone GLOB '*[^0-9]*'
+                        OR (TRIM(customerPhone) = '' AND TRIM(customerName) = :customerName COLLATE NOCASE))))
+        """
+    )
+    suspend fun getActiveCreditsForCustomerCandidates(
+        customerId: Long,
+        phone1: String,
+        phone2: String,
+        customerName: String
+    ): List<CustomerCreditEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCredit(credit: CustomerCreditEntity): Long
 

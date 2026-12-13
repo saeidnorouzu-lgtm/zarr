@@ -7,9 +7,15 @@ import androidx.room.PrimaryKey
 @Entity(
     tableName = "customer_credits",
     indices = [
-        Index(value = ["status"]),
+        Index(
+            value = ["status", "createdAt", "id"],
+            orders = [Index.Order.ASC, Index.Order.DESC, Index.Order.DESC]
+        ),
+        Index(value = ["createdAt"]),
         Index(value = ["customerPhone"]),
-        Index(value = ["sourceInvoiceId"])
+        Index(value = ["customerId"]),
+        Index(value = ["sourceInvoiceId"]),
+        Index(value = ["consumedInvoiceId"])
     ]
 )
 data class CustomerCreditEntity(

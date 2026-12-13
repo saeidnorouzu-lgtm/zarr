@@ -104,7 +104,8 @@ fun UnifiedBackupRestoreModalDialog(
     allCustomers: List<CustomerEntity>,
     onDismiss: () -> Unit,
     initialInspectedBackup: ZipBackupManager.InspectedBackup? = null,
-    initialSelectedBackupUri: android.net.Uri? = null
+    initialSelectedBackupUri: android.net.Uri? = null,
+    invoiceCountOverride: Int? = null
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
@@ -134,7 +135,8 @@ fun UnifiedBackupRestoreModalDialog(
 
     val isBusy = isProcessing || isCancelling
 
-    LaunchedEffect(allInventory.size, allInvoices.size, allCredits.size) {
+    val effectiveInvoiceCount = invoiceCountOverride ?: allInvoices.size
+    LaunchedEffect(allInventory.size, effectiveInvoiceCount, allCredits.size) {
         backupEstimate = runCatching { viewModel.estimateCurrentBackup() }.getOrNull()
     }
 
@@ -751,7 +753,7 @@ fun UnifiedBackupRestoreModalDialog(
                                         Column {
                                             Text("کل فاکتورها", color = colors.textSecondary, fontSize = 10.5.sp)
                                             Text(
-                                                "${PersianFormatters.toPersianDigits(allInvoices.size.toString())} عدد",
+                                                "${PersianFormatters.toPersianDigits(effectiveInvoiceCount.toString())} عدد",
                                                 color = colors.textPrimary,
                                                 fontSize = 13.5.sp,
                                                 fontWeight = FontWeight.Bold

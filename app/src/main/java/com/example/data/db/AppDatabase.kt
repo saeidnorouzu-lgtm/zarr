@@ -49,7 +49,7 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         const val DATABASE_NAME = "gold_calculator_db"
-        const val DATABASE_VERSION = 34
+        const val DATABASE_VERSION = 35
 
         /**
          * خط مبنای رسمی و مستقل اسکیمای دیتابیس (Production Baseline Schema Version).
@@ -928,6 +928,108 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * مهاجرت بدون از دست رفتن داده از نسخه ۳۴ به ۳۵ (فاز سوم بهینه‌سازی دیتابیس):
+         * - PERF-06: بازسازی ایمن جدول inventory جهت هم‌تراز کردن collation ستون barcode به COLLATE NOCASE
+         *   با ایندکس غیرتک‌مقداره (بدون حذف، ادغام یا تغییر هیچ بارکد موجود حتی در صورت برخورد حروف کوچک/بزرگ)
+         *   و ارتقای ایندکس status به (status, isActive) و افزودن ایندکس‌های parentId و soldInvoiceNumber.
+         * - PERF-02: افزودن ایندکس‌های اثبات‌شده و غیرتکراری روی sales_invoices.
+         * - PERF-16: افزودن ایندکس‌های اثبات‌شده روی customers، cheques، customer_credits، price_alerts و calculation_history.
+         */
+        val MIGRATION_34_35 = object : Migration(34, 35) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1) بازسازی بدون اتلاف جدول inventory برای هم‌ترازی COLLATE NOCASE روی ستون barcode (PERF-06)
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `inventory_v35` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `parentId` INTEGER NOT NULL,
+                        `barcode` TEXT NOT NULL COLLATE NOCASE,
+                        `title` TEXT NOT NULL,
+                        `goldType` TEXT NOT NULL,
+                        `weight` REAL NOT NULL,
+                        `carat` INTEGER NOT NULL,
+                        `stoneWeight` REAL NOT NULL,
+                        `netWeight` REAL NOT NULL,
+                        `wagePercent` REAL NOT NULL,
+                        `wageAmount` INTEGER NOT NULL,
+                        `purchasePricePerGram` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `soldTimestamp` INTEGER NOT NULL,
+                        `soldInvoiceNumber` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `imageUri` TEXT NOT NULL,
+                        `profitPercent` REAL NOT NULL,
+                        `quantity` INTEGER NOT NULL,
+                        `accessories` TEXT NOT NULL,
+                        `location` TEXT NOT NULL,
+                        `meltingFee` INTEGER NOT NULL,
+                        `burnedExpense` INTEGER NOT NULL,
+                        `assayNumber` TEXT NOT NULL,
+                        `isActive` INTEGER NOT NULL,
+                        `serialBarcodes` TEXT NOT NULL,
+                        `soldSerialBarcodes` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `inventory_v35` (
+                        `id`, `parentId`, `barcode`, `title`, `goldType`, `weight`, `carat`,
+                        `stoneWeight`, `netWeight`, `wagePercent`, `wageAmount`, `purchasePricePerGram`,
+                        `status`, `createdAt`, `soldTimestamp`, `soldInvoiceNumber`, `notes`,
+                        `imageUri`, `profitPercent`, `quantity`, `accessories`, `location`,
+                        `meltingFee`, `burnedExpense`, `assayNumber`, `isActive`,
+                        `serialBarcodes`, `soldSerialBarcodes`
+                    )
+                    SELECT
+                        `id`, `parentId`, `barcode`, `title`, `goldType`, `weight`, `carat`,
+                        `stoneWeight`, `netWeight`, `wagePercent`, `wageAmount`, `purchasePricePerGram`,
+                        `status`, `createdAt`, `soldTimestamp`, `soldInvoiceNumber`, `notes`,
+                        `imageUri`, `profitPercent`, `quantity`, `accessories`, `location`,
+                        `meltingFee`, `burnedExpense`, `assayNumber`, `isActive`,
+                        `serialBarcodes`, `soldSerialBarcodes`
+                    FROM `inventory`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `inventory`")
+                db.execSQL("ALTER TABLE `inventory_v35` RENAME TO `inventory`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_barcode` ON `inventory` (`barcode`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_status_isActive` ON `inventory` (`status`, `isActive`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_location` ON `inventory` (`location`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_parentId` ON `inventory` (`parentId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_soldInvoiceNumber` ON `inventory` (`soldInvoiceNumber`)")
+
+                // 2) ایندکس‌های اثبات‌شده و غیرتکراری روی sales_invoices (PERF-02)
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_invoices_timestamp` ON `sales_invoices` (`timestamp`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_invoices_invoiceNumber` ON `sales_invoices` (`invoiceNumber`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_invoices_customerPhone_timestamp` ON `sales_invoices` (`customerPhone`, `timestamp`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_invoices_customerId_timestamp` ON `sales_invoices` (`customerId`, `timestamp`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_invoices_isSettled_isVoided_dueTimestamp_timestamp` ON `sales_invoices` (`isSettled` ASC, `isVoided` ASC, `dueTimestamp` ASC, `timestamp` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_invoices_appliedCreditId` ON `sales_invoices` (`appliedCreditId`)")
+
+                // 3) ایندکس‌های سایر جداول (PERF-16)
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_phone` ON `customers` (`phone`)")
+
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cheques_dueTimestamp_id` ON `cheques` (`dueTimestamp` ASC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cheques_type_dueTimestamp_id` ON `cheques` (`type` ASC, `dueTimestamp` ASC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cheques_hasAlarm_status` ON `cheques` (`hasAlarm`, `status`)")
+
+                db.execSQL("DROP INDEX IF EXISTS `index_customer_credits_status`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_credits_status_createdAt_id` ON `customer_credits` (`status` ASC, `createdAt` DESC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_credits_createdAt` ON `customer_credits` (`createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_credits_customerPhone` ON `customer_credits` (`customerPhone`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_credits_customerId` ON `customer_credits` (`customerId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_credits_sourceInvoiceId` ON `customer_credits` (`sourceInvoiceId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customer_credits_consumedInvoiceId` ON `customer_credits` (`consumedInvoiceId`)")
+
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_price_alerts_isEnabled_isTriggered` ON `price_alerts` (`isEnabled`, `isTriggered`)")
+
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_calculation_history_timestamp` ON `calculation_history` (`timestamp`)")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11,
             MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15,
@@ -935,7 +1037,8 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_19_20, MIGRATION_20_21, MIGRATION_19_21, MIGRATION_21_22,
             MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26,
             MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29, MIGRATION_29_30,
-            MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34
+            MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34,
+            MIGRATION_34_35
         )
 
         fun readOnDiskDatabaseVersion(context: Context): Int? {

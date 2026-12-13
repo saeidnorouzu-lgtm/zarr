@@ -231,6 +231,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     val goldSpecsFlow = goldSpecsDao.getSettingsFlow()
     val customersFlow = customerDao.getAllCustomers()
     val salesInvoicesFlow = salesInvoiceDao.getAllInvoices()
+    val invoiceTabCountsFlow = salesInvoiceDao.observeInvoiceTabCounts()
+    val salesInvoicesInvalidationFlow = db.invalidationTracker.createFlow("sales_invoices", emitInitialState = true)
     val inventoryFlow = inventoryDao.getAllInventoryFlow()
     val chequesFlow = chequeDao.getAllChequesFlow()
     val meltBatchesFlow = meltBatchDao.getAllMeltBatchesFlow()
@@ -238,6 +240,25 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     val activeCustomerCreditsFlow = customerCreditDao.getActiveCreditsFlow()
     val availableInventoryCountFlow = inventoryDao.getAvailableCountFlow()
     val availableInventoryWeightFlow = inventoryDao.getAvailableTotalWeightFlow()
+
+    suspend fun loadSalesInvoicesPage(
+        selectedFilterTab: Int,
+        selectedTypeFilter: String,
+        searchQuery: String,
+        cursorTimestamp: Long? = null,
+        cursorId: Long? = null,
+        pageSize: Int = com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE
+    ): com.example.data.db.InvoicePageResult {
+        return com.example.data.db.InvoicePaginationRepository.loadPage(
+            dao = salesInvoiceDao,
+            selectedFilterTab = selectedFilterTab,
+            selectedTypeFilter = selectedTypeFilter,
+            searchQuery = searchQuery,
+            cursorTimestamp = cursorTimestamp,
+            cursorId = cursorId,
+            pageSize = pageSize
+        )
+    }
 
     private val _uiState = MutableStateFlow(CalculatorUiState())
     val uiState: StateFlow<CalculatorUiState> = _uiState.asStateFlow()
@@ -809,15 +830,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     private suspend fun resolveInventoryItemByBarcodeOrSerial(
         rawBarcode: String
     ): com.example.data.db.GoldItemEntity? {
-        val trimmed = rawBarcode.trim()
-        if (trimmed.isBlank()) return null
-        val norm = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(trimmed)
-        inventoryDao.findAvailableItemByBarcode(trimmed, norm)?.let { return it }
-        inventoryDao.getItemByBarcode(trimmed)?.let { return it }
-        if (norm.isNotBlank() && norm != trimmed) {
-            inventoryDao.getItemByBarcode(norm)?.let { return it }
-        }
-        return resolveInventoryItemFromList(inventoryDao.getAllInventoryList(), trimmed)
+        return com.example.data.db.DatabaseTargetedQueries.resolveInventoryByBarcodeOrSerial(
+            inventoryDao = inventoryDao,
+            rawBarcode = rawBarcode
+        )
     }
 
     fun emitToast(message: String) {
@@ -1586,10 +1602,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             try {
                 val toastMessage = financialMutex.withLock {
                     val count = quantity.coerceAtLeast(1)
-                    val allItems = inventoryDao.getAllInventoryList()
-                    val existingBarcodes = allItems
-                        .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
-                        .toSet()
+                    val familyBatches = if (parentId > 0L) {
+                        inventoryDao.getFamilyItems(parentId).filter {
+                            (if (it.parentId > 0L) it.parentId else it.id) == parentId
+                        }
+                    } else emptyList()
 
                     val cleanedCustom = customBarcode?.let { com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(it) }
                     val isPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
@@ -1598,11 +1615,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         barcode = cleanedCustom.orEmpty()
                     )
                     if (!cleanedCustom.isNullOrBlank()) {
-                        val customConflict = com.example.data.util.GoldBarcodeUtil.findBarcodeOrSerialConflict(
+                        val customConflict = com.example.data.db.DatabaseTargetedQueries.findBarcodeOrSerialConflictToken(
+                            inventoryDao = inventoryDao,
                             candidateBaseBarcode = cleanedCustom,
                             quantity = count,
-                            isPackaged = isPackaged,
-                            otherBarcodes = existingBarcodes
+                            isPackaged = isPackaged
                         )
                         if (customConflict != null) {
                             return@withLock "❌ بارکد یا سریال «$customConflict» قبلاً در انبار ثبت شده است و امکان ثبت تکراری وجود ندارد."
@@ -1611,58 +1628,31 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     val barcode = if (!cleanedCustom.isNullOrBlank()) {
                         cleanedCustom
                     } else if (parentId > 0L) {
-                        val familyBatches = allItems.filter {
-                            (if (it.parentId > 0L) it.parentId else it.id) == parentId
-                        }
                         val nextPart = com.example.data.util.GoldBarcodeUtil.computeNextPartNumber(
                             familyBarcodes = familyBatches.map { it.barcode },
                             nonReturnBatchCount = familyBatches.count { !it.barcode.contains("-RET", ignoreCase = true) },
                             parentId = parentId
                         )
-                        var candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                        com.example.data.db.DatabaseTargetedQueries.generateUniqueStructuredBarcode(
+                            inventoryDao = inventoryDao,
                             category = category,
                             title = title,
                             parentId = parentId,
                             partNumber = nextPart,
-                            existingBarcodes = existingBarcodes
+                            quantity = count,
+                            isPackaged = isPackaged
                         )
-                        if (isPackaged && count > 1) {
-                            var offset = 0
-                            while (offset < 200 && com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(candidate, count).any { existingBarcodes.contains(it) }) {
-                                offset++
-                                candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
-                                    category = category,
-                                    title = title,
-                                    parentId = parentId,
-                                    partNumber = nextPart + offset,
-                                    existingBarcodes = existingBarcodes
-                                )
-                            }
-                        }
-                        candidate
                     } else {
-                        val nextModelId = (allItems.maxOfOrNull { it.id } ?: 0L) + 1L
-                        var candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                        val nextModelId = inventoryDao.getMaxInventoryId() + 1L
+                        com.example.data.db.DatabaseTargetedQueries.generateUniqueStructuredBarcode(
+                            inventoryDao = inventoryDao,
                             category = category,
                             title = title,
                             parentId = nextModelId,
                             partNumber = 1,
-                            existingBarcodes = existingBarcodes
+                            quantity = count,
+                            isPackaged = isPackaged
                         )
-                        if (isPackaged && count > 1) {
-                            var offset = 0
-                            while (offset < 200 && com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(candidate, count).any { existingBarcodes.contains(it) }) {
-                                offset++
-                                candidate = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
-                                    category = category,
-                                    title = title,
-                                    parentId = nextModelId,
-                                    partNumber = 1 + offset,
-                                    existingBarcodes = existingBarcodes
-                                )
-                            }
-                        }
-                        candidate
                     }
 
                     val finalIsPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
@@ -1682,8 +1672,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }
 
                     val inheritedActive = if (parentId > 0L) {
-                        val famBatches = allItems.filter { (if (it.parentId > 0L) it.parentId else it.id) == parentId }
-                        if (famBatches.isNotEmpty()) famBatches.any { it.isActive } else true
+                        if (familyBatches.isNotEmpty()) familyBatches.any { it.isActive } else true
                     } else {
                         true
                     }
@@ -1788,11 +1777,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val target = inventoryDao.getItemById(id)
                         if (target != null) {
                             val activeCartItems = _uiState.value.invoiceGoldItems
-                            val allInvoices = salesInvoiceDao.getAllInvoicesList()
-                            val decision = com.example.data.util.InventoryStockChecker.checkDeletePermission(
+                            val decision = com.example.data.db.DatabaseTargetedQueries.checkInventoryDeletePermissionTargeted(
+                                salesInvoiceDao = salesInvoiceDao,
                                 item = target,
-                                activeInvoiceCartItems = activeCartItems,
-                                allSalesInvoices = allInvoices
+                                activeInvoiceCartItems = activeCartItems
                             )
                             if (decision is com.example.data.util.InventoryStockChecker.DeleteDecision.Blocked) {
                                 return@withTransaction decision.reason
@@ -1801,7 +1789,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             deletedImageCandidate = target.imageUri.takeIf { it.isNotBlank() }
 
                             val oldFamilyId = if (target.parentId > 0L) target.parentId else target.id
-                            val survivingFamily = inventoryDao.getAllInventoryList()
+                            val survivingFamily = inventoryDao.getFamilyItems(oldFamilyId)
                                 .filter { it.id != target.id && (if (it.parentId > 0L) it.parentId else it.id) == oldFamilyId }
                                 .sortedBy { it.id }
 
@@ -1961,12 +1949,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         } else {
                             item.copy(barcode = normalizedBarcode)
                         }
-                        val otherItems = inventoryDao.getAllInventoryList().filter { it.id != syncedItem.id }
-                        val conflictCode = com.example.data.util.GoldBarcodeUtil.findBarcodeOrSerialConflict(
+                        val conflictCode = com.example.data.db.DatabaseTargetedQueries.findBarcodeOrSerialConflictToken(
+                            inventoryDao = inventoryDao,
                             candidateBaseBarcode = syncedItem.barcode,
                             quantity = syncedItem.quantity,
                             isPackaged = isPackaged,
-                            existingOtherItems = otherItems,
+                            excludeItemId = syncedItem.id,
                             candidateSerialsOverride = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(syncedItem).toList()
                         )
                         if (conflictCode != null) {
@@ -1990,7 +1978,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val familyId = if (syncedItem.parentId > 0L) syncedItem.parentId else syncedItem.id
                         val linkedBatch = meltBatchDao.getByFamilyId(familyId)
                         if (linkedBatch != null) {
-                            val familyBatches = inventoryDao.getAllInventoryList()
+                            val familyBatches = inventoryDao.getFamilyItems(familyId)
                                 .filter { (if (it.parentId > 0L) it.parentId else it.id) == familyId }
                             val totalFamilyMeltingFee = familyBatches.sumOf { it.meltingFee.coerceAtLeast(0L) }
                             val totalFamilyBurnedExpense = familyBatches.sumOf { it.burnedExpense.coerceAtLeast(0L) }
@@ -2079,8 +2067,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 val outcome = financialMutex.withLock {
                     db.withTransaction {
                         val familyId = if (rootItem.parentId > 0L) rootItem.parentId else rootItem.id
-                        val allItems = inventoryDao.getAllInventoryList()
-                        val familyBatches = allItems.filter { (if (it.parentId > 0L) it.parentId else it.id) == familyId }
+                        val familyBatches = inventoryDao.getFamilyItems(familyId)
+                            .filter { (if (it.parentId > 0L) it.parentId else it.id) == familyId }
                             .ifEmpty { listOf(rootItem) }
                         val activeCartItems = _uiState.value.invoiceGoldItems
                         if (!isActive) {
@@ -2115,37 +2103,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             val hasInvoiceHistoryInDb = if (hasInvoiceHistoryHint || hasSoldOrReturnedBatch) {
                                 true
                             } else {
-                                val barcodes = familyBatches.mapNotNull { it.barcode.trim().takeIf { b -> b.isNotBlank() } }.toSet()
-                                val titles = familyBatches.mapNotNull { it.title.trim().takeIf { t -> t.isNotBlank() } }.toSet()
-                                salesInvoiceDao.getAllInvoicesList().any { inv ->
-                                    val matchSoldNum = familyBatches.any { b ->
-                                        inv.invoiceNumber.isNotBlank() && b.soldInvoiceNumber.isNotBlank() &&
-                                            inv.invoiceNumber.trim() == b.soldInvoiceNumber.trim()
-                                    }
-                                    if (matchSoldNum) return@any true
-                                    val matchedInItemsJson = if (inv.itemsJson.isNotBlank()) {
-                                        try {
-                                            com.example.data.model.InvoiceGoldItem.listFromJsonStrict(inv.itemsJson).any { pItem ->
-                                                val pBc = pItem.barcode.trim()
-                                                val pId = pItem.id.trim()
-                                                val pIdBase = if (pId.contains("_")) pId.substringBefore("_").trim() else pId
-                                                val pTitle = pItem.title.trim()
-                                                barcodes.any { bc ->
-                                                    (pBc.isNotBlank() && pBc.equals(bc, ignoreCase = true)) ||
-                                                        pId.equals(bc, ignoreCase = true) ||
-                                                        pIdBase.equals(bc, ignoreCase = true) ||
-                                                        pTitle.contains(bc)
-                                                } || titles.any { t -> pTitle.equals(t, ignoreCase = true) }
-                                            }
-                                        } catch (_: Exception) {
-                                            true
-                                        }
-                                    } else false
-                                    if (matchedInItemsJson) return@any true
-                                    val invTitle = inv.itemTitle.trim()
-                                    titles.any { t -> invTitle.equals(t, ignoreCase = true) } ||
-                                        barcodes.any { bc -> invTitle.contains(bc) }
-                                }
+                                com.example.data.db.DatabaseTargetedQueries.hasModelFamilyInvoiceHistoryTargeted(
+                                    salesInvoiceDao = salesInvoiceDao,
+                                    familyBatches = familyBatches
+                                )
                             }
                             if (hasInvoiceHistoryInDb) {
                                 return@withTransaction FamilyUpdateOutcome(
@@ -2537,20 +2498,23 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val safeMeltingFee = meltingFee.coerceAtLeast(0L)
                         val cleanAssay = assayNumber.trim()
 
-                        val existingBarcodes = inventoryDao.getAllInventoryList()
-                            .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
-                            .toSet()
                         val requestedBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(newBarcode)
-                        val resolvedBarcode = if (requestedBarcode.isNotBlank() && !existingBarcodes.contains(requestedBarcode)) {
+                        val resolvedBarcode = if (
+                            requestedBarcode.isNotBlank() &&
+                            !com.example.data.db.DatabaseTargetedQueries.hasBarcodeOrSerialConflict(
+                                inventoryDao = inventoryDao,
+                                candidateTokens = listOf(requestedBarcode)
+                            )
+                        ) {
                             requestedBarcode
                         } else {
                             val targetFamilyId = if (item.parentId > 0L) item.parentId else item.id.coerceAtLeast(1L)
-                            com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                            com.example.data.db.DatabaseTargetedQueries.generateUniqueStructuredBarcode(
+                                inventoryDao = inventoryDao,
                                 category = "آبشده",
                                 title = "طلای آبشده",
                                 parentId = targetFamilyId,
-                                partNumber = 1,
-                                existingBarcodes = existingBarcodes
+                                partNumber = 1
                             )
                         }
 
@@ -2719,25 +2683,23 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             try {
                 val (errorMsg, resultPair) = financialMutex.withLock {
                     db.withTransaction {
-                        val allInv = inventoryDao.getAllInventoryList()
-                        val liveReturnedItems = selectedItems
-                            .map { it.id }
-                            .distinct()
-                            .mapNotNull { id -> allInv.firstOrNull { it.id == id } ?: inventoryDao.getItemById(id) }
+                        val requestedIds = selectedItems.map { it.id }.distinct()
+                        val liveById = requestedIds.chunked(500)
+                            .flatMap { chunk -> inventoryDao.getItemsByIds(chunk) }
+                            .associateBy { it.id }
+                        val liveReturnedItems = requestedIds
+                            .mapNotNull { id -> liveById[id] }
                             .filter { it.status == com.example.data.db.GoldItemEntity.STATUS_RETURNED }
                         if (liveReturnedItems.isEmpty()) {
                             return@withTransaction Pair("⛔ هیچ پارت معتبری با وضعیت «مرجوعی» برای ارسال به بوته ذوب یافت نشد.", null)
                         }
-                        val existingBarcodes = allInv
-                            .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
-                            .toSet()
-                        val provisionalFamilyId = ((allInv.maxOfOrNull { it.id } ?: 0L) + 1L).coerceAtLeast(1L)
-                        val crucibleBarcode = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                        val provisionalFamilyId = (inventoryDao.getMaxInventoryId() + 1L).coerceAtLeast(1L)
+                        val crucibleBarcode = com.example.data.db.DatabaseTargetedQueries.generateUniqueStructuredBarcode(
+                            inventoryDao = inventoryDao,
                             category = "آبشده",
                             title = "طلای آبشده",
                             parentId = provisionalFamilyId,
-                            partNumber = 1,
-                            existingBarcodes = existingBarcodes
+                            partNumber = 1
                         )
 
                         val shamsiDate = PersianFormatters.getCurrentShamsiDate()
@@ -3082,21 +3044,20 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
                         // در صورت تقسیم به چند شمش کوچک، ایجاد پارت‌های ۲ تا N زیرمجموعه همان Parent ID با بارکد یکتا و سهم متناسب هزینه‌ها
                         if (cleanIngots.size > 1) {
-                            val existingBarcodes = inventoryDao.getAllInventoryList()
-                                .mapNotNull { it.barcode.trim().uppercase().takeIf { b -> b.isNotBlank() } }
-                                .toMutableSet()
+                            val generatedInBatch = mutableSetOf<String>()
                             val nowTs = System.currentTimeMillis()
                             cleanIngots.drop(1).forEachIndexed { dropIdx, spec ->
                                 val realIdx = dropIdx + 1
                                 val partNum = realIdx + 1
-                                val partBarcode = com.example.data.util.GoldBarcodeUtil.generateStructuredBarcode(
+                                val partBarcode = com.example.data.db.DatabaseTargetedQueries.generateUniqueStructuredBarcode(
+                                    inventoryDao = inventoryDao,
                                     category = "آبشده",
                                     title = "طلای آبشده",
                                     parentId = familyId,
                                     partNumber = partNum,
-                                    existingBarcodes = existingBarcodes
+                                    additionalReserved = generatedInBatch
                                 )
-                                existingBarcodes.add(partBarcode.uppercase())
+                                generatedInBatch.add(com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(partBarcode))
                                 inventoryDao.insertItem(
                                     com.example.data.db.GoldItemEntity(
                                         parentId = familyId,
@@ -4448,9 +4409,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 ?: 0L
             val isSellInvoice = state.invoiceMode != InvoiceMode.BUY
             if (cleanPhone.isNotBlank() && cleanPhone.any { it.isDigit() }) {
-                val allCust = customerDao.getAllCustomersList()
-                val existing = allCust.firstOrNull { PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == cleanPhone }
-                    ?: customerDao.getCustomerByPhone(cleanPhone)
+                val existing = com.example.data.db.DatabaseTargetedQueries.findCustomerByNormalizedPhone(
+                    customerDao = customerDao,
+                    normalizedPhone = cleanPhone
+                )
                 if (existing != null) {
                     val updatedBankAccountsJson = if (customerBankAccount != null) {
                         val currentAccounts = com.example.data.model.CustomerBankAccount.parseList(existing.bankAccountsJson).toMutableList()
@@ -4498,9 +4460,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     )
                 }
             } else if (resolvedCustomerId == 0L && cleanName.isNotBlank()) {
-                val matchedByName = customerDao.getAllCustomersList().firstOrNull {
-                    it.name.trim().equals(cleanName, ignoreCase = true)
-                }
+                val matchedByName = customerDao.findCustomerByNameExact(cleanName)
                 if (matchedByName != null) {
                     resolvedCustomerId = matchedByName.id
                 }
@@ -4985,9 +4945,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             if (trimmedPhone.isBlank() || trimmedPhone.none { it.isDigit() }) {
                 return
             }
-            val allCust = customerDao.getAllCustomersList()
-            allCust.firstOrNull { PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == trimmedPhone }
-                ?: customerDao.getCustomerByPhone(trimmedPhone)
+            com.example.data.db.DatabaseTargetedQueries.findCustomerByNormalizedPhone(
+                customerDao = customerDao,
+                normalizedPhone = trimmedPhone
+            )
         }
 
         if (customer != null) {
@@ -5370,10 +5331,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 val deletedId = financialMutex.withLock {
                     db.withTransaction {
                         val liveInvoice = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
-                        val allCredits = customerCreditDao.getAllCreditsList()
+                        val linkedCredits = customerCreditDao.getCreditsLinkedToInvoice(
+                            invoiceId = liveInvoice.id,
+                            invoiceNumber = liveInvoice.invoiceNumber.trim()
+                        )
                         val blockReason = InvoicePaymentLogic.getVoidedInvoiceDeleteBlockReason(
                             invoice = liveInvoice,
-                            allCredits = allCredits
+                            allCredits = linkedCredits
                         )
                         if (blockReason != null) {
                             throw InvoiceValidationAbortException("⛔ $blockReason")
@@ -5587,9 +5551,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         var savedReplacementInvoice: com.example.data.db.SalesInvoiceEntity? = null
                         var replacementNumber = ""
                         if (!isFullReturn) {
-                            val existingNumbers = salesInvoiceDao.getAllInvoicesList().map { it.invoiceNumber }.toSet()
                             replacementNumber = "INV-${nowTs % 100000}-${(1000..9999).random()}"
-                            while (replacementNumber == liveInvoice.invoiceNumber || replacementNumber in existingNumbers) {
+                            while (replacementNumber == liveInvoice.invoiceNumber || salesInvoiceDao.existsByInvoiceNumber(replacementNumber)) {
                                 replacementNumber = "INV-${nowTs % 100000}-${(1000..9999).random()}"
                             }
 
@@ -5663,8 +5626,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             }
 
                             // انتقال مرجع شماره فاکتور فروخته‌شده روی اقلام سالمِ باقی‌مانده در انبار بدون کسر مجدد موجودی
-                            val allInvSnapshot = inventoryDao.getAllInventoryList()
-                            for (invEntity in allInvSnapshot) {
+                            val soldInvCandidates = inventoryDao.getItemsBySoldInvoiceNumber(liveInvoice.invoiceNumber.trim())
+                            for (invEntity in soldInvCandidates) {
                                 if (
                                     invEntity.soldInvoiceNumber.trim().equals(liveInvoice.invoiceNumber.trim(), ignoreCase = true) &&
                                     !invEntity.status.equals(com.example.data.db.GoldItemEntity.STATUS_RETURNED, ignoreCase = true) &&
@@ -5741,11 +5704,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         if (resolvedCustomerId > 0L || cleanPhone.isNotBlank() || cleanName.isNotBlank()) {
                             val matchedCust = (if (resolvedCustomerId > 0L) customerDao.getCustomerById(resolvedCustomerId) else null)
                                 ?: run {
-                                    val allCustomers = customerDao.getAllCustomersList()
                                     if (cleanPhone.isNotBlank()) {
-                                        allCustomers.firstOrNull { PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == cleanPhone }
+                                        com.example.data.db.DatabaseTargetedQueries.findCustomerByNormalizedPhone(
+                                            customerDao = customerDao,
+                                            normalizedPhone = cleanPhone
+                                        )
                                     } else {
-                                        allCustomers.firstOrNull { it.name.trim().equals(cleanName, ignoreCase = true) }
+                                        customerDao.findCustomerByNameExact(cleanName)
                                     }
                                 }
                             if (matchedCust != null) {
@@ -5851,10 +5816,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         }
 
                         // انتقال اقلام مرجوعی به انبار به عنوان پارت جدید با بارکد مرجوعی و همان parentId
-                        val allInvBeforeReturn = inventoryDao.getAllInventoryList()
-                        val allExistingBarcodes = allInvBeforeReturn
-                            .flatMap { com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(it) }
-                            .toMutableSet()
+                        val reservedReturnBarcodes = mutableSetOf<String>()
 
                         for (item in returnedItems) {
                             val itemSerials = item.resolvedSerialList()
@@ -5905,7 +5867,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     }
                                 )
                                 var retAttempt = 1
-                                while (allExistingBarcodes.contains(returnBarcode)) {
+                                while (
+                                    reservedReturnBarcodes.contains(returnBarcode) ||
+                                    com.example.data.db.DatabaseTargetedQueries.hasBarcodeOrSerialConflict(
+                                        inventoryDao = inventoryDao,
+                                        candidateTokens = listOf(returnBarcode)
+                                    )
+                                ) {
                                     returnBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken("$baseBarcode-RET$retAttempt")
                                     retAttempt++
                                 }
@@ -5917,21 +5885,40 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 val retTitle = existing?.title ?: item.title
                                 val isPackagedRet = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(retCategory, retTitle, returnBarcode)
                                 val retSerialList = if (isPackagedRet) {
-                                    com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(
+                                    val blockedForSerials = reservedReturnBarcodes.toMutableSet()
+                                    var candidateSerials = com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(
                                         baseBarcode = returnBarcode,
                                         quantity = chunkCount,
-                                        blockedBarcodes = allExistingBarcodes
+                                        blockedBarcodes = blockedForSerials
                                     )
+                                    var serAttempt = 0
+                                    while (
+                                        serAttempt < 20 &&
+                                        com.example.data.db.DatabaseTargetedQueries.hasBarcodeOrSerialConflict(
+                                            inventoryDao = inventoryDao,
+                                            candidateTokens = candidateSerials
+                                        )
+                                    ) {
+                                        blockedForSerials.addAll(candidateSerials)
+                                        candidateSerials = com.example.data.util.GoldBarcodeUtil.generateBatchSerialList(
+                                            baseBarcode = returnBarcode,
+                                            quantity = chunkCount,
+                                            blockedBarcodes = blockedForSerials
+                                        )
+                                        serAttempt++
+                                    }
+                                    candidateSerials
                                 } else emptyList()
                                 val retSerials = if (retSerialList.isNotEmpty()) {
                                     com.example.data.util.GoldBarcodeUtil.serializeSerialList(retSerialList)
                                 } else ""
 
-                                allExistingBarcodes.add(returnBarcode)
-                                allExistingBarcodes.addAll(retSerialList)
+                                reservedReturnBarcodes.add(returnBarcode)
+                                reservedReturnBarcodes.addAll(retSerialList)
 
                                 val inheritedActive = if (targetParentId > 0L) {
-                                    val fam = allInvBeforeReturn.filter { (if (it.parentId > 0L) it.parentId else it.id) == targetParentId }
+                                    val fam = inventoryDao.getFamilyItems(targetParentId)
+                                        .filter { (if (it.parentId > 0L) it.parentId else it.id) == targetParentId }
                                     if (fam.isNotEmpty()) fam.any { it.isActive } else (existing?.isActive ?: true)
                                 } else {
                                     existing?.isActive ?: true
@@ -6074,9 +6061,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 }
                 financialMutex.withLock {
                     db.withTransaction {
-                        val duplicate = customerDao.getAllCustomersList().any {
-                            PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == cleanPhone
-                        }
+                        val duplicate = com.example.data.db.DatabaseTargetedQueries.findCustomerByNormalizedPhone(
+                            customerDao = customerDao,
+                            normalizedPhone = cleanPhone
+                        ) != null
                         if (duplicate) {
                             throw InvoiceValidationAbortException("⛔ مشتری دیگری با این شماره همراه قبلاً ثبت شده است.")
                         }
@@ -6110,31 +6098,29 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 }
                 financialMutex.withLock {
                     db.withTransaction {
-                        val duplicate = customerDao.getAllCustomersList().any {
-                            it.id != customer.id && PersianFormatters.normalizeToEnglishDigits(it.phone).trim() == cleanPhone
-                        }
+                        val duplicate = com.example.data.db.DatabaseTargetedQueries.findCustomerByNormalizedPhone(
+                            customerDao = customerDao,
+                            normalizedPhone = cleanPhone,
+                            excludeCustomerId = customer.id
+                        ) != null
                         if (duplicate) {
                             throw InvoiceValidationAbortException("⛔ این شماره همراه متعلق به مشتری دیگری است.")
                         }
                         // اتصال دائمی فاکتورها و اعتبارهای قدیمی (بدون customerId) به شناسه این مشتری پیش از تغییر شماره تماس
                         val existingBeforeEdit = if (customer.id > 0L) customerDao.getCustomerById(customer.id) else null
                         if (existingBeforeEdit != null) {
-                            salesInvoiceDao.getAllInvoicesList()
-                                .filter { inv ->
-                                    inv.customerId == 0L &&
-                                        com.example.data.util.CustomerCreditCalculator.invoiceBelongsToCustomer(inv, existingBeforeEdit)
-                                }
-                                .forEach { legacyInv ->
-                                    salesInvoiceDao.updateInvoice(legacyInv.copy(customerId = existingBeforeEdit.id))
-                                }
-                            customerCreditDao.getAllCreditsList()
-                                .filter { cr ->
-                                    cr.customerId == 0L &&
-                                        com.example.data.util.CustomerCreditCalculator.creditBelongsToCustomer(cr, existingBeforeEdit)
-                                }
-                                .forEach { legacyCr ->
-                                    customerCreditDao.updateCredit(legacyCr.copy(customerId = existingBeforeEdit.id))
-                                }
+                            com.example.data.db.DatabaseTargetedQueries.findLegacyUnlinkedInvoicesForCustomer(
+                                salesInvoiceDao = salesInvoiceDao,
+                                customer = existingBeforeEdit
+                            ).forEach { legacyInv ->
+                                salesInvoiceDao.updateInvoice(legacyInv.copy(customerId = existingBeforeEdit.id))
+                            }
+                            com.example.data.db.DatabaseTargetedQueries.findLegacyUnlinkedCreditsForCustomer(
+                                customerCreditDao = customerCreditDao,
+                                customer = existingBeforeEdit
+                            ).forEach { legacyCr ->
+                                customerCreditDao.updateCredit(legacyCr.copy(customerId = existingBeforeEdit.id))
+                            }
                         }
                         customerDao.updateCustomer(
                             customer.copy(
@@ -6161,16 +6147,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             try {
                 financialMutex.withLock {
                     db.withTransaction {
-                        val allInvoices = salesInvoiceDao.getAllInvoicesList()
-                        val unsettledCount = allInvoices.count { inv ->
-                            !inv.isVoided && !inv.isSettled && inv.remainingAmount > com.example.data.util.InvoicePaymentLogic.SETTLEMENT_TOLERANCE &&
-                                com.example.data.util.CustomerCreditCalculator.invoiceBelongsToCustomer(inv, customer)
-                        }
-                        val allCredits = customerCreditDao.getAllCreditsList()
-                        val activeCreditsCount = allCredits.count { credit ->
-                            com.example.data.util.CustomerCreditCalculator.isCreditCurrentlyActive(credit) &&
-                                com.example.data.util.CustomerCreditCalculator.creditBelongsToCustomer(credit, customer)
-                        }
+                        val unsettledCount = com.example.data.db.DatabaseTargetedQueries.countUnsettledInvoicesForCustomer(
+                            salesInvoiceDao = salesInvoiceDao,
+                            customer = customer
+                        )
+                        val activeCreditsCount = com.example.data.db.DatabaseTargetedQueries.countActiveCreditsForCustomer(
+                            customerCreditDao = customerCreditDao,
+                            customer = customer
+                        )
                         if (unsettledCount > 0 || activeCreditsCount > 0) {
                             val reasons = buildList {
                                 if (unsettledCount > 0) {

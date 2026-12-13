@@ -1,9 +1,23 @@
 package com.example.data.db
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "cheques")
+@Entity(
+    tableName = "cheques",
+    indices = [
+        Index(
+            value = ["dueTimestamp", "id"],
+            orders = [Index.Order.ASC, Index.Order.DESC]
+        ),
+        Index(
+            value = ["type", "dueTimestamp", "id"],
+            orders = [Index.Order.ASC, Index.Order.ASC, Index.Order.DESC]
+        ),
+        Index(value = ["hasAlarm", "status"])
+    ]
+)
 data class ChequeEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,

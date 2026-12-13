@@ -193,11 +193,8 @@ fun SellerInvoicesBottomSheet(
     val effectiveBottomInset = if (systemBottomInset > 0.dp) systemBottomInset else if (navBottom > 0.dp) navBottom else 60.dp
     val colors = LocalAppColors.current
     val context = LocalContext.current
-    val allInvoices by viewModel.salesInvoicesFlow.collectAsState(initial = emptyList())
-    val allCustomers by viewModel.customersFlow.collectAsState(initial = emptyList())
-    val allMeltBatches by viewModel.meltBatchesFlow.collectAsState(initial = emptyList())
-    val allInventory by viewModel.inventoryFlow.collectAsState(initial = emptyList())
-    val allCustomerCredits by viewModel.customerCreditsFlow.collectAsState(initial = emptyList())
+    val tabCounts by viewModel.invoiceTabCountsFlow.collectAsState(initial = com.example.data.db.InvoiceTabCounts())
+    val invoiceDbInvalidationTick by viewModel.salesInvoicesInvalidationFlow.collectAsState(initial = emptySet())
     val uiState by viewModel.uiState.collectAsState()
     val live18kMarketPrice = remember(uiState.marketItems, uiState.goldPriceInput, uiState.goldType) {
         com.example.data.util.CustomerCreditCalculator.resolveToday18kPrice(
@@ -239,27 +236,85 @@ fun SellerInvoicesBottomSheet(
     }
 
     val todayStartMs = PersianFormatters.getStartOfDayMillis(0)
-    var listSnapshot by remember { mutableStateOf(SellerInvoicesListSnapshot()) }
+    var loadedInvoiceCards by remember { mutableStateOf<List<com.example.data.util.InvoiceCardUiModel>>(emptyList()) }
+    var hasMoreInvoices by remember { mutableStateOf(false) }
+    var lastCursorTimestamp by remember { mutableStateOf(0L) }
+    var lastCursorId by remember { mutableStateOf(0L) }
     var isComputingInvoiceList by remember { mutableStateOf(true) }
+    var isLoadingMoreInvoices by remember { mutableStateOf(false) }
+    var loadedWindowSize by remember { mutableStateOf(com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE) }
+    var activeFilterKey by remember { mutableStateOf("") }
 
-    LaunchedEffect(allInvoices, effectiveSearchQuery, selectedFilterTab, selectedTypeFilter, todayStartMs) {
-        isComputingInvoiceList = true
-        listSnapshot = SellerInvoicesListProcessor.computeSellerInvoicesListSnapshotAsync(
-            allInvoices = allInvoices,
-            searchQuery = effectiveSearchQuery,
+    // بارگذاری صفحه اول (یا بروزرسانی پنجره فعلی پس از هر تغییر در دیتابیس) بدون خواندن کل ۵۰٬۰۰۰ رکورد (PERF-02)
+    LaunchedEffect(effectiveSearchQuery, selectedFilterTab, selectedTypeFilter, todayStartMs, invoiceDbInvalidationTick) {
+        val filterKey = "$selectedFilterTab|$selectedTypeFilter|$effectiveSearchQuery"
+        val isFilterChanged = filterKey != activeFilterKey
+        if (isFilterChanged) {
+            activeFilterKey = filterKey
+            loadedWindowSize = com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE
+            isComputingInvoiceList = true
+        }
+        val targetSize = if (isFilterChanged) {
+            com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE
+        } else {
+            loadedWindowSize.coerceAtLeast(com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE)
+        }
+        val pageResult = viewModel.loadSalesInvoicesPage(
             selectedFilterTab = selectedFilterTab,
-            selectedTypeFilter = selectedTypeFilter
+            selectedTypeFilter = selectedTypeFilter,
+            searchQuery = effectiveSearchQuery,
+            cursorTimestamp = null,
+            cursorId = null,
+            pageSize = targetSize
         )
+        loadedInvoiceCards = pageResult.items
+        hasMoreInvoices = pageResult.hasMore
+        lastCursorTimestamp = pageResult.lastTimestamp
+        lastCursorId = pageResult.lastId
         isComputingInvoiceList = false
+        isLoadingMoreInvoices = false
     }
 
-    val sellInvoicesCount = listSnapshot.sellInvoicesCount
-    val buyInvoicesCount = listSnapshot.buyInvoicesCount
-    val unsettledCount = listSnapshot.unsettledCount
-    val voidedCount = listSnapshot.voidedCount
-    val filteredInvoiceCards = listSnapshot.items
+    val totalInvoicesCount = tabCounts.totalCount
+    val sellInvoicesCount = tabCounts.sellCount
+    val buyInvoicesCount = tabCounts.buyCount
+    val unsettledCount = tabCounts.unsettledCount
+    val voidedCount = tabCounts.voidedCount
+    val filteredInvoiceCards = loadedInvoiceCards
 
     val listState = rememberLazyListState()
+
+    // بارگذاری خودکار صفحه بعدی هنگام نزدیک شدن به انتهای لیست (Keyset Pagination)
+    LaunchedEffect(listState, hasMoreInvoices, isLoadingMoreInvoices, isComputingInvoiceList, lastCursorTimestamp, lastCursorId, effectiveSearchQuery, selectedFilterTab, selectedTypeFilter) {
+        snapshotFlow {
+            val layoutInfo = listState.layoutInfo
+            val totalItems = layoutInfo.totalItemsCount
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            totalItems > 0 && lastVisible >= totalItems - 8
+        }.collect { nearEnd ->
+            if (nearEnd && hasMoreInvoices && !isLoadingMoreInvoices && !isComputingInvoiceList && lastCursorId > 0L) {
+                isLoadingMoreInvoices = true
+                val next = viewModel.loadSalesInvoicesPage(
+                    selectedFilterTab = selectedFilterTab,
+                    selectedTypeFilter = selectedTypeFilter,
+                    searchQuery = effectiveSearchQuery,
+                    cursorTimestamp = lastCursorTimestamp,
+                    cursorId = lastCursorId,
+                    pageSize = com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE
+                )
+                if (next.items.isNotEmpty()) {
+                    val existingIds = loadedInvoiceCards.asSequence().map { it.invoice.id }.toHashSet()
+                    val deduped = next.items.filter { it.invoice.id !in existingIds }
+                    loadedInvoiceCards = loadedInvoiceCards + deduped
+                    loadedWindowSize = loadedInvoiceCards.size
+                    lastCursorTimestamp = next.lastTimestamp
+                    lastCursorId = next.lastId
+                }
+                hasMoreInvoices = next.hasMore
+                isLoadingMoreInvoices = false
+            }
+        }
+    }
     var isTopControlsExpanded by remember { mutableStateOf(true) }
     var accumulatedScrollDy by remember { mutableStateOf(0f) }
 
@@ -489,7 +544,7 @@ fun SellerInvoicesBottomSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         InvoiceFilterTab(
-                            title = "همه (${PersianFormatters.toPersianDigits(allInvoices.size.toString())})",
+                            title = "همه (${PersianFormatters.toPersianDigits(totalInvoicesCount.toString())})",
                             isSelected = selectedFilterTab == 0,
                             onClick = { selectedFilterTab = 0 },
                             modifier = Modifier.weight(1f)
@@ -526,7 +581,7 @@ fun SellerInvoicesBottomSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         InvoiceFilterTab(
-                            title = "همه انواع (${PersianFormatters.toPersianDigits(allInvoices.size.toString())})",
+                            title = "همه انواع (${PersianFormatters.toPersianDigits(totalInvoicesCount.toString())})",
                             isSelected = selectedTypeFilter == "ALL",
                             onClick = { selectedTypeFilter = "ALL" },
                             modifier = Modifier.weight(1f)
@@ -727,7 +782,7 @@ fun SellerInvoicesBottomSheet(
             }
 
             // Invoices List
-            if (isComputingInvoiceList && filteredInvoiceCards.isEmpty() && allInvoices.isNotEmpty()) {
+            if (isComputingInvoiceList && filteredInvoiceCards.isEmpty() && totalInvoicesCount > 0) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -818,6 +873,22 @@ fun SellerInvoicesBottomSheet(
                                 }
                             }
                         )
+                    }
+                    if (isLoadingMoreInvoices) {
+                        item(key = "loading_more_invoices") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    color = GoldPrimary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -966,12 +1037,13 @@ fun SellerInvoicesBottomSheet(
     // Delete Confirmation Dialog
     if (invoiceToDelete != null) {
         val inv = invoiceToDelete!!
+        val allCustomerCreditsForDelete by viewModel.customerCreditsFlow.collectAsState(initial = emptyList())
         val invInstallments = remember(inv.installmentsJson) { InvoiceInstallment.listFromJson(inv.installmentsJson) }
         val hasUnsettledInstallments = !inv.isSettled && !inv.isVoided &&
             (inv.paymentMethod == "INSTALLMENT" || invInstallments.any { !it.isPaid } || inv.remainingAmount > 0L)
         val isActiveSellInvoice = !inv.invoiceType.equals("BUY", ignoreCase = true) && !inv.isVoided
         val voidDeleteBlockReason = if (!isActiveSellInvoice && !inv.invoiceType.equals("BUY", ignoreCase = true)) {
-            com.example.data.util.InvoicePaymentLogic.getVoidedInvoiceDeleteBlockReason(inv, allCustomerCredits)
+            com.example.data.util.InvoicePaymentLogic.getVoidedInvoiceDeleteBlockReason(inv, allCustomerCreditsForDelete)
         } else null
         if (hasUnsettledInstallments) {
             AlertDialog(
@@ -1092,33 +1164,41 @@ fun SellerInvoicesBottomSheet(
         }
     }
 
-    // Sales Report Modal Dialog
+    // Sales Report Modal Dialog (محاسبه روی کل فاکتورهای دیتابیس، نه صرفاً صفحه جاری)
     if (showSalesReportDialog) {
+        val reportAllInvoices by viewModel.salesInvoicesFlow.collectAsState(initial = emptyList())
+        val reportAllCredits by viewModel.customerCreditsFlow.collectAsState(initial = emptyList())
         SalesReportModalDialog(
-            allInvoices = allInvoices,
-            allCustomerCredits = allCustomerCredits,
+            allInvoices = reportAllInvoices,
+            allCustomerCredits = reportAllCredits,
             systemBottomInset = effectiveBottomInset,
             onDismiss = { showSalesReportDialog = false }
         )
     }
 
-    // Unified Backup & Restore Dialog (Invoices + Customers in single file)
+    // Unified Backup & Restore Dialog (بدون بارگذاری ۵۰٬۰۰۰ فاکتور در RAM هنگام باز کردن دیالوگ)
     if (showBackupRestoreDialog) {
+        val backupAllCustomers by viewModel.customersFlow.collectAsState(initial = emptyList())
         UnifiedBackupRestoreModalDialog(
             viewModel = viewModel,
-            allInvoices = allInvoices,
-            allCustomers = allCustomers,
+            allInvoices = emptyList(),
+            allCustomers = backupAllCustomers,
+            invoiceCountOverride = totalInvoicesCount,
             onDismiss = { showBackupRestoreDialog = false }
         )
     }
 
-    // Gold Balance & Profit Modal Dialog (ترازنامه وزنی طلا و سود و زیان دقیق)
+    // Gold Balance & Profit Modal Dialog (ترازنامه وزنی طلا و سود و زیان دقیق روی کل رکوردهای دیتابیس)
     if (showGoldBalanceDialog) {
+        val balanceAllInvoices by viewModel.salesInvoicesFlow.collectAsState(initial = emptyList())
+        val balanceAllMeltBatches by viewModel.meltBatchesFlow.collectAsState(initial = emptyList())
+        val balanceAllInventory by viewModel.inventoryFlow.collectAsState(initial = emptyList())
+        val balanceAllCredits by viewModel.customerCreditsFlow.collectAsState(initial = emptyList())
         GoldBalanceAndProfitModalDialog(
-            allInvoices = allInvoices,
-            allMeltBatches = allMeltBatches,
-            allInventory = allInventory,
-            allCustomerCredits = allCustomerCredits,
+            allInvoices = balanceAllInvoices,
+            allMeltBatches = balanceAllMeltBatches,
+            allInventory = balanceAllInventory,
+            allCustomerCredits = balanceAllCredits,
             fallback18kMarketPrice = live18kMarketPrice,
             systemBottomInset = effectiveBottomInset,
             onDismiss = { showGoldBalanceDialog = false }
@@ -1127,9 +1207,10 @@ fun SellerInvoicesBottomSheet(
 
     // Invoice Return & Refund Dialog
     if (voidInvoiceTarget != null && !voidInvoiceTarget!!.invoiceType.equals("BUY", ignoreCase = true)) {
+        val returnAllCustomers by viewModel.customersFlow.collectAsState(initial = emptyList())
         InvoiceReturnAndRefundDialog(
             invoice = voidInvoiceTarget!!,
-            allCustomers = allCustomers,
+            allCustomers = returnAllCustomers,
             onDismiss = { voidInvoiceTarget = null },
             onSaveCustomerBankAccount = { acc ->
                 val target = voidInvoiceTarget

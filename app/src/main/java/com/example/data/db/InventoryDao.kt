@@ -20,8 +20,49 @@ interface InventoryDao {
     @Query("SELECT * FROM inventory WHERE barcode = :barcode COLLATE NOCASE LIMIT 1")
     suspend fun getItemByBarcode(barcode: String): GoldItemEntity?
 
-    @Query("SELECT * FROM inventory WHERE isActive = 1 AND (barcode = :barcode COLLATE NOCASE OR barcode = :normalizedBarcode COLLATE NOCASE) ORDER BY CASE WHEN status = 'در حال فروش' THEN 0 WHEN status = 'موجود' THEN 1 ELSE 2 END, quantity DESC, id DESC LIMIT 1")
+    @Query("SELECT * FROM inventory WHERE isActive = 1 AND barcode IN (:barcode, :normalizedBarcode) ORDER BY CASE WHEN status = 'در حال فروش' THEN 0 WHEN status = 'موجود' THEN 1 ELSE 2 END, quantity DESC, id DESC LIMIT 1")
     suspend fun findAvailableItemByBarcode(barcode: String, normalizedBarcode: String): GoldItemEntity?
+
+    @Query("SELECT * FROM inventory WHERE barcode IN (:barcodes)")
+    suspend fun getItemsByBarcodes(barcodes: List<String>): List<GoldItemEntity>
+
+    @Query("SELECT * FROM inventory WHERE id = :familyId OR parentId = :familyId")
+    suspend fun getFamilyItems(familyId: Long): List<GoldItemEntity>
+
+    @Query("SELECT COALESCE(MAX(id), 0) FROM inventory")
+    suspend fun getMaxInventoryId(): Long
+
+    @Query("SELECT * FROM inventory WHERE id IN (:ids)")
+    suspend fun getItemsByIds(ids: List<Long>): List<GoldItemEntity>
+
+    @Query("SELECT * FROM inventory WHERE soldInvoiceNumber = :invoiceNumber")
+    suspend fun getItemsBySoldInvoiceNumber(invoiceNumber: String): List<GoldItemEntity>
+
+    @Query(
+        """
+        SELECT * FROM inventory
+        WHERE (serialBarcodes != '' OR soldSerialBarcodes != '')
+          AND (serialBarcodes LIKE '%' || :escapedToken1 || '%' ESCAPE '\'
+               OR soldSerialBarcodes LIKE '%' || :escapedToken1 || '%' ESCAPE '\'
+               OR serialBarcodes LIKE '%' || :escapedToken2 || '%' ESCAPE '\'
+               OR soldSerialBarcodes LIKE '%' || :escapedToken2 || '%' ESCAPE '\')
+        """
+    )
+    suspend fun getItemsWithSerialToken(
+        escapedToken1: String,
+        escapedToken2: String
+    ): List<GoldItemEntity>
+
+    @Query(
+        """
+        SELECT * FROM inventory
+        WHERE barcode LIKE '% %'
+           OR barcode GLOB '*[^A-Za-z0-9_-]*'
+           OR serialBarcodes != ''
+           OR soldSerialBarcodes != ''
+        """
+    )
+    suspend fun getItemsWithNonStandardBarcodesOrSerials(): List<GoldItemEntity>
 
     @Query("SELECT * FROM inventory WHERE id = :id LIMIT 1")
     suspend fun getItemById(id: Long): GoldItemEntity?

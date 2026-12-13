@@ -1,9 +1,15 @@
 package com.example.data.db
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "price_alerts")
+@Entity(
+    tableName = "price_alerts",
+    indices = [
+        Index(value = ["isEnabled", "isTriggered"])
+    ]
+)
 data class PriceAlertEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,

@@ -1,5 +1,6 @@
 package com.example.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -10,15 +11,18 @@ import androidx.room.PrimaryKey
 @Entity(
     tableName = "inventory",
     indices = [
-        Index(value = ["barcode"], unique = true),
-        Index(value = ["status"]),
-        Index(value = ["location"])
+        Index(value = ["barcode"], unique = false),
+        Index(value = ["status", "isActive"]),
+        Index(value = ["location"]),
+        Index(value = ["parentId"]),
+        Index(value = ["soldInvoiceNumber"])
     ]
 )
 data class GoldItemEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
     val parentId: Long = 0L, // آیدی کالای مبدا/اصلی در صورت شارژ مجدد پارت جدید
+    @ColumnInfo(collate = ColumnInfo.NOCASE)
     val barcode: String,
     val title: String = "مصنوع طلا",
     val goldType: String = "GOLD_18K",

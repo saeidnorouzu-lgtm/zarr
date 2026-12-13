@@ -19,6 +19,15 @@ interface CustomerDao {
     @Query("SELECT * FROM customers WHERE phone = :phone LIMIT 1")
     suspend fun getCustomerByPhone(phone: String): CustomerEntity?
 
+    @Query("SELECT * FROM customers WHERE phone IN (:phones)")
+    suspend fun getCustomersByPhones(phones: List<String>): List<CustomerEntity>
+
+    @Query("SELECT * FROM customers WHERE phone LIKE '% %' OR phone GLOB '*[^0-9]*'")
+    suspend fun getCustomersWithNonNormalizedPhone(): List<CustomerEntity>
+
+    @Query("SELECT * FROM customers WHERE TRIM(name) = :name COLLATE NOCASE LIMIT 1")
+    suspend fun findCustomerByNameExact(name: String): CustomerEntity?
+
     @Query("SELECT * FROM customers WHERE id = :id LIMIT 1")
     suspend fun getCustomerById(id: Long): CustomerEntity?
 
