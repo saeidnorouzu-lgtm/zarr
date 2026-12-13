@@ -200,6 +200,8 @@ fun NewsBottomSheet(
         listState.scrollToItem(0)
     }
 
+    val newsExportController = com.example.data.util.rememberDocumentExportController()
+
     val handleDismiss = {
         viewModel.clearSearch()
         onDismiss()
@@ -258,6 +260,12 @@ fun NewsBottomSheet(
                         .fillMaxSize()
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
+                    if (newsExportController.isExporting) {
+                        com.example.data.util.DocumentExportProgressBanner(
+                            controller = newsExportController,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                    }
                     // Header Bar
                     NewsHeaderSection(
                         totalItems = uiState.totalItems,
@@ -468,7 +476,7 @@ fun NewsBottomSheet(
                                     onBookmarkClick = { viewModel.toggleBookmark(newsItem.id) },
                                     onCardClick = { viewModel.selectNewsDetail(newsItem) },
                                     onShareClick = {
-                                        shareNewsItem(context, newsItem)
+                                        shareNewsItem(context, newsItem, newsExportController)
                                     },
                                     onKeywordClick = { kw ->
                                         viewModel.onSearchQueryChange(kw)
@@ -559,7 +567,7 @@ fun NewsBottomSheet(
                 onBookmarkToggle = { viewModel.toggleBookmark(detailItem.id) },
                 onTranslateGoogle = { viewModel.translateNewsWithGoogle(detailItem) },
                 onDismiss = { viewModel.selectNewsDetail(null) },
-                onShare = { shareNewsItem(context, detailItem) },
+                onShare = { shareNewsItem(context, detailItem, newsExportController) },
                 onOpenBrowser = {
                     if (detailItem.url.isNotBlank()) {
                         try {
@@ -2427,12 +2435,24 @@ private fun NewsDetailDialog(
 /**
  * Helpers
  */
-private fun shareNewsItem(context: Context, item: NewsItem) {
-    try {
-        PdfExportHelper.generateAndShareNewsPdf(context, item)
-    } catch (e: Exception) {
-        Toast.makeText(context, "خطا در اشتراک‌گذاری PDF خبر", Toast.LENGTH_SHORT).show()
-    }
+private fun shareNewsItem(
+    context: Context,
+    item: NewsItem,
+    exportController: com.example.data.util.DocumentExportController
+) {
+    exportController.launchFileExport(
+        key = "news_pdf_${item.id}",
+        label = "در حال تولید PDF خبر...",
+        producer = { isCancelled ->
+            PdfExportHelper.buildNewsPdfFileAsync(context, item, isCancelled)
+        },
+        onReady = { pdfFile ->
+            PdfExportHelper.shareNewsPdfFile(context, item, pdfFile)
+        },
+        onError = {
+            Toast.makeText(context, "خطا در اشتراک‌گذاری PDF خبر", Toast.LENGTH_SHORT).show()
+        }
+    )
 }
 
 private fun formatRelativeTimePersian(timestamp: Long, dateStr: String): String {

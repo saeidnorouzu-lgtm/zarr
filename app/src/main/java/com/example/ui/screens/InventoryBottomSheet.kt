@@ -128,8 +128,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberUpdatedState
 import com.example.data.util.InventoryReportUtil
 import com.example.data.util.ShareUtil
 import com.example.ui.components.IngotWeightSpinner
@@ -478,6 +480,8 @@ fun InventoryBottomSheet(
             }
         }
     }
+
+    val historyExportController = com.example.data.util.rememberDocumentExportController()
 
     Dialog(
         onDismissRequest = {
@@ -5528,6 +5532,17 @@ private fun BarcodePreviewDialog(
     val displayedBitmap = remember(fullLabelBitmap, rotationDegrees) {
         com.example.data.util.PrintUtil.rotateBitmap(fullLabelBitmap, rotationDegrees)
     }
+    DisposableEffect(fullLabelBitmap, displayedBitmap) {
+        onDispose {
+            if (displayedBitmap !== fullLabelBitmap && !displayedBitmap.isRecycled) {
+                displayedBitmap.recycle()
+            }
+            if (!fullLabelBitmap.isRecycled) {
+                fullLabelBitmap.recycle()
+            }
+        }
+    }
+    val labelExportController = com.example.data.util.rememberDocumentExportController()
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -6087,6 +6102,10 @@ private fun BarcodePreviewDialog(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (labelExportController.isExporting) {
+                        com.example.data.util.DocumentExportProgressBanner(controller = labelExportController)
+                    }
+
                     // ۱. دکمه اصلی: ارسال مستقیم به پرینتر با تعداد نسخه دلخواه
                     Button(
                         onClick = {
@@ -6101,6 +6120,7 @@ private fun BarcodePreviewDialog(
                                 horizontalOffsetMm = effectiveHOffset
                             )
                         },
+                        enabled = !labelExportController.isExporting,
                         colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -6133,28 +6153,35 @@ private fun BarcodePreviewDialog(
                             Button(
                                 onClick = {
                                     val effectiveHOffset = if (config.labelType != com.example.data.preferences.LabelType.DUAL_RECT) config.horizontalOffsetMm else 0f
-                                    val allBitmaps = serialBarcodes.map { serial ->
-                                        val bmp = GoldBarcodeUtil.generateLabelByConfig(
-                                            itemTitle = item.title,
-                                            barcode = serial,
-                                            weight = labelUnitWeight,
-                                            carat = item.carat,
-                                            wagePercent = item.wagePercent,
-                                            accessories = item.accessories,
-                                            storeName = defaultStoreName,
-                                            config = config
-                                        )
-                                        com.example.data.util.PrintUtil.rotateBitmap(bmp, rotationDegrees)
-                                    }
-                                    com.example.data.util.PrintUtil.printMultipleLabelBitmaps(
+                                    val capturedSerials = serialBarcodes.toList()
+                                    val capturedConfig = config
+                                    val capturedRotation = rotationDegrees
+                                    val capturedStoreName = defaultStoreName
+                                    val capturedUnitWeight = labelUnitWeight
+                                    com.example.data.util.PrintUtil.printMultipleLabelsStreaming(
                                         context = context,
-                                        bitmaps = allBitmaps,
+                                        pageCount = capturedSerials.size,
+                                        bitmapProvider = { pageIdx ->
+                                            val serial = capturedSerials[pageIdx]
+                                            val bmp = GoldBarcodeUtil.generateLabelByConfig(
+                                                itemTitle = item.title,
+                                                barcode = serial,
+                                                weight = capturedUnitWeight,
+                                                carat = item.carat,
+                                                wagePercent = item.wagePercent,
+                                                accessories = item.accessories,
+                                                storeName = capturedStoreName,
+                                                config = capturedConfig
+                                            )
+                                            com.example.data.util.PrintUtil.rotateBitmapAndRecycleSource(bmp, capturedRotation)
+                                        },
                                         jobName = "لیبل_سریالی_${item.barcode}",
-                                        alignment = config.verticalAlignment,
-                                        offsetMm = config.verticalOffsetMm,
+                                        alignment = capturedConfig.verticalAlignment,
+                                        offsetMm = capturedConfig.verticalOffsetMm,
                                         horizontalOffsetMm = effectiveHOffset
                                     )
                                 },
+                                enabled = !labelExportController.isExporting,
                                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldGlow),
                                 modifier = Modifier
                                     .weight(1f)
@@ -6172,36 +6199,53 @@ private fun BarcodePreviewDialog(
                             Button(
                                 onClick = {
                                     val effectiveHOffset = if (config.labelType != com.example.data.preferences.LabelType.DUAL_RECT) config.horizontalOffsetMm else 0f
-                                    val allBitmaps = serialBarcodes.map { serial ->
-                                        val bmp = GoldBarcodeUtil.generateLabelByConfig(
-                                            itemTitle = item.title,
-                                            barcode = serial,
-                                            weight = labelUnitWeight,
-                                            carat = item.carat,
-                                            wagePercent = item.wagePercent,
-                                            accessories = item.accessories,
-                                            storeName = defaultStoreName,
-                                            config = config
-                                        )
-                                        com.example.data.util.PrintUtil.rotateBitmap(bmp, rotationDegrees)
-                                    }
-                                    val pdfFile = com.example.data.util.PrintUtil.createMultiLabelPdfFile(
-                                        context = context,
-                                        bitmaps = allBitmaps,
-                                        filenamePrefix = "serials_${item.barcode}",
-                                        alignment = config.verticalAlignment,
-                                        offsetMm = config.verticalOffsetMm,
-                                        horizontalOffsetMm = effectiveHOffset
+                                    val capturedSerials = serialBarcodes.toList()
+                                    val capturedConfig = config
+                                    val capturedRotation = rotationDegrees
+                                    val capturedStoreName = defaultStoreName
+                                    val capturedUnitWeight = labelUnitWeight
+                                    labelExportController.launchFileExport(
+                                        key = "multi_label_pdf_${item.barcode}",
+                                        label = "در حال تولید PDF ${PersianFormatters.toPersianDigits(capturedSerials.size.toString())} لیبل...",
+                                        producer = { isCancelled ->
+                                            com.example.data.util.PrintUtil.createMultiLabelPdfFileStreamingAsync(
+                                                context = context,
+                                                pageCount = capturedSerials.size,
+                                                bitmapProvider = { pageIdx ->
+                                                    val serial = capturedSerials[pageIdx]
+                                                    val bmp = GoldBarcodeUtil.generateLabelByConfig(
+                                                        itemTitle = item.title,
+                                                        barcode = serial,
+                                                        weight = capturedUnitWeight,
+                                                        carat = item.carat,
+                                                        wagePercent = item.wagePercent,
+                                                        accessories = item.accessories,
+                                                        storeName = capturedStoreName,
+                                                        config = capturedConfig
+                                                    )
+                                                    com.example.data.util.PrintUtil.rotateBitmapAndRecycleSource(bmp, capturedRotation)
+                                                },
+                                                filenamePrefix = "serials_${item.barcode}",
+                                                alignment = capturedConfig.verticalAlignment,
+                                                offsetMm = capturedConfig.verticalOffsetMm,
+                                                horizontalOffsetMm = effectiveHOffset,
+                                                isCancelled = isCancelled
+                                            )
+                                        },
+                                        onReady = { pdfFile ->
+                                            com.example.data.util.ShareUtil.shareFile(
+                                                context = context,
+                                                file = pdfFile,
+                                                mimeType = "application/pdf",
+                                                title = "فایل PDF سریال‌های ${item.title}"
+                                            )
+                                        },
+                                        onError = {
+                                            com.example.data.util.showExportToast(context, "خطا در تولید فایل PDF لیبل‌ها", longDuration = true)
+                                        }
                                     )
-                                    if (pdfFile != null) {
-                                        com.example.data.util.ShareUtil.shareFile(
-                                            context = context,
-                                            file = pdfFile,
-                                            mimeType = "application/pdf",
-                                            title = "فایل PDF سریال‌های ${item.title}"
-                                        )
-                                    }
                                 },
+                                enabled = !labelExportController.isExporting,
                                 colors = ButtonDefaults.buttonColors(containerColor = colors.cardElevated),
                                 border = BorderStroke(1.dp, EmeraldGlow.copy(alpha = 0.7f)),
                                 modifier = Modifier
@@ -6227,17 +6271,55 @@ private fun BarcodePreviewDialog(
                         Button(
                             onClick = {
                                 val effectiveHOffset = if (config.labelType != com.example.data.preferences.LabelType.DUAL_RECT) config.horizontalOffsetMm else 0f
-                                val printReadyBmp = com.example.data.util.PrintUtil.createPrintReady4x6Bitmap(
-                                    source = displayedBitmap,
-                                    alignment = config.verticalAlignment,
-                                    offsetMm = config.verticalOffsetMm,
-                                    horizontalOffsetMm = effectiveHOffset
+                                val capturedSerial = selectedSerialBarcode
+                                val capturedConfig = config
+                                val capturedRotation = rotationDegrees
+                                val capturedStoreName = defaultStoreName
+                                val capturedUnitWeight = labelUnitWeight
+                                labelExportController.launchExportTask(
+                                    key = "label_share_image_$capturedSerial",
+                                    label = "در حال آماده‌سازی تصویر ۴×۶ لیبل...",
+                                    producer = { isCancelled ->
+                                        if (isCancelled()) return@launchExportTask null
+                                        val base = GoldBarcodeUtil.generateLabelByConfig(
+                                            itemTitle = item.title,
+                                            barcode = capturedSerial,
+                                            weight = capturedUnitWeight,
+                                            carat = item.carat,
+                                            wagePercent = item.wagePercent,
+                                            accessories = item.accessories,
+                                            storeName = capturedStoreName,
+                                            config = capturedConfig
+                                        )
+                                        val rotated = com.example.data.util.PrintUtil.rotateBitmapAndRecycleSource(base, capturedRotation)
+                                        val printReadyBmp = try {
+                                            if (isCancelled()) return@launchExportTask null
+                                            com.example.data.util.PrintUtil.createPrintReady4x6Bitmap(
+                                                source = rotated,
+                                                alignment = capturedConfig.verticalAlignment,
+                                                offsetMm = capturedConfig.verticalOffsetMm,
+                                                horizontalOffsetMm = effectiveHOffset
+                                            )
+                                        } finally {
+                                            if (!rotated.isRecycled) rotated.recycle()
+                                        }
+                                        com.example.data.util.ShareUtil.saveBitmapAndGetUriAsync(
+                                            context = context,
+                                            bitmap = printReadyBmp,
+                                            filenamePrefix = "label_4x6_$capturedSerial",
+                                            recycleAfterSave = true,
+                                            isCancelled = isCancelled
+                                        )
+                                    },
+                                    onReady = { uri ->
+                                        com.example.data.util.ShareUtil.shareImageUri(context, uri, "لیبل طلا - ${item.title} ($capturedSerial)")
+                                    },
+                                    onError = {
+                                        com.example.data.util.showExportToast(context, "خطا در آماده‌سازی تصویر لیبل", longDuration = true)
+                                    }
                                 )
-                                val uri = com.example.data.util.ShareUtil.saveBitmapAndGetUri(context, printReadyBmp, "label_4x6_$selectedSerialBarcode")
-                                if (uri != null) {
-                                    com.example.data.util.ShareUtil.shareImageUri(context, uri, "لیبل طلا - ${item.title} ($selectedSerialBarcode)")
-                                }
                             },
+                            enabled = !labelExportController.isExporting,
                             colors = ButtonDefaults.buttonColors(containerColor = colors.cardElevated),
                             border = BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.5f)),
                             modifier = Modifier
@@ -6258,24 +6340,57 @@ private fun BarcodePreviewDialog(
                         Button(
                             onClick = {
                                 val effectiveHOffset = if (config.labelType != com.example.data.preferences.LabelType.DUAL_RECT) config.horizontalOffsetMm else 0f
-                                val pdfFile = com.example.data.util.PrintUtil.createPdfFile(
-                                    context = context,
-                                    bitmap = displayedBitmap,
-                                    filenamePrefix = "label_$selectedSerialBarcode",
-                                    copies = printCopies,
-                                    alignment = config.verticalAlignment,
-                                    offsetMm = config.verticalOffsetMm,
-                                    horizontalOffsetMm = effectiveHOffset
+                                val capturedSerial = selectedSerialBarcode
+                                val capturedCopies = printCopies
+                                val capturedConfig = config
+                                val capturedRotation = rotationDegrees
+                                val capturedStoreName = defaultStoreName
+                                val capturedUnitWeight = labelUnitWeight
+                                labelExportController.launchFileExport(
+                                    key = "label_single_pdf_$capturedSerial",
+                                    label = "در حال تولید PDF لیبل...",
+                                    producer = { isCancelled ->
+                                        if (isCancelled()) return@launchFileExport null
+                                        val base = GoldBarcodeUtil.generateLabelByConfig(
+                                            itemTitle = item.title,
+                                            barcode = capturedSerial,
+                                            weight = capturedUnitWeight,
+                                            carat = item.carat,
+                                            wagePercent = item.wagePercent,
+                                            accessories = item.accessories,
+                                            storeName = capturedStoreName,
+                                            config = capturedConfig
+                                        )
+                                        val rotated = com.example.data.util.PrintUtil.rotateBitmapAndRecycleSource(base, capturedRotation)
+                                        try {
+                                            com.example.data.util.PrintUtil.createPdfFileAsync(
+                                                context = context,
+                                                bitmap = rotated,
+                                                filenamePrefix = "label_$capturedSerial",
+                                                copies = capturedCopies,
+                                                alignment = capturedConfig.verticalAlignment,
+                                                offsetMm = capturedConfig.verticalOffsetMm,
+                                                horizontalOffsetMm = effectiveHOffset,
+                                                isCancelled = isCancelled
+                                            )
+                                        } finally {
+                                            if (!rotated.isRecycled) rotated.recycle()
+                                        }
+                                    },
+                                    onReady = { pdfFile ->
+                                        com.example.data.util.ShareUtil.shareFile(
+                                            context = context,
+                                            file = pdfFile,
+                                            mimeType = "application/pdf",
+                                            title = "فایل PDF لیبل طلا - ${item.title} ($capturedSerial)"
+                                        )
+                                    },
+                                    onError = {
+                                        com.example.data.util.showExportToast(context, "خطا در تولید فایل PDF لیبل", longDuration = true)
+                                    }
                                 )
-                                if (pdfFile != null) {
-                                    com.example.data.util.ShareUtil.shareFile(
-                                        context = context,
-                                        file = pdfFile,
-                                        mimeType = "application/pdf",
-                                        title = "فایل PDF لیبل طلا - ${item.title} ($selectedSerialBarcode)"
-                                    )
-                                }
                             },
+                            enabled = !labelExportController.isExporting,
                             colors = ButtonDefaults.buttonColors(containerColor = colors.cardElevated),
                             border = BorderStroke(1.dp, if (colors.isDark && colors.isGlass) colors.cardBorder else ModernBlueBorder.copy(alpha = 0.5f)),
                             modifier = Modifier
@@ -7844,6 +7959,9 @@ private fun InventoryReportDialog(
     } else {
         "تمام تاریخ‌ها$inactiveNote - تاریخ تنظیم: ${PersianFormatters.getTodayShamsiDateReadable()}"
     }
+    val reportExportController = com.example.data.util.rememberDocumentExportController()
+    val latestIsLoadingState = rememberUpdatedState(isLoading)
+    val latestReportDataState = rememberUpdatedState(reportData)
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -8331,31 +8449,48 @@ private fun InventoryReportDialog(
                     // دکمه خروجی PDF
                     Button(
                         onClick = {
-                            val targetList = reportData?.filteredItems ?: emptyList()
+                            val capturedData = reportData
+                            val targetList = capturedData?.filteredItems ?: emptyList()
                             if (targetList.isEmpty()) {
                                 viewModel.emitToast(
                                     if (applyDateFilter) "در این تاریخ کالای موجودی برای صدور PDF یافت نشد."
                                     else "هیچ کالای موجودی در انبار برای صدور PDF وجود ندارد."
                                 )
                             } else {
-                                val pdfFile = InventoryReportUtil.exportToPdf(
-                                    context = context,
-                                    items = targetList,
-                                    reportDateText = exportReportDateText,
-                                    storeName = "سامانه طلا و جواهر زرنگر"
+                                val capturedDateText = exportReportDateText
+                                reportExportController.launchFileExport(
+                                    key = "inventory_report_pdf",
+                                    label = "در حال تولید PDF گزارش موجودی...",
+                                    snapshotValidator = {
+                                        !latestIsLoadingState.value && latestReportDataState.value === capturedData
+                                    },
+                                    producer = { isCancelled ->
+                                        InventoryReportUtil.exportToPdfAsync(
+                                            context = context,
+                                            items = targetList,
+                                            reportDateText = capturedDateText,
+                                            storeName = "سامانه طلا و جواهر زرنگر",
+                                            isCancelled = isCancelled
+                                        )
+                                    },
+                                    onReady = { pdfFile ->
+                                        ShareUtil.shareFile(
+                                            context = context,
+                                            file = pdfFile,
+                                            mimeType = "application/pdf",
+                                            title = "گزارش موجودی طلا و شمش (PDF)"
+                                        )
+                                    },
+                                    onError = {
+                                        viewModel.emitToast("خطا در تولید فایل PDF گزارش.")
+                                    },
+                                    onStaleSnapshot = {
+                                        viewModel.emitToast("فیلتر گزارش تغییر کرد؛ لطفاً دوباره خروجی بگیرید.")
+                                    }
                                 )
-                                if (pdfFile != null) {
-                                    ShareUtil.shareFile(
-                                        context = context,
-                                        file = pdfFile,
-                                        mimeType = "application/pdf",
-                                        title = "گزارش موجودی طلا و شمش (PDF)"
-                                    )
-                                } else {
-                                    viewModel.emitToast("خطا در تولید فایل PDF گزارش.")
-                                }
                             }
                         },
+                        enabled = !isLoading && !reportExportController.isExporting,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (hasExportItems) GoldPrimary else GoldPrimary.copy(alpha = 0.4f)
                         ),
@@ -8373,30 +8508,48 @@ private fun InventoryReportDialog(
                     // دکمه خروجی اکسل
                     Button(
                         onClick = {
-                            val targetList = reportData?.filteredItems ?: emptyList()
+                            val capturedData = reportData
+                            val targetList = capturedData?.filteredItems ?: emptyList()
                             if (targetList.isEmpty()) {
                                 viewModel.emitToast(
                                     if (applyDateFilter) "در این تاریخ کالای موجودی برای صدور اکسل یافت نشد."
                                     else "هیچ کالای موجودی در انبار برای صدور اکسل وجود ندارد."
                                 )
                             } else {
-                                val csvFile = InventoryReportUtil.exportToExcelCsv(
-                                    context = context,
-                                    items = targetList,
-                                    reportDateText = exportReportDateText
+                                val capturedDateText = exportReportDateText
+                                reportExportController.launchFileExport(
+                                    key = "inventory_report_csv",
+                                    label = "در حال تولید فایل اکسل موجودی...",
+                                    useIoDispatcher = true,
+                                    snapshotValidator = {
+                                        !latestIsLoadingState.value && latestReportDataState.value === capturedData
+                                    },
+                                    producer = { isCancelled ->
+                                        InventoryReportUtil.exportToExcelCsvAsync(
+                                            context = context,
+                                            items = targetList,
+                                            reportDateText = capturedDateText,
+                                            isCancelled = isCancelled
+                                        )
+                                    },
+                                    onReady = { csvFile ->
+                                        ShareUtil.shareFile(
+                                            context = context,
+                                            file = csvFile,
+                                            mimeType = "text/csv",
+                                            title = "خروجی اکسل موجودی انبار طلا"
+                                        )
+                                    },
+                                    onError = {
+                                        viewModel.emitToast("خطا در تولید فایل اکسل گزارش.")
+                                    },
+                                    onStaleSnapshot = {
+                                        viewModel.emitToast("فیلتر گزارش تغییر کرد؛ لطفاً دوباره خروجی بگیرید.")
+                                    }
                                 )
-                                if (csvFile != null) {
-                                    ShareUtil.shareFile(
-                                        context = context,
-                                        file = csvFile,
-                                        mimeType = "text/csv",
-                                        title = "خروجی اکسل موجودی انبار طلا"
-                                    )
-                                } else {
-                                    viewModel.emitToast("خطا در تولید فایل اکسل گزارش.")
-                                }
                             }
                         },
+                        enabled = !isLoading && !reportExportController.isExporting,
                         colors = ButtonDefaults.buttonColors(containerColor = colors.cardElevated),
                         border = BorderStroke(1.2.dp, if (hasExportItems) GoldPrimary else GoldPrimary.copy(alpha = 0.4f)),
                         shape = RoundedCornerShape(10.dp),
@@ -8412,6 +8565,11 @@ private fun InventoryReportDialog(
                             fontWeight = FontWeight.Bold
                         )
                     }
+                }
+
+                if (reportExportController.isExporting) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    com.example.data.util.DocumentExportProgressBanner(controller = reportExportController)
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -8538,6 +8696,7 @@ private fun ItemInvoicesHistoryDialog(
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
+    val historyExportController = com.example.data.util.rememberDocumentExportController()
     val batches = remember(item, targetBatches) { targetBatches.ifEmpty { listOf(item) } }
 
     // استخراج فاکتورهایی که این قطعه یا هر یک از پارت‌های زیرمجموعه آن (parentId) در آن‌ها ثبت شده است
@@ -8820,6 +8979,13 @@ private fun ItemInvoicesHistoryDialog(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
+                    if (historyExportController.isExporting) {
+                        com.example.data.util.DocumentExportProgressBanner(
+                            controller = historyExportController,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                    }
+
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -8835,7 +9001,19 @@ private fun ItemInvoicesHistoryDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        PdfExportHelper.generateAndShareSalesInvoicePdf(context, record.invoice)
+                                        historyExportController.launchFileExport(
+                                            key = "inv_history_share_${record.invoice.id}",
+                                            label = "در حال تولید PDF فاکتور...",
+                                            producer = { isCancelled ->
+                                                PdfExportHelper.buildSalesInvoicePdfFileAsync(context, record.invoice, isCancelled)
+                                            },
+                                            onReady = { pdfFile ->
+                                                PdfExportHelper.shareSalesInvoicePdfFile(context, record.invoice, pdfFile)
+                                            },
+                                            onError = {
+                                                com.example.data.util.showExportToast(context, "خطا در تولید فایل فاکتور", longDuration = true)
+                                            }
+                                        )
                                     }
                             ) {
                                 Column(
@@ -9115,7 +9293,19 @@ private fun ItemInvoicesHistoryDialog(
                                                 },
                                                 onClick = {
                                                     pdfMenuExpanded = false
-                                                    PdfExportHelper.printSalesInvoiceDirectly(context, record.invoice)
+                                                    historyExportController.launchFileExport(
+                                                        key = "inv_history_print_${record.invoice.id}",
+                                                        label = "در حال آماده‌سازی چاپ فاکتور...",
+                                                        producer = { isCancelled ->
+                                                            PdfExportHelper.buildSalesInvoicePdfFileAsync(context, record.invoice, isCancelled)
+                                                        },
+                                                        onReady = { pdfFile ->
+                                                            PdfExportHelper.printSalesInvoicePdfFile(context, record.invoice, pdfFile)
+                                                        },
+                                                        onError = {
+                                                            com.example.data.util.showExportToast(context, "خطا در تولید فایل فاکتور", longDuration = true)
+                                                        }
+                                                    )
                                                 }
                                             )
 
@@ -9142,7 +9332,19 @@ private fun ItemInvoicesHistoryDialog(
                                                 },
                                                 onClick = {
                                                     pdfMenuExpanded = false
-                                                    PdfExportHelper.generateAndShareSalesInvoicePdf(context, record.invoice)
+                                                    historyExportController.launchFileExport(
+                                                        key = "inv_history_menu_share_${record.invoice.id}",
+                                                        label = "در حال تولید PDF فاکتور...",
+                                                        producer = { isCancelled ->
+                                                            PdfExportHelper.buildSalesInvoicePdfFileAsync(context, record.invoice, isCancelled)
+                                                        },
+                                                        onReady = { pdfFile ->
+                                                            PdfExportHelper.shareSalesInvoicePdfFile(context, record.invoice, pdfFile)
+                                                        },
+                                                        onError = {
+                                                            com.example.data.util.showExportToast(context, "خطا در تولید فایل فاکتور", longDuration = true)
+                                                        }
+                                                    )
                                                 }
                                             )
                                         }

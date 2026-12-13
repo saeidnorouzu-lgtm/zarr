@@ -288,6 +288,7 @@ fun WalletBottomSheet(
     var itemToDelete by remember { mutableStateOf<CalculationEntity?>(null) }
     var isAddManualAssetOpen by remember { mutableStateOf(false) }
     var isCloudBackupOpen by remember { mutableStateOf(false) }
+    val walletExportController = com.example.data.util.rememberDocumentExportController()
 
     // تفکیک دقیق انواع دارایی‌ها برای نمایش در خلاصه سبد
     val hasItems = historyList.isNotEmpty()
@@ -764,12 +765,28 @@ fun WalletBottomSheet(
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(if (colors.isDark) EmeraldPrimary.copy(alpha = 0.18f) else Color(0xFFE0F2FE))
                                         .border(1.dp, if (colors.isDark) EmeraldGlow.copy(alpha = 0.45f) else Color(0xFF0284C7).copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-                                        .clickable {
-                                            PdfExportHelper.generateAndShareAllInvoicesPdf(
-                                                context = context,
-                                                historyList = historyList,
-                                                marketItems = marketItems,
-                                                live18kPrice = currentLive18kPrice
+                                        .clickable(enabled = !walletExportController.isExporting) {
+                                            val capturedHistory = historyList.toList()
+                                            val capturedMarket = marketItems.toList()
+                                            val capturedLive18k = currentLive18kPrice
+                                            walletExportController.launchFileExport(
+                                                key = "wallet_all_invoices_pdf",
+                                                label = "در حال تولید گزارش PDF کیف پول...",
+                                                producer = { isCancelled ->
+                                                    PdfExportHelper.buildAllInvoicesPdfFileAsync(
+                                                        context = context,
+                                                        historyList = capturedHistory,
+                                                        marketItems = capturedMarket,
+                                                        live18kPrice = capturedLive18k,
+                                                        isCancelled = isCancelled
+                                                    )
+                                                },
+                                                onReady = { pdfFile ->
+                                                    PdfExportHelper.sharePdfFile(context, pdfFile, "گزارش جامع فاکتورهای طلا")
+                                                },
+                                                onError = {
+                                                    com.example.data.util.showExportToast(context, "خطا در ایجاد گزارش PDF", longDuration = true)
+                                                }
                                             )
                                         }
                                         .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -790,6 +807,11 @@ fun WalletBottomSheet(
                                     )
                                 }
                             }
+                        }
+
+                        if (walletExportController.isExporting) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            com.example.data.util.DocumentExportProgressBanner(controller = walletExportController)
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
@@ -878,6 +900,26 @@ fun WalletBottomSheet(
                                         item = item,
                                         marketItems = marketItems,
                                         currentLive18kPrice = currentLive18kPrice,
+                                        onExportPdfClick = { liveSellVal ->
+                                            walletExportController.launchFileExport(
+                                                key = "wallet_single_pdf_${item.id}",
+                                                label = "در حال تولید PDF فاکتور...",
+                                                producer = { isCancelled ->
+                                                    PdfExportHelper.buildSingleWalletInvoicePdfFileAsync(
+                                                        context = context,
+                                                        item = item,
+                                                        liveSellValue = liveSellVal,
+                                                        isCancelled = isCancelled
+                                                    )
+                                                },
+                                                onReady = { pdfFile ->
+                                                    PdfExportHelper.sharePdfFile(context, pdfFile, "فاکتور خرید طلا - ${item.goldType}")
+                                                },
+                                                onError = {
+                                                    com.example.data.util.showExportToast(context, "خطا در ایجاد فایل PDF", longDuration = true)
+                                                }
+                                            )
+                                        },
                                         onDeleteClick = { itemToDelete = item }
                                     )
                                 }
@@ -1540,6 +1582,7 @@ private fun WalletItemCard(
     item: CalculationEntity,
     marketItems: List<MarketItem>,
     currentLive18kPrice: Long,
+    onExportPdfClick: (Long) -> Unit,
     onDeleteClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1602,13 +1645,7 @@ private fun WalletItemCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     IconButton(
-                        onClick = {
-                            PdfExportHelper.generateAndShareSingleInvoicePdf(
-                                context = context,
-                                item = item,
-                                liveSellValue = liveSellValue
-                            )
-                        },
+                        onClick = { onExportPdfClick(liveSellValue) },
                         modifier = Modifier.size(32.dp)
                     ) {
                         Icon(
@@ -1812,13 +1849,7 @@ private fun WalletItemCard(
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (colors.isDark) EmeraldPrimary.copy(alpha = 0.18f) else Color(0xFFE0F2FE))
                             .border(1.dp, if (colors.isDark) EmeraldGlow.copy(alpha = 0.35f) else Color(0xFF0284C7).copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                            .clickable {
-                                PdfExportHelper.generateAndShareSingleInvoicePdf(
-                                    context = context,
-                                    item = item,
-                                    liveSellValue = liveSellValue
-                                )
-                            }
+                            .clickable { onExportPdfClick(liveSellValue) }
                             .padding(vertical = 8.dp, horizontal = 10.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically

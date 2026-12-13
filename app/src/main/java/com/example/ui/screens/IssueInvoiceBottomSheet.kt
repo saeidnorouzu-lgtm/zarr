@@ -269,6 +269,7 @@ fun IssueInvoiceBottomSheet(
     var showBarcodeScannerModal by remember { mutableStateOf(false) }
     var validationErrorDialog by remember { mutableStateOf<com.example.data.util.InvoiceValidationResult.Invalid?>(null) }
     var isSavingInvoice by remember { mutableStateOf(false) }
+    val exportController = com.example.data.util.rememberDocumentExportController()
 
     // Payment State:
     // تب‌های اصلی: نقد (شامل نقدی، کارتخوان، واریزی) و اقساطی
@@ -1147,11 +1148,37 @@ fun IssueInvoiceBottomSheet(
             creditSurplusRefundInfo = if (surplusRefundToCustomer > 0L) surplusRefundInfo.trim() else "",
             customerBankAccount = newAcc,
             onComplete = { savedInvoice ->
-                isSavingInvoice = false
                 if (shouldGeneratePdf) {
-                    PdfExportHelper.generateAndShareSalesInvoicePdf(context, savedInvoice)
+                    val launched = exportController.launchFileExport(
+                        key = "issue_invoice_pdf_${savedInvoice.id}",
+                        label = "در حال تولید PDF فاکتور...",
+                        producer = { isCancelled ->
+                            PdfExportHelper.buildSalesInvoicePdfFileAsync(context, savedInvoice, isCancelled)
+                        },
+                        onReady = { pdfFile ->
+                            isSavingInvoice = false
+                            PdfExportHelper.shareSalesInvoicePdfFile(context, savedInvoice, pdfFile)
+                            onDismiss()
+                        },
+                        onError = {
+                            isSavingInvoice = false
+                            com.example.data.util.showExportToast(context, "خطا در تولید فایل PDF فاکتور", longDuration = true)
+                            onDismiss()
+                        },
+                        onCancel = {
+                            isSavingInvoice = false
+                            com.example.data.util.showExportToast(context, "فاکتور ثبت شد؛ تولید PDF لغو گردید")
+                            onDismiss()
+                        }
+                    )
+                    if (!launched) {
+                        isSavingInvoice = false
+                        onDismiss()
+                    }
+                } else {
+                    isSavingInvoice = false
+                    onDismiss()
                 }
-                onDismiss()
             },
             onError = {
                 isSavingInvoice = false
@@ -1260,6 +1287,12 @@ fun IssueInvoiceBottomSheet(
                             .fillMaxSize()
                             .imePadding()
                     ) {
+                        if (exportController.isExporting) {
+                            com.example.data.util.DocumentExportProgressBanner(
+                                controller = exportController,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                        }
             // Header
             Row(
                 modifier = Modifier

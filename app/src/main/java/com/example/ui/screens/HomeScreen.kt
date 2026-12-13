@@ -242,6 +242,45 @@ fun HomeScreen(
     var pendingUnlockAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingUnlockTitle by remember { mutableStateOf("تأیید هویت امنیتی") }
     var pendingUnlockSubtitle by remember { mutableStateOf("جهت دسترسی، اثر انگشت یا رمز دستگاه را تأیید کنید") }
+    val homePdfExportController = com.example.data.util.rememberDocumentExportController()
+    val launchHomeCalculationPdfExport: () -> Unit = {
+        val res = uiState.result
+        if (res == null) {
+            Toast.makeText(context, "ابتدا محاسبه را انجام دهید", Toast.LENGTH_SHORT).show()
+        } else {
+            val capturedGoldType = uiState.goldType
+            val capturedPrice = PersianFormatters.parseToman(uiState.goldPriceInput)
+            val capturedWeight = PersianFormatters.parseAmount(uiState.weightInput)
+            val capturedCarat = uiState.carat
+            val capturedWage = PersianFormatters.parseAmount(uiState.wagePercentInput)
+            val capturedProfit = PersianFormatters.parseAmount(uiState.profitPercentInput)
+            val capturedTax = PersianFormatters.parseAmount(uiState.taxPercentInput)
+            homePdfExportController.launchFileExport(
+                key = "home_calc_pdf",
+                label = "در حال تولید PDF گزارش محاسبه...",
+                producer = { isCancelled ->
+                    PdfExportHelper.buildSingleCalculationPdfFileAsync(
+                        context = context,
+                        goldType = capturedGoldType,
+                        pricePerGram = capturedPrice,
+                        weight = capturedWeight,
+                        carat = capturedCarat,
+                        wagePercent = capturedWage,
+                        profitPercent = capturedProfit,
+                        taxPercent = capturedTax,
+                        result = res,
+                        isCancelled = isCancelled
+                    )
+                },
+                onReady = { pdfFile ->
+                    PdfExportHelper.sharePdfFile(context, pdfFile, "فاکتور محاسبه قیمت طلا")
+                },
+                onError = {
+                    com.example.data.util.showExportToast(context, "خطا در ایجاد فایل PDF", longDuration = true)
+                }
+            )
+        }
+    }
 
     val closeProtectedSheets: () -> Unit = {
         viewModel.setWalletSheetOpen(false)
@@ -528,6 +567,13 @@ fun HomeScreen(
                     onDismiss = { viewModel.dismissUpdateDialog() }
                 )
 
+                if (homePdfExportController.isExporting) {
+                    com.example.data.util.DocumentExportProgressBanner(
+                        controller = homePdfExportController,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(2.dp))
 
                 val configuration = androidx.compose.ui.platform.LocalConfiguration.current
@@ -609,21 +655,7 @@ fun HomeScreen(
                                         }
                                     }
                                 },
-                                onExportPdfClick = {
-                                    uiState.result?.let { res ->
-                                        PdfExportHelper.generateAndSharePdf(
-                                            context = context,
-                                            goldType = uiState.goldType,
-                                            pricePerGram = PersianFormatters.parseToman(uiState.goldPriceInput),
-                                            weight = PersianFormatters.parseAmount(uiState.weightInput),
-                                            carat = uiState.carat,
-                                            wagePercent = PersianFormatters.parseAmount(uiState.wagePercentInput),
-                                            profitPercent = PersianFormatters.parseAmount(uiState.profitPercentInput),
-                                            taxPercent = PersianFormatters.parseAmount(uiState.taxPercentInput),
-                                            result = res
-                                        )
-                                    } ?: Toast.makeText(context, "ابتدا محاسبه را انجام دهید", Toast.LENGTH_SHORT).show()
-                                },
+                                onExportPdfClick = launchHomeCalculationPdfExport,
                                 onIssueInvoiceClick = {
                                     if (SubscriptionManager.isSubscriptionExpired()) {
                                         Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
@@ -707,21 +739,7 @@ fun HomeScreen(
                                 }
                             }
                         },
-                        onExportPdfClick = {
-                            uiState.result?.let { res ->
-                                PdfExportHelper.generateAndSharePdf(
-                                    context = context,
-                                    goldType = uiState.goldType,
-                                    pricePerGram = PersianFormatters.parseToman(uiState.goldPriceInput),
-                                    weight = PersianFormatters.parseAmount(uiState.weightInput),
-                                    carat = uiState.carat,
-                                    wagePercent = PersianFormatters.parseAmount(uiState.wagePercentInput),
-                                    profitPercent = PersianFormatters.parseAmount(uiState.profitPercentInput),
-                                    taxPercent = PersianFormatters.parseAmount(uiState.taxPercentInput),
-                                    result = res
-                                )
-                            } ?: Toast.makeText(context, "ابتدا محاسبه را انجام دهید", Toast.LENGTH_SHORT).show()
-                        },
+                        onExportPdfClick = launchHomeCalculationPdfExport,
                         onIssueInvoiceClick = {
                             if (SubscriptionManager.isSubscriptionExpired()) {
                                 Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
@@ -807,21 +825,7 @@ fun HomeScreen(
                 taxPercentStr = uiState.taxPercentInput,
                 result = uiState.result,
                 onDismiss = { viewModel.setDetailsSheetOpen(false) },
-                onExportPdf = {
-                    uiState.result?.let { res ->
-                        PdfExportHelper.generateAndSharePdf(
-                            context = context,
-                            goldType = uiState.goldType,
-                            pricePerGram = PersianFormatters.parseToman(uiState.goldPriceInput),
-                            weight = PersianFormatters.parseAmount(uiState.weightInput),
-                            carat = uiState.carat,
-                            wagePercent = PersianFormatters.parseAmount(uiState.wagePercentInput),
-                            profitPercent = PersianFormatters.parseAmount(uiState.profitPercentInput),
-                            taxPercent = PersianFormatters.parseAmount(uiState.taxPercentInput),
-                            result = res
-                        )
-                    }
-                },
+                onExportPdf = launchHomeCalculationPdfExport,
                 onSaveToHistory = { viewModel.saveCurrentCalculationToHistory() },
                 isSellerMode = uiState.isSellerMode,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()

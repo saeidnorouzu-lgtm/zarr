@@ -575,6 +575,8 @@ fun PriceChartBottomSheet(
         label = "pulseAlpha"
     )
 
+    val chartExportController = com.example.data.util.rememberDocumentExportController()
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -625,41 +627,86 @@ fun PriceChartBottomSheet(
                                 )
                             }
                             IconButton(
+                                enabled = !chartExportController.isExporting,
                                 onClick = {
                                     if (activeTab == PriceChartTab.HISTORICAL) {
                                         val formattedDate = "$histYear/$histMonth/$histDay"
-                                        PdfExportHelper.generateAndShareChartPdf(
-                                            context = context,
-                                            itemName = itemTitle,
-                                            currency = currency,
-                                            dateLabel = formattedDate,
-                                            chartPoints = histPoints,
-                                            currentOrClosePrice = activeHistoricalPrice ?: currentPrice,
-                                            highPrice = histHigh,
-                                            lowPrice = histLow,
-                                            openPrice = historicalResult?.openPrice,
-                                            changePercent = if (currentPrice > 0 && activeHistoricalPrice != null) ((activeHistoricalPrice - currentPrice) / currentPrice) * 100.0 else null,
-                                            pointTimestamps = histTimestamps,
-                                            markedPrice = markedHistPrice,
-                                            markedTime = markedHistPointDate,
-                                            isHistorical = true
+                                        val capturedPoints = histPoints.toList()
+                                        val capturedTimestamps = histTimestamps.toList()
+                                        val capturedClose = activeHistoricalPrice ?: currentPrice
+                                        val capturedHigh = histHigh
+                                        val capturedLow = histLow
+                                        val capturedOpen = historicalResult?.openPrice
+                                        val capturedChange = if (currentPrice > 0 && activeHistoricalPrice != null) ((activeHistoricalPrice - currentPrice) / currentPrice) * 100.0 else null
+                                        val capturedMarked = markedHistPrice
+                                        val capturedMarkedTime = markedHistPointDate
+                                        chartExportController.launchFileExport(
+                                            key = "chart_hist_pdf",
+                                            label = "در حال تولید PDF نمودار تاریخی...",
+                                            producer = { isCancelled ->
+                                                PdfExportHelper.buildChartPdfFileAsync(
+                                                    context = context,
+                                                    itemName = itemTitle,
+                                                    currency = currency,
+                                                    dateLabel = formattedDate,
+                                                    chartPoints = capturedPoints,
+                                                    currentOrClosePrice = capturedClose,
+                                                    highPrice = capturedHigh,
+                                                    lowPrice = capturedLow,
+                                                    openPrice = capturedOpen,
+                                                    changePercent = capturedChange,
+                                                    pointTimestamps = capturedTimestamps,
+                                                    markedPrice = capturedMarked,
+                                                    markedTime = capturedMarkedTime,
+                                                    isHistorical = true,
+                                                    isCancelled = isCancelled
+                                                )
+                                            },
+                                            onReady = { pdfFile ->
+                                                PdfExportHelper.shareChartPdfFile(context, itemTitle, currency, formattedDate, capturedHigh, capturedLow, pdfFile)
+                                            },
+                                            onError = {
+                                                com.example.data.util.showExportToast(context, "خطا در ایجاد PDF نمودار", longDuration = true)
+                                            }
                                         )
                                     } else {
-                                        PdfExportHelper.generateAndShareChartPdf(
-                                            context = context,
-                                            itemName = itemTitle,
-                                            currency = currency,
-                                            dateLabel = selectedTimeframe,
-                                            chartPoints = points,
-                                            currentOrClosePrice = currentPrice,
-                                            highPrice = maxP,
-                                            lowPrice = minP,
-                                            openPrice = null,
-                                            changePercent = changePct,
-                                            pointTimestamps = chartData?.pointTimestamps ?: emptyList(),
-                                            markedPrice = markedPrice,
-                                            markedTime = markedPointDate,
-                                            isHistorical = false
+                                        val capturedDateLabel = selectedTimeframe
+                                        val capturedPoints = points.toList()
+                                        val capturedClose = currentPrice
+                                        val capturedHigh = maxP
+                                        val capturedLow = minP
+                                        val capturedChange = changePct
+                                        val capturedTimestamps = chartData?.pointTimestamps ?: emptyList()
+                                        val capturedMarked = markedPrice
+                                        val capturedMarkedTime = markedPointDate
+                                        chartExportController.launchFileExport(
+                                            key = "chart_live_pdf",
+                                            label = "در حال تولید PDF نمودار قیمت...",
+                                            producer = { isCancelled ->
+                                                PdfExportHelper.buildChartPdfFileAsync(
+                                                    context = context,
+                                                    itemName = itemTitle,
+                                                    currency = currency,
+                                                    dateLabel = capturedDateLabel,
+                                                    chartPoints = capturedPoints,
+                                                    currentOrClosePrice = capturedClose,
+                                                    highPrice = capturedHigh,
+                                                    lowPrice = capturedLow,
+                                                    openPrice = null,
+                                                    changePercent = capturedChange,
+                                                    pointTimestamps = capturedTimestamps,
+                                                    markedPrice = capturedMarked,
+                                                    markedTime = capturedMarkedTime,
+                                                    isHistorical = false,
+                                                    isCancelled = isCancelled
+                                                )
+                                            },
+                                            onReady = { pdfFile ->
+                                                PdfExportHelper.shareChartPdfFile(context, itemTitle, currency, capturedDateLabel, capturedHigh, capturedLow, pdfFile)
+                                            },
+                                            onError = {
+                                                com.example.data.util.showExportToast(context, "خطا در ایجاد PDF نمودار", longDuration = true)
+                                            }
                                         )
                                     }
                                 }
@@ -2059,6 +2106,12 @@ fun PriceChartBottomSheet(
 
                         Spacer(modifier = Modifier.height(16.dp))
 
+                        if (chartExportController.isExporting) {
+                            com.example.data.util.DocumentExportProgressBanner(
+                                controller = chartExportController,
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                        }
                         // Action Button: Export Historical Chart as PDF (ارسال نمودار به صورت PDF)
                         Box(
                             modifier = Modifier
@@ -2071,23 +2124,45 @@ fun PriceChartBottomSheet(
                                     )
                                 )
                                 .border(1.dp, (if (colors.isDark) SoftGreenHighlight else Color(0xFF059669)).copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                                .clickable {
+                                .clickable(enabled = !chartExportController.isExporting) {
                                     val formattedDate = "$histYear/$histMonth/$histDay"
-                                    PdfExportHelper.generateAndShareChartPdf(
-                                        context = context,
-                                        itemName = itemTitle,
-                                        currency = currency,
-                                        dateLabel = formattedDate,
-                                        chartPoints = histPoints,
-                                        currentOrClosePrice = activeHistoricalPrice ?: currentPrice,
-                                        highPrice = histHigh,
-                                        lowPrice = histLow,
-                                        openPrice = historicalResult?.openPrice,
-                                        changePercent = if (currentPrice > 0 && activeHistoricalPrice != null) ((activeHistoricalPrice - currentPrice) / currentPrice) * 100.0 else null,
-                                        pointTimestamps = histTimestamps,
-                                        markedPrice = markedHistPrice,
-                                        markedTime = markedHistPointDate,
-                                        isHistorical = true
+                                    val capturedPoints = histPoints.toList()
+                                    val capturedTimestamps = histTimestamps.toList()
+                                    val capturedClose = activeHistoricalPrice ?: currentPrice
+                                    val capturedHigh = histHigh
+                                    val capturedLow = histLow
+                                    val capturedOpen = historicalResult?.openPrice
+                                    val capturedChange = if (currentPrice > 0 && activeHistoricalPrice != null) ((activeHistoricalPrice - currentPrice) / currentPrice) * 100.0 else null
+                                    val capturedMarked = markedHistPrice
+                                    val capturedMarkedTime = markedHistPointDate
+                                    chartExportController.launchFileExport(
+                                        key = "chart_hist_btn_pdf",
+                                        label = "در حال تولید PDF نمودار تاریخی...",
+                                        producer = { isCancelled ->
+                                            PdfExportHelper.buildChartPdfFileAsync(
+                                                context = context,
+                                                itemName = itemTitle,
+                                                currency = currency,
+                                                dateLabel = formattedDate,
+                                                chartPoints = capturedPoints,
+                                                currentOrClosePrice = capturedClose,
+                                                highPrice = capturedHigh,
+                                                lowPrice = capturedLow,
+                                                openPrice = capturedOpen,
+                                                changePercent = capturedChange,
+                                                pointTimestamps = capturedTimestamps,
+                                                markedPrice = capturedMarked,
+                                                markedTime = capturedMarkedTime,
+                                                isHistorical = true,
+                                                isCancelled = isCancelled
+                                            )
+                                        },
+                                        onReady = { pdfFile ->
+                                            PdfExportHelper.shareChartPdfFile(context, itemTitle, currency, formattedDate, capturedHigh, capturedLow, pdfFile)
+                                        },
+                                        onError = {
+                                            com.example.data.util.showExportToast(context, "خطا در ایجاد PDF نمودار", longDuration = true)
+                                        }
                                     )
                                 }
                                 .padding(vertical = 12.dp),

@@ -30,8 +30,12 @@ import com.example.data.model.NewsItem
 import com.example.data.model.RefundReceipt
 import com.example.data.model.SalesDetailedReportSummary
 import com.example.data.preferences.SellerProfilePreferences
+import com.example.data.util.AtomicExportFileWriter
 import com.example.ui.screens.calculateItemLiveSellValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.BufferedWriter
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
@@ -39,6 +43,155 @@ import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 object PdfExportHelper {
+
+    private val BOLD_TYPEFACE: Typeface by lazy { Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
+    private val NORMAL_TYPEFACE: Typeface = Typeface.DEFAULT
+
+    /**
+     * نگه‌دارنده یک‌بار-دکود تصاویر تزئینی گوشه فاکتور برای یک سند کامل (PERF-18):
+     * به جای دکود مجدد دو PNG در هر صفحه، یک بار در ابتدای سند دکود شده و در finally آزاد (recycle) می‌شود.
+     */
+    private class CornerFlowersHolder(context: Context) : Closeable {
+        val leftBitmap: Bitmap?
+        val rightBitmap: Bitmap?
+        val mirroredRightBitmap: Bitmap?
+        val paint: Paint = Paint().apply {
+            isAntiAlias = true
+            isFilterBitmap = true
+            isDither = true
+        }
+
+        init {
+            val left = runCatching {
+                BitmapFactory.decodeResource(context.resources, R.drawable.invoice_corner_left)
+                    ?: BitmapFactory.decodeResource(context.resources, R.drawable.flower_corner_gold)
+            }.getOrNull()
+            val right = runCatching {
+                BitmapFactory.decodeResource(context.resources, R.drawable.invoice_corner_right)
+            }.getOrNull()
+            leftBitmap = left
+            rightBitmap = right
+            mirroredRightBitmap = if (right == null && left != null) {
+                runCatching {
+                    val matrix = Matrix().apply { preScale(-1f, 1f) }
+                    Bitmap.createBitmap(left, 0, 0, left.width, left.height, matrix, true)
+                }.getOrNull()
+            } else null
+        }
+
+        fun drawOn(canvas: Canvas, pageWidth: Float, pageHeight: Float) {
+            try {
+                val cornerW = minOf(135f, pageWidth * 0.23f)
+                leftBitmap?.takeIf { !it.isRecycled && it.width > 0 }?.let { left ->
+                    val leftH = cornerW * (left.height.toFloat() / left.width.toFloat())
+                    val blDest = RectF(0f, pageHeight - leftH, cornerW, pageHeight)
+                    canvas.drawBitmap(left, null, blDest, paint)
+                }
+                val rightDraw = rightBitmap ?: mirroredRightBitmap
+                rightDraw?.takeIf { !it.isRecycled && it.width > 0 }?.let { right ->
+                    val rightH = cornerW * (right.height.toFloat() / right.width.toFloat())
+                    val brDest = RectF(pageWidth - cornerW, pageHeight - rightH, pageWidth, pageHeight)
+                    canvas.drawBitmap(right, null, brDest, paint)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+
+        override fun close() {
+            mirroredRightBitmap?.let { if (!it.isRecycled) it.recycle() }
+            if (rightBitmap != null && rightBitmap !== leftBitmap && !rightBitmap.isRecycled) {
+                rightBitmap.recycle()
+            }
+            leftBitmap?.let { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    private fun writePdfDocumentAtomically(
+        context: Context,
+        pdfDocument: PdfDocument,
+        fileName: String,
+        subDir: String = "pdf_reports",
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        if (isCancelled()) return null
+        val cacheDir = File(context.cacheDir, subDir)
+        if (!cacheDir.exists()) cacheDir.mkdirs()
+        val targetFile = File(cacheDir, fileName)
+        return AtomicExportFileWriter.writeAtomically(targetFile, isCancelled) { tmp ->
+            FileOutputStream(tmp).use { fos ->
+                pdfDocument.writeTo(fos)
+                fos.flush()
+            }
+        }
+    }
+
+    fun sharePdfFile(
+        context: Context,
+        pdfFile: File,
+        subject: String,
+        shareText: String? = null,
+        chooserTitle: String = "ارسال و اشتراک‌گذاری فایل PDF"
+    ) {
+        try {
+            if (!pdfFile.exists() || pdfFile.length() <= 0L) {
+                Toast.makeText(context, "فایل PDF معتبر برای اشتراک‌گذاری یافت نشد", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                pdfFile
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, shareText ?: "$subject صادر شده از اپلیکیشن زرافزار")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(shareIntent, chooserTitle)
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            Toast.makeText(context, "خطا در اشتراک‌گذاری فایل: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun shareSpreadsheetFile(
+        context: Context,
+        file: File,
+        mimeType: String,
+        subject: String,
+        shareText: String,
+        chooserTitle: String
+    ) {
+        try {
+            if (!file.exists() || file.length() <= 0L) {
+                Toast.makeText(context, "فایل اکسل معتبر برای اشتراک‌گذاری یافت نشد", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, shareText)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(shareIntent, chooserTitle)
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            Toast.makeText(context, "خطا در اشتراک‌گذاری فایل اکسل: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private fun drawBitmapInRect(
         canvas: Canvas,
@@ -707,10 +860,14 @@ object PdfExportHelper {
      */
     fun buildSalesInvoicePdfFile(
         context: Context,
-        invoice: com.example.data.db.SalesInvoiceEntity
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        isCancelled: () -> Boolean = { false }
     ): File? {
+        if (isCancelled()) return null
+        val pdfDocument = PdfDocument()
+        var sellerLogoBitmap: Bitmap? = null
+        var cornerFlowers: CornerFlowersHolder? = null
         return try {
-            val pdfDocument = PdfDocument()
             // اندازه استاندارد کاغذ ISO B6 (ابعاد ۱۲۵ در ۱۷۶ میلی‌متر مطابق با ۳۵۴ در ۴۹۹ پوینت)
             val pageWidth = 354
             val pageHeight = 499
@@ -728,11 +885,12 @@ object PdfExportHelper {
             val paint = Paint().apply { isAntiAlias = true }
             val boldPaint = Paint().apply {
                 isAntiAlias = true
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
             }
 
             val sellerProfile = SellerProfilePreferences.getProfile(context)
-            val sellerLogoBitmap = SellerProfilePreferences.getLogoBitmap(context)
+            sellerLogoBitmap = SellerProfilePreferences.getLogoBitmap(context, maxSidePx = 256)
+            cornerFlowers = CornerFlowersHolder(context)
 
             val goldThemeColor = Color.rgb(200, 155, 60)
             val darkTextColor = Color.rgb(30, 41, 59)
@@ -758,7 +916,7 @@ object PdfExportHelper {
             val metaLabelPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 9f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = darkTextColor
             }
             val metaValuePaint = Paint().apply {
@@ -769,13 +927,13 @@ object PdfExportHelper {
             val metaValueBoldPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 9f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = darkTextColor
             }
             val redNumberPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 10f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(220, 38, 38)
             }
             val dotPaint = Paint().apply {
@@ -791,7 +949,7 @@ object PdfExportHelper {
             val thPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 9f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(20, 24, 33)
             }
             val tdText = Paint().apply {
@@ -802,7 +960,7 @@ object PdfExportHelper {
             val tdBold = Paint().apply {
                 isAntiAlias = true
                 textSize = 8.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = darkTextColor
             }
             val tableGridPaint = Paint().apply {
@@ -819,7 +977,7 @@ object PdfExportHelper {
             val pageNumberPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 8f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(71, 85, 105)
             }
 
@@ -1184,8 +1342,8 @@ object PdfExportHelper {
                 paint.color = Color.rgb(254, 253, 250)
                 canvas.drawRect(0f, 0f, baseWidth, baseHeight, paint)
 
-                // Bottom Corner Floral Ornaments
-                drawBottomCornerFlowers(canvas, context, baseWidth, baseHeight)
+                // Bottom Corner Floral Ornaments (decoded once per document via CornerFlowersHolder)
+                cornerFlowers?.drawOn(canvas, baseWidth, baseHeight)
                 return page to canvas
             }
 
@@ -1434,7 +1592,7 @@ object PdfExportHelper {
                 val grandTotalLabelPaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 9.5f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = Color.rgb(252, 211, 77)
                 }
                 val displayGrandAmount = when {
@@ -1447,7 +1605,7 @@ object PdfExportHelper {
                 val grandTotalValuePaint = Paint().apply {
                     isAntiAlias = true
                     textSize = if (finalPriceVal.length > 14) 10f else 11.5f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = Color.rgb(255, 255, 255)
                 }
 
@@ -1557,7 +1715,7 @@ object PdfExportHelper {
                 val signTextPaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 9.5f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = darkTextColor
                 }
 
@@ -1583,6 +1741,7 @@ object PdfExportHelper {
 
             val pageRanges = paginationPlan.itemPageRanges.ifEmpty { listOf(0 until preparedRows.size) }
             pageRanges.forEachIndexed { pageIdx, range ->
+                if (isCancelled()) return null
                 val (page, canvas) = beginPage(currentPageNumber)
                 if (pageIdx == 0) {
                     drawFirstPageHeader(canvas)
@@ -1601,6 +1760,7 @@ object PdfExportHelper {
                 }
             }
 
+            if (isCancelled()) return null
             val (summaryPage, summaryCanvas) = if (paginationPlan.summaryOnSeparatePage) {
                 val pair = beginPage(currentPageNumber)
                 drawContinuationHeader(pair.second)
@@ -1614,6 +1774,7 @@ object PdfExportHelper {
             if (paginationPlan.signatureOnSeparatePage) {
                 finishPageWithFooter(summaryPage, summaryCanvas, currentPageNumber)
                 currentPageNumber++
+                if (isCancelled()) return null
                 val (signPage, signCanvas) = beginPage(currentPageNumber)
                 drawContinuationHeader(signCanvas)
                 drawSignatureSection(signCanvas, summaryContTopY + 12f)
@@ -1623,71 +1784,53 @@ object PdfExportHelper {
                 finishPageWithFooter(summaryPage, summaryCanvas, currentPageNumber)
             }
 
+            if (isCancelled()) return null
             val safeCustomerName = invoice.customerName.replace(" ", "_").ifBlank { "مشتری" }
             val invoiceTypeTitle = if (isBuyInvoice) "خرید" else "فروش"
             val fileName = "فاکتور_${invoiceTypeTitle}_${safeCustomerName}_${invoice.invoiceNumber}.pdf"
-            val cacheDir = File(context.cacheDir, "pdf_reports")
-            if (!cacheDir.exists()) cacheDir.mkdirs()
-            val pdfFile = File(cacheDir, fileName)
-            val fos = FileOutputStream(pdfFile)
-            pdfDocument.writeTo(fos)
-            fos.close()
-            pdfDocument.close()
-            pdfFile
+            writePdfDocumentAtomically(context, pdfDocument, fileName, isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در تولید فایل فاکتور: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
             null
+        } finally {
+            cornerFlowers?.close()
+            sellerLogoBitmap?.let { if (!it.isRecycled) it.recycle() }
+            pdfDocument.close()
         }
     }
 
-    /**
-     * اشتراک‌گذاری فایل فاکتور با قطع استاندارد ISO B6
-     */
-    fun generateAndShareSalesInvoicePdf(
+    suspend fun buildSalesInvoicePdfFileAsync(
         context: Context,
-        invoice: com.example.data.db.SalesInvoiceEntity
-    ) {
-        val pdfFile = buildSalesInvoicePdfFile(context, invoice) ?: return
-        try {
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                pdfFile
-            )
-            val isBuyInvoice = invoice.invoiceType == "BUY"
-            val invoiceTypeTitle = if (isBuyInvoice) "خرید" else "فروش"
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/pdf"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "فاکتور $invoiceTypeTitle طلا - ${invoice.customerName}")
-                putExtra(
-                    Intent.EXTRA_TEXT,
-                    "فاکتور رسمی $invoiceTypeTitle طلا به نام ${invoice.customerName} به مبلغ ${PersianFormatters.formatCurrency(invoice.finalPrice)} تومان"
-                )
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(shareIntent, "ارسال و اشتراک‌گذاری فاکتور PDF (قطع ISO B6)")
-            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(chooser)
-        } catch (e: Exception) {
-            e.printStackTrace()
-            Toast.makeText(context, "خطا در اشتراک‌گذاری فایل: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
-        }
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildSalesInvoicePdfFile(context, invoice, isCancelled)
     }
 
-    /**
-     * چاپ مستقیم فاکتور با سیستم چاپ استاندارد اندروید روی قطع استاندارد ISO B6 (ابعاد ۱۲۵ در ۱۷۶ میلی‌متر)
-     */
-    fun printSalesInvoiceDirectly(
+    fun shareSalesInvoicePdfFile(
         context: Context,
-        invoice: com.example.data.db.SalesInvoiceEntity
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        pdfFile: File
     ) {
-        val pdfFile = buildSalesInvoicePdfFile(context, invoice) ?: return
+        val isBuyInvoice = invoice.invoiceType == "BUY"
+        val invoiceTypeTitle = if (isBuyInvoice) "خرید" else "فروش"
+        sharePdfFile(
+            context = context,
+            pdfFile = pdfFile,
+            subject = "فاکتور $invoiceTypeTitle طلا - ${invoice.customerName}",
+            shareText = "فاکتور رسمی $invoiceTypeTitle طلا به نام ${invoice.customerName} به مبلغ ${PersianFormatters.formatCurrency(invoice.finalPrice)} تومان",
+            chooserTitle = "ارسال و اشتراک‌گذاری فاکتور PDF (قطع ISO B6)"
+        )
+    }
+
+    fun printSalesInvoicePdfFile(
+        context: Context,
+        invoice: com.example.data.db.SalesInvoiceEntity,
+        pdfFile: File
+    ) {
         try {
             val printManager = context.getSystemService(Context.PRINT_SERVICE) as? android.print.PrintManager
             if (printManager != null) {
-                // استفاده از ثابت رسمی و استاندارد Android SDK برای قطع ISO B6 (تا در رابط کاربری چاپ اندروید عنوان ISO B6 نمایش یابد)
                 val b6MediaSize = android.print.PrintAttributes.MediaSize.ISO_B6
                 val printAttributes = android.print.PrintAttributes.Builder()
                     .setMediaSize(b6MediaSize)
@@ -1708,9 +1851,39 @@ object PdfExportHelper {
     }
 
     /**
+     * اشتراک‌گذاری فایل فاکتور با قطع استاندارد ISO B6 (نسخه سازگار با فراخوانی قبلی)
+     */
+    fun generateAndShareSalesInvoicePdf(
+        context: Context,
+        invoice: com.example.data.db.SalesInvoiceEntity
+    ) {
+        val pdfFile = buildSalesInvoicePdfFile(context, invoice)
+        if (pdfFile == null) {
+            Toast.makeText(context, "خطا در تولید فایل فاکتور", Toast.LENGTH_LONG).show()
+            return
+        }
+        shareSalesInvoicePdfFile(context, invoice, pdfFile)
+    }
+
+    /**
+     * چاپ مستقیم فاکتور با سیستم چاپ استاندارد اندروید روی قطع استاندارد ISO B6 (ابعاد ۱۲۵ در ۱۷۶ میلی‌متر)
+     */
+    fun printSalesInvoiceDirectly(
+        context: Context,
+        invoice: com.example.data.db.SalesInvoiceEntity
+    ) {
+        val pdfFile = buildSalesInvoicePdfFile(context, invoice)
+        if (pdfFile == null) {
+            Toast.makeText(context, "خطا در تولید فایل فاکتور", Toast.LENGTH_LONG).show()
+            return
+        }
+        printSalesInvoicePdfFile(context, invoice, pdfFile)
+    }
+
+    /**
      * ایجاد و اشتراک‌گذاری PDF مدرن و رسمی برای نتیجه محاسبه فعلی
      */
-    fun generateAndSharePdf(
+    fun buildSingleCalculationPdfFile(
         context: Context,
         goldType: GoldType,
         pricePerGram: Long,
@@ -1719,10 +1892,13 @@ object PdfExportHelper {
         wagePercent: Double,
         profitPercent: Double,
         taxPercent: Double,
-        result: GoldCalculationResult
-    ) {
-        try {
-            val pdfDocument = PdfDocument()
+        result: GoldCalculationResult,
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        if (isCancelled()) return null
+        val pdfDocument = PdfDocument()
+        var sellerLogoBitmap: Bitmap? = null
+        return try {
             val pageWidth = 595
             val pageHeight = 842
             val leftMargin = 32f
@@ -1735,11 +1911,11 @@ object PdfExportHelper {
             val paint = Paint().apply { isAntiAlias = true }
             val boldPaint = Paint().apply {
                 isAntiAlias = true
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
             }
 
             val sellerProfile = SellerProfilePreferences.getProfile(context)
-            val sellerLogoBitmap = SellerProfilePreferences.getLogoBitmap(context)
+            sellerLogoBitmap = SellerProfilePreferences.getLogoBitmap(context, maxSidePx = 256)
             val hasCustomSeller = sellerProfile.hasData || sellerLogoBitmap != null
 
             // 1. Executive Modern Header (Soft Light Modern Background with Gold Accent)
@@ -1818,7 +1994,7 @@ object PdfExportHelper {
                 val contactPaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 8.8f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = Color.rgb(120, 53, 15)
                 }
 
@@ -1866,7 +2042,7 @@ object PdfExportHelper {
             val valPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 11.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(15, 23, 42)
             }
 
@@ -1911,7 +2087,7 @@ object PdfExportHelper {
             val thPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 10.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(51, 65, 85)
             }
             drawTextCenter(canvas, "ردیف", 545f, yPos + 18f, thPaint)
@@ -1936,7 +2112,7 @@ object PdfExportHelper {
             val rowAmountPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 11f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(15, 23, 42)
             }
 
@@ -1975,7 +2151,7 @@ object PdfExportHelper {
             val buyTitlePaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 12f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(6, 95, 70)
             }
             val buySubPaint = Paint().apply {
@@ -1986,7 +2162,7 @@ object PdfExportHelper {
             val buyAmountPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 16f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(4, 120, 87)
             }
 
@@ -2011,7 +2187,7 @@ object PdfExportHelper {
             val sellTitlePaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 12f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(146, 64, 14)
             }
             val sellSubPaint = Paint().apply {
@@ -2022,7 +2198,7 @@ object PdfExportHelper {
             val sellAmountPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 16f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(180, 83, 9)
             }
 
@@ -2049,7 +2225,7 @@ object PdfExportHelper {
             val diffValuePaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 11f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(15, 23, 42)
             }
             val diffAmount = result.finalSellPrice - result.finalBuyPrice
@@ -2077,24 +2253,62 @@ object PdfExportHelper {
 
             pdfDocument.finishPage(page)
 
-            saveAndShare(context, pdfDocument, "Invoice_${System.currentTimeMillis()}.pdf", "فاکتور محاسبه طلا")
-
+            writePdfDocumentAtomically(context, pdfDocument, "Invoice_${System.currentTimeMillis()}.pdf", isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در ایجاد فایل PDF: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
+        } finally {
+            sellerLogoBitmap?.let { if (!it.isRecycled) it.recycle() }
+            pdfDocument.close()
         }
     }
 
+    suspend fun buildSingleCalculationPdfFileAsync(
+        context: Context,
+        goldType: GoldType,
+        pricePerGram: Long,
+        weight: Double,
+        carat: Int,
+        wagePercent: Double,
+        profitPercent: Double,
+        taxPercent: Double,
+        result: GoldCalculationResult,
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildSingleCalculationPdfFile(context, goldType, pricePerGram, weight, carat, wagePercent, profitPercent, taxPercent, result, isCancelled)
+    }
+
+    fun generateAndSharePdf(
+        context: Context,
+        goldType: GoldType,
+        pricePerGram: Long,
+        weight: Double,
+        carat: Int,
+        wagePercent: Double,
+        profitPercent: Double,
+        taxPercent: Double,
+        result: GoldCalculationResult
+    ) {
+        val file = buildSingleCalculationPdfFile(context, goldType, pricePerGram, weight, carat, wagePercent, profitPercent, taxPercent, result)
+        if (file == null) {
+            Toast.makeText(context, "خطا در ایجاد فایل PDF", Toast.LENGTH_LONG).show()
+            return
+        }
+        sharePdfFile(context, file, "فاکتور محاسبه طلا")
+    }
+
     /**
-     * ایجاد و ارسال PDF مدرن و رسمی برای یک فاکتور تکی در کیف پول
+     * ایجاد فایل PDF مدرن و رسمی برای یک فاکتور تکی در کیف پول (قابل اجرا خارج از Main Thread)
      */
-    fun generateAndShareSingleInvoicePdf(
+    fun buildSingleWalletInvoicePdfFile(
         context: Context,
         item: CalculationEntity,
-        liveSellValue: Long
-    ) {
-        try {
-            val pdfDocument = PdfDocument()
+        liveSellValue: Long,
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        if (isCancelled()) return null
+        val pdfDocument = PdfDocument()
+        return try {
             val pageWidth = 595
             val pageHeight = 842
             val leftMargin = 32f
@@ -2107,11 +2321,11 @@ object PdfExportHelper {
             val paint = Paint().apply { isAntiAlias = true }
             val boldPaint = Paint().apply {
                 isAntiAlias = true
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
             }
             val regularPaint = Paint().apply {
                 isAntiAlias = true
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                typeface = NORMAL_TYPEFACE
             }
 
             val isCoin = item.goldType.contains("سکه")
@@ -2172,7 +2386,7 @@ object PdfExportHelper {
             val valuePaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 11.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(30, 41, 59)
             }
 
@@ -2227,7 +2441,7 @@ object PdfExportHelper {
             val thPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 10f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.WHITE
             }
             drawTextCenter(canvas, "ردیف", 535f, yPos + 19f, thPaint)
@@ -2267,7 +2481,7 @@ object PdfExportHelper {
             val tableAmountPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 11f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(15, 23, 42)
             }
 
@@ -2364,30 +2578,50 @@ object PdfExportHelper {
 
             pdfDocument.finishPage(page)
 
-            saveAndShare(context, pdfDocument, "Invoice_${item.id}_${System.currentTimeMillis()}.pdf", "فاکتور ${item.goldType}")
-
+            writePdfDocumentAtomically(context, pdfDocument, "Invoice_${item.id}_${System.currentTimeMillis()}.pdf", isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در ایجاد فایل PDF: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
+        } finally {
+            pdfDocument.close()
         }
     }
 
+    suspend fun buildSingleWalletInvoicePdfFileAsync(
+        context: Context,
+        item: CalculationEntity,
+        liveSellValue: Long,
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildSingleWalletInvoicePdfFile(context, item, liveSellValue, isCancelled)
+    }
+
+    fun generateAndShareSingleInvoicePdf(
+        context: Context,
+        item: CalculationEntity,
+        liveSellValue: Long
+    ) {
+        val file = buildSingleWalletInvoicePdfFile(context, item, liveSellValue)
+        if (file == null) {
+            Toast.makeText(context, "خطا در ایجاد فایل PDF", Toast.LENGTH_LONG).show()
+            return
+        }
+        sharePdfFile(context, file, "فاکتور ${item.goldType}")
+    }
+
     /**
-     * ایجاد و ارسال PDF مدرن و جامع برای همه فاکتورها و دارایی‌های کیف پول
+     * ایجاد فایل PDF مدرن و جامع برای همه فاکتورها و دارایی‌های کیف پول (قابل اجرا خارج از Main Thread)
      */
-    fun generateAndShareAllInvoicesPdf(
+    fun buildAllInvoicesPdfFile(
         context: Context,
         historyList: List<CalculationEntity>,
         marketItems: List<MarketItem>,
-        live18kPrice: Long
-    ) {
-        if (historyList.isEmpty()) {
-            Toast.makeText(context, "هیچ فاکتوری برای ارسال وجود ندارد", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        try {
-            val pdfDocument = PdfDocument()
+        live18kPrice: Long,
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        if (historyList.isEmpty() || isCancelled()) return null
+        val pdfDocument = PdfDocument()
+        return try {
             val pageWidth = 595
             val pageHeight = 842
             val leftMargin = 28f
@@ -2412,20 +2646,21 @@ object PdfExportHelper {
             val itemsPerPage = 9
             val pageCount = ((historyList.size - 1) / itemsPerPage) + 1
 
+            val paint = Paint().apply { isAntiAlias = true }
+            val boldPaint = Paint().apply {
+                isAntiAlias = true
+                typeface = BOLD_TYPEFACE
+            }
+            val regularPaint = Paint().apply {
+                isAntiAlias = true
+                typeface = NORMAL_TYPEFACE
+            }
+
             for (pageIndex in 0 until pageCount) {
+                if (isCancelled()) return null
                 val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIndex + 1).create()
                 val page = pdfDocument.startPage(pageInfo)
                 val canvas = page.canvas
-
-                val paint = Paint().apply { isAntiAlias = true }
-                val boldPaint = Paint().apply {
-                    isAntiAlias = true
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                }
-                val regularPaint = Paint().apply {
-                    isAntiAlias = true
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-                }
 
                 // 1. Executive Modern Header (Soft Light Modern Background with Gold Accent)
                 paint.style = Paint.Style.FILL
@@ -2508,7 +2743,7 @@ object PdfExportHelper {
                 val thPaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 10f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = Color.WHITE
                 }
 
@@ -2573,12 +2808,41 @@ object PdfExportHelper {
                 pdfDocument.finishPage(page)
             }
 
-            saveAndShare(context, pdfDocument, "All_Gold_Invoices_${System.currentTimeMillis()}.pdf", "گزارش جامع فاکتورهای طلا")
-
+            writePdfDocumentAtomically(context, pdfDocument, "All_Gold_Invoices_${System.currentTimeMillis()}.pdf", isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در ایجاد گزارش PDF: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
+        } finally {
+            pdfDocument.close()
         }
+    }
+
+    suspend fun buildAllInvoicesPdfFileAsync(
+        context: Context,
+        historyList: List<CalculationEntity>,
+        marketItems: List<MarketItem>,
+        live18kPrice: Long,
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildAllInvoicesPdfFile(context, historyList, marketItems, live18kPrice, isCancelled)
+    }
+
+    fun generateAndShareAllInvoicesPdf(
+        context: Context,
+        historyList: List<CalculationEntity>,
+        marketItems: List<MarketItem>,
+        live18kPrice: Long
+    ) {
+        if (historyList.isEmpty()) {
+            Toast.makeText(context, "هیچ فاکتوری برای ارسال وجود ندارد", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val file = buildAllInvoicesPdfFile(context, historyList, marketItems, live18kPrice)
+        if (file == null) {
+            Toast.makeText(context, "خطا در ایجاد گزارش PDF", Toast.LENGTH_LONG).show()
+            return
+        }
+        sharePdfFile(context, file, "گزارش جامع فاکتورهای طلا")
     }
 
     /**
@@ -2587,12 +2851,14 @@ object PdfExportHelper {
      * - تحلیل تخصصی هوش مصنوعی
      * - متن اصلی و انگلیسی خبر
      */
-    fun generateAndShareNewsPdf(
+    fun buildNewsPdfFile(
         context: Context,
-        item: NewsItem
-    ) {
-        try {
-            val pdfDocument = PdfDocument()
+        item: NewsItem,
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        if (isCancelled()) return null
+        val pdfDocument = PdfDocument()
+        return try {
             val pageWidth = 595
             val pageHeight = 842
             val margin = 36f
@@ -2601,42 +2867,42 @@ object PdfExportHelper {
             val titlePaint = TextPaint().apply {
                 isAntiAlias = true
                 textSize = 15f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(15, 23, 42)
             }
 
             val sectionHeaderPaint = TextPaint().apply {
                 isAntiAlias = true
                 textSize = 12.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(30, 41, 59)
             }
 
             val bodyPaint = TextPaint().apply {
                 isAntiAlias = true
                 textSize = 11.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                typeface = NORMAL_TYPEFACE
                 color = Color.rgb(30, 41, 59)
             }
 
             val aiAnalysisPaint = TextPaint().apply {
                 isAntiAlias = true
                 textSize = 11.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                typeface = NORMAL_TYPEFACE
                 color = Color.rgb(120, 53, 15) // Deep Amber/Brown
             }
 
             val englishPaint = TextPaint().apply {
                 isAntiAlias = true
                 textSize = 10.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                typeface = NORMAL_TYPEFACE
                 color = Color.rgb(51, 65, 85)
             }
 
             val metaPaint = TextPaint().apply {
                 isAntiAlias = true
                 textSize = 10f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                typeface = NORMAL_TYPEFACE
                 color = Color.rgb(100, 116, 139)
             }
 
@@ -2677,7 +2943,7 @@ object PdfExportHelper {
                     val headerTitlePaint = Paint().apply {
                         isAntiAlias = true
                         textSize = 15f
-                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                        typeface = BOLD_TYPEFACE
                         color = Color.rgb(180, 83, 9) // Deep Royal Gold
                     }
                     newPage.canvas.drawText("سامانه هوشمند تحلیل خبر و بازار طلا و ارز", margin, 42f, headerTitlePaint)
@@ -2685,7 +2951,7 @@ object PdfExportHelper {
                     val headerSubPaint = Paint().apply {
                         isAntiAlias = true
                         textSize = 10f
-                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                        typeface = NORMAL_TYPEFACE
                         color = Color.rgb(71, 85, 105)
                     }
                     val dateStr = PersianFormatters.formatNewsDateShamsi(item.timestamp, item.date)
@@ -2702,7 +2968,7 @@ object PdfExportHelper {
                     val compactHeaderPaint = Paint().apply {
                         isAntiAlias = true
                         textSize = 10.5f
-                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                        typeface = BOLD_TYPEFACE
                         color = Color.rgb(180, 83, 9)
                     }
                     newPage.canvas.drawText("گزارش خبر و تحلیل هوش مصنوعی (ادامه)", margin, 24f, compactHeaderPaint)
@@ -2866,29 +3132,52 @@ object PdfExportHelper {
                 pdfDocument.finishPage(lastPage)
             }
 
+            if (isCancelled()) return null
             val sanitizedTitle = item.title.filter { it.isLetterOrDigit() }.take(25)
             val fileName = "News_${sanitizedTitle.ifEmpty { "Report" }}_${System.currentTimeMillis()}.pdf"
-            val shareSubject = "تحلیل و متن خبر: ${item.title.take(45)}"
-            val shareText = "📄 فایل PDF متن فارسی، انگلیسی و تحلیل هوش مصنوعی خبر:\n«${item.title}»\n\n🔗 منبع: ${if (item.url.isNotBlank()) item.url else item.sourceFormatted}"
-
-            saveAndShare(
-                context = context,
-                pdfDocument = pdfDocument,
-                fileName = fileName,
-                subject = shareSubject,
-                shareText = shareText
-            )
-
+            writePdfDocumentAtomically(context, pdfDocument, fileName, isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در ایجاد PDF خبر: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
+        } finally {
+            pdfDocument.close()
         }
+    }
+
+    suspend fun buildNewsPdfFileAsync(
+        context: Context,
+        item: NewsItem,
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildNewsPdfFile(context, item, isCancelled)
+    }
+
+    fun shareNewsPdfFile(
+        context: Context,
+        item: NewsItem,
+        pdfFile: File
+    ) {
+        val shareSubject = "تحلیل و متن خبر: ${item.title.take(45)}"
+        val shareText = "📄 فایل PDF متن فارسی، انگلیسی و تحلیل هوش مصنوعی خبر:\n«${item.title}»\n\n🔗 منبع: ${if (item.url.isNotBlank()) item.url else item.sourceFormatted}"
+        sharePdfFile(context, pdfFile, shareSubject, shareText)
+    }
+
+    fun generateAndShareNewsPdf(
+        context: Context,
+        item: NewsItem
+    ) {
+        val pdfFile = buildNewsPdfFile(context, item)
+        if (pdfFile == null) {
+            Toast.makeText(context, "خطا در ایجاد PDF خبر", Toast.LENGTH_LONG).show()
+            return
+        }
+        shareNewsPdfFile(context, item, pdfFile)
     }
 
     /**
      * ایجاد و اشتراک‌گذاری گزارش PDF رسمی و تحلیلی برای نمودار نوسانات قیمت
      */
-    fun generateAndShareChartPdf(
+    fun buildChartPdfFile(
         context: Context,
         itemName: String,
         currency: String,
@@ -2902,10 +3191,12 @@ object PdfExportHelper {
         pointTimestamps: List<Long> = emptyList(),
         markedPrice: Double? = null,
         markedTime: String? = null,
-        isHistorical: Boolean = true
-    ) {
-        try {
-            val pdfDocument = PdfDocument()
+        isHistorical: Boolean = true,
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        if (isCancelled()) return null
+        val pdfDocument = PdfDocument()
+        return try {
             val pageWidth = 595
             val pageHeight = 842
             val leftMargin = 32f
@@ -2918,7 +3209,7 @@ object PdfExportHelper {
             val paint = Paint().apply { isAntiAlias = true }
             val boldPaint = Paint().apply {
                 isAntiAlias = true
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
             }
 
             // 1. Executive Modern Header (Soft Light Modern Background with Gold Accent)
@@ -2972,19 +3263,19 @@ object PdfExportHelper {
             val valDarkPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 11.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(15, 23, 42)
             }
             val valGreenPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 11.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(16, 185, 129)
             }
             val valRedPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 11.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(239, 68, 68)
             }
 
@@ -3021,7 +3312,7 @@ object PdfExportHelper {
                 val cyanPaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 10f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = Color.rgb(14, 116, 144)
                 }
                 drawTextRight(canvas, "نقطه مارک‌شده روی نمودار: ${PersianFormatters.formatCurrency(markedPrice)} $currency", rightMargin - 12f, yPos + 18f, cyanPaint)
@@ -3210,7 +3501,7 @@ object PdfExportHelper {
             val thPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 10f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(51, 65, 85)
             }
             drawTextCenter(canvas, "ردیف", 545f, yPos + 16f, thPaint)
@@ -3246,7 +3537,7 @@ object PdfExportHelper {
             val tdValPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 9.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(15, 23, 42)
             }
             val rowLinePaint = Paint().apply {
@@ -3302,23 +3593,113 @@ object PdfExportHelper {
 
             pdfDocument.finishPage(page)
 
+            if (isCancelled()) return null
             val sanitizedTitle = itemName.replace("[^a-zA-Z0-9آ-ی]+".toRegex(), "_").trim('_')
             val fileName = "Chart_${sanitizedTitle.ifEmpty { "Price" }}_${System.currentTimeMillis()}.pdf"
-            val shareSubject = "نمودار تحلیل قیمت $itemName ($dateLabel)"
-            val shareText = "📊 گزارش رسمی و تحلیلی نمودار قیمت $itemName در تاریخ $dateLabel\nسقف: ${PersianFormatters.formatCurrency(safeHigh)} $currency | کف: ${PersianFormatters.formatCurrency(safeLow)} $currency\n\nصادر شده از اپلیکیشن زرافزار"
-
-            saveAndShare(
-                context = context,
-                pdfDocument = pdfDocument,
-                fileName = fileName,
-                subject = shareSubject,
-                shareText = shareText,
-                chooserTitle = "ارسال و اشتراک‌گذاری نمودار PDF"
-            )
+            writePdfDocumentAtomically(context, pdfDocument, fileName, isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در ایجاد PDF نمودار: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
+        } finally {
+            pdfDocument.close()
         }
+    }
+
+    suspend fun buildChartPdfFileAsync(
+        context: Context,
+        itemName: String,
+        currency: String,
+        dateLabel: String,
+        chartPoints: List<Float>,
+        currentOrClosePrice: Double,
+        highPrice: Double,
+        lowPrice: Double,
+        openPrice: Double? = null,
+        changePercent: Double? = null,
+        pointTimestamps: List<Long> = emptyList(),
+        markedPrice: Double? = null,
+        markedTime: String? = null,
+        isHistorical: Boolean = true,
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildChartPdfFile(
+            context = context,
+            itemName = itemName,
+            currency = currency,
+            dateLabel = dateLabel,
+            chartPoints = chartPoints,
+            currentOrClosePrice = currentOrClosePrice,
+            highPrice = highPrice,
+            lowPrice = lowPrice,
+            openPrice = openPrice,
+            changePercent = changePercent,
+            pointTimestamps = pointTimestamps,
+            markedPrice = markedPrice,
+            markedTime = markedTime,
+            isHistorical = isHistorical,
+            isCancelled = isCancelled
+        )
+    }
+
+    fun shareChartPdfFile(
+        context: Context,
+        itemName: String,
+        currency: String,
+        dateLabel: String,
+        highPrice: Double,
+        lowPrice: Double,
+        pdfFile: File
+    ) {
+        val safeLow = if (lowPrice > 0) lowPrice else 1.0
+        val safeHigh = if (highPrice >= safeLow) highPrice else safeLow * 1.02
+        val shareSubject = "نمودار تحلیل قیمت $itemName ($dateLabel)"
+        val shareText = "📊 گزارش رسمی و تحلیلی نمودار قیمت $itemName در تاریخ $dateLabel\nسقف: ${PersianFormatters.formatCurrency(safeHigh)} $currency | کف: ${PersianFormatters.formatCurrency(safeLow)} $currency\n\nصادر شده از اپلیکیشن زرافزار"
+        sharePdfFile(
+            context = context,
+            pdfFile = pdfFile,
+            subject = shareSubject,
+            shareText = shareText,
+            chooserTitle = "ارسال و اشتراک‌گذاری نمودار PDF"
+        )
+    }
+
+    fun generateAndShareChartPdf(
+        context: Context,
+        itemName: String,
+        currency: String,
+        dateLabel: String,
+        chartPoints: List<Float>,
+        currentOrClosePrice: Double,
+        highPrice: Double,
+        lowPrice: Double,
+        openPrice: Double? = null,
+        changePercent: Double? = null,
+        pointTimestamps: List<Long> = emptyList(),
+        markedPrice: Double? = null,
+        markedTime: String? = null,
+        isHistorical: Boolean = true
+    ) {
+        val pdfFile = buildChartPdfFile(
+            context = context,
+            itemName = itemName,
+            currency = currency,
+            dateLabel = dateLabel,
+            chartPoints = chartPoints,
+            currentOrClosePrice = currentOrClosePrice,
+            highPrice = highPrice,
+            lowPrice = lowPrice,
+            openPrice = openPrice,
+            changePercent = changePercent,
+            pointTimestamps = pointTimestamps,
+            markedPrice = markedPrice,
+            markedTime = markedTime,
+            isHistorical = isHistorical
+        )
+        if (pdfFile == null) {
+            Toast.makeText(context, "خطا در ایجاد PDF نمودار", Toast.LENGTH_LONG).show()
+            return
+        }
+        shareChartPdfFile(context, itemName, currency, dateLabel, highPrice, lowPrice, pdfFile)
     }
 
     private fun createStaticLayout(
@@ -3338,21 +3719,21 @@ object PdfExportHelper {
     /**
      * صدور گزارش جامع فروش به فرمت PDF
      */
-    fun generateAndShareSalesReportPdf(
+    fun buildSalesReportPdfFile(
         context: Context,
         salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
         reportTitle: String = "گزارش فروش و صورتحساب طلا",
         includeWageInProfit: Boolean = true,
-        directClosedCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList()
-    ) {
+        directClosedCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList(),
+        isCancelled: () -> Boolean = { false }
+    ): File? {
         val activeSalesInvoices = salesInvoices.filter { it.invoiceType != "BUY" && !it.isVoided }
-        if (activeSalesInvoices.isEmpty()) {
-            Toast.makeText(context, "هیچ فاکتور فروش فعالی برای ایجاد گزارش وجود ندارد", Toast.LENGTH_SHORT).show()
-            return
+        if (activeSalesInvoices.isEmpty() || isCancelled()) {
+            return null
         }
 
-        try {
-            val pdfDocument = PdfDocument()
+        val pdfDocument = PdfDocument()
+        return try {
             val pageWidth = 842
             val pageHeight = 595
             val leftMargin = 32f
@@ -3363,6 +3744,7 @@ object PdfExportHelper {
                 includeWageInProfit = includeWageInProfit,
                 directClosedCredits = directClosedCredits
             )
+            if (isCancelled()) return null
 
             val itemsPerPage = 10
             val pageCount = ((activeSalesInvoices.size - 1) / itemsPerPage) + 1
@@ -3370,20 +3752,32 @@ object PdfExportHelper {
             val unbarcodedPageCount = if (summary.unbarcodedItems.isEmpty()) 0 else ((summary.unbarcodedItems.size - 1) / unbarcodedRowsPerPage) + 1
             val totalPageCount = pageCount + unbarcodedPageCount
 
+            val dateStr = PersianFormatters.formatPersianDateTime(System.currentTimeMillis())
+            val paint = Paint().apply { isAntiAlias = true }
+            val boldPaint = Paint().apply {
+                isAntiAlias = true
+                typeface = BOLD_TYPEFACE
+            }
+            val regularPaint = Paint().apply {
+                isAntiAlias = true
+                typeface = NORMAL_TYPEFACE
+            }
+            val descTextPaint = TextPaint(regularPaint).apply {
+                textSize = 8.5f
+                color = Color.rgb(30, 41, 59)
+            }
+            val settlePaint = Paint(regularPaint).apply { textSize = 7.8f }
+            val footerPaint = Paint().apply {
+                isAntiAlias = true
+                textSize = 8f
+                color = Color.rgb(148, 163, 184)
+            }
+
             for (pageIndex in 0 until pageCount) {
+                if (isCancelled()) return null
                 val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIndex + 1).create()
                 val page = pdfDocument.startPage(pageInfo)
                 val canvas = page.canvas
-
-                val paint = Paint().apply { isAntiAlias = true }
-                val boldPaint = Paint().apply {
-                    isAntiAlias = true
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                }
-                val regularPaint = Paint().apply {
-                    isAntiAlias = true
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-                }
 
                 // 1. Header
                 paint.style = Paint.Style.FILL
@@ -3402,7 +3796,6 @@ object PdfExportHelper {
                 boldPaint.textSize = 12f
                 drawTextRight(canvas, reportTitle, rightMargin, 58f, boldPaint)
 
-                val dateStr = PersianFormatters.formatPersianDateTime(System.currentTimeMillis())
                 regularPaint.textSize = 9.5f
                 regularPaint.color = Color.rgb(71, 85, 105)
                 drawTextLeft(canvas, "تاریخ گزارش: $dateStr", leftMargin, 35f, regularPaint)
@@ -3561,11 +3954,7 @@ object PdfExportHelper {
                         netWeight = inv.netGoldWeight
                     )
 
-                    val textPaint = TextPaint(regularPaint).apply {
-                        textSize = 8.5f
-                        color = Color.rgb(30, 41, 59)
-                    }
-                    val descLayout = createStaticLayout(descText, textPaint, 230)
+                    val descLayout = createStaticLayout(descText, descTextPaint, 230)
                     val currentH = maxOf(24f, descLayout.height + 8f)
 
                     paint.color = if (isEven) Color.rgb(255, 255, 255) else Color.rgb(248, 250, 252)
@@ -3594,8 +3983,7 @@ object PdfExportHelper {
                     drawTextCenter(canvas, PersianFormatters.formatCurrency(inv.finalPrice), (colBounds[6] + colBounds[7]) / 2f, midY, boldPaint)
 
                     val settleText = if (inv.isSettled) "تسویه شده" else "مانده: ${PersianFormatters.formatCurrency(inv.remainingAmount)}"
-                    val settleColor = if (inv.isSettled) Color.rgb(5, 150, 105) else Color.rgb(220, 38, 38)
-                    val settlePaint = Paint(regularPaint).apply { color = settleColor; textSize = 7.8f }
+                    settlePaint.color = if (inv.isSettled) Color.rgb(5, 150, 105) else Color.rgb(220, 38, 38)
                     drawTextCenter(canvas, settleText, (colBounds[7] + colBounds[8]) / 2f, midY, settlePaint)
 
                     rowY += currentH
@@ -3613,31 +4001,25 @@ object PdfExportHelper {
 
                 // Page Footer
                 val footerY = pageHeight - 18f
-                val footerPaint = Paint().apply {
-                    isAntiAlias = true
-                    textSize = 8f
-                    color = Color.rgb(148, 163, 184)
-                }
                 drawTextCenter(canvas, "زرنگر؛ سامانه هوشمند و تخصصی محاسبات و صدور فاکتور رسمی طلا و جواهر", pageWidth / 2f, footerY, footerPaint)
 
                 pdfDocument.finishPage(page)
             }
 
             // صفحات تکمیلی گزارش تفکیکی اقلام ثبت آزاد (بدون بارکد) با شرح عنوان و توضیح
+            val uTextPaint = TextPaint(regularPaint).apply {
+                textSize = 8.2f
+                color = Color.rgb(30, 41, 59)
+            }
+            val uTitleBoldPaint = TextPaint(boldPaint).apply {
+                textSize = 8.4f
+                color = Color.rgb(30, 41, 59)
+            }
             for (uPageIndex in 0 until unbarcodedPageCount) {
+                if (isCancelled()) return null
                 val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageCount + uPageIndex + 1).create()
                 val page = pdfDocument.startPage(pageInfo)
                 val canvas = page.canvas
-
-                val paint = Paint().apply { isAntiAlias = true }
-                val boldPaint = Paint().apply {
-                    isAntiAlias = true
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                }
-                val regularPaint = Paint().apply {
-                    isAntiAlias = true
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-                }
 
                 // Header
                 paint.style = Paint.Style.FILL
@@ -3653,7 +4035,6 @@ object PdfExportHelper {
                 boldPaint.textSize = 11f
                 drawTextRight(canvas, reportTitle, rightMargin, 58f, boldPaint)
 
-                val dateStr = PersianFormatters.formatPersianDateTime(System.currentTimeMillis())
                 regularPaint.textSize = 9.5f
                 regularPaint.color = Color.rgb(71, 85, 105)
                 drawTextLeft(canvas, "تاریخ گزارش: $dateStr", leftMargin, 35f, regularPaint)
@@ -3729,16 +4110,8 @@ object PdfExportHelper {
                 for (i in uStart until uEnd) {
                     val uItem = summary.unbarcodedItems[i]
                     val isEven = (i - uStart) % 2 == 0
-                    val textPaint = TextPaint(regularPaint).apply {
-                        textSize = 8.2f
-                        color = Color.rgb(30, 41, 59)
-                    }
-                    val titleBoldPaint = TextPaint(boldPaint).apply {
-                        textSize = 8.4f
-                        color = Color.rgb(30, 41, 59)
-                    }
-                    val titleLayout = createStaticLayout(uItem.title, titleBoldPaint, 118)
-                    val descLayout = createStaticLayout(uItem.description, textPaint, 198)
+                    val titleLayout = createStaticLayout(uItem.title, uTitleBoldPaint, 118)
+                    val descLayout = createStaticLayout(uItem.description, uTextPaint, 198)
                     val currentH = maxOf(26f, maxOf(titleLayout.height, descLayout.height) + 8f)
 
                     paint.style = Paint.Style.FILL
@@ -3789,60 +4162,122 @@ object PdfExportHelper {
                 }
 
                 val footerY = pageHeight - 18f
-                val footerPaint = Paint().apply {
-                    isAntiAlias = true
-                    textSize = 8f
-                    color = Color.rgb(148, 163, 184)
-                }
                 drawTextCenter(canvas, "زرنگر؛ سامانه هوشمند و تخصصی محاسبات و صدور فاکتور رسمی طلا و جواهر", pageWidth / 2f, footerY, footerPaint)
 
                 pdfDocument.finishPage(page)
             }
 
-            saveAndShare(
+            if (isCancelled()) return null
+            writePdfDocumentAtomically(
                 context = context,
                 pdfDocument = pdfDocument,
                 fileName = "گزارش_فروش_زرنگر_${System.currentTimeMillis()}.pdf",
-                subject = "گزارش جامع فروش طلا - زرنگر",
-                shareText = "گزارش جامع فروش فاکتورهای طلا (تعداد: ${PersianFormatters.toPersianDigits(summary.totalCount.toString())} فاکتور به مبلغ کل ${PersianFormatters.formatCurrency(summary.totalSales)} تومان) - صادر شده از زرنگر"
+                isCancelled = isCancelled
             )
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در تولید گزارش فروش: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
+        } finally {
+            pdfDocument.close()
         }
     }
 
-    /**
-     * صدور گزارش جامع فروش به فرمت اکسل (CSV با پشتیبانی کامل UTF-8 BOM جهت باز شدن بی‌نقص در Microsoft Excel)
-     */
-    fun generateAndShareSalesReportExcel(
+    suspend fun buildSalesReportPdfFileAsync(
         context: Context,
         salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
-        reportTitle: String = "گزارش فروش طلا",
+        reportTitle: String = "گزارش فروش و صورتحساب طلا",
+        includeWageInProfit: Boolean = true,
+        directClosedCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList(),
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildSalesReportPdfFile(
+            context = context,
+            salesInvoices = salesInvoices,
+            reportTitle = reportTitle,
+            includeWageInProfit = includeWageInProfit,
+            directClosedCredits = directClosedCredits,
+            isCancelled = isCancelled
+        )
+    }
+
+    fun shareSalesReportPdfFile(
+        context: Context,
+        pdfFile: File,
+        totalCount: Int,
+        totalSales: Double
+    ) {
+        sharePdfFile(
+            context = context,
+            pdfFile = pdfFile,
+            subject = "گزارش جامع فروش طلا - زرنگر",
+            shareText = "گزارش جامع فروش فاکتورهای طلا (تعداد: ${PersianFormatters.toPersianDigits(totalCount.toString())} فاکتور به مبلغ کل ${PersianFormatters.formatCurrency(totalSales)} تومان) - صادر شده از زرنگر"
+        )
+    }
+
+    fun generateAndShareSalesReportPdf(
+        context: Context,
+        salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
+        reportTitle: String = "گزارش فروش و صورتحساب طلا",
         includeWageInProfit: Boolean = true,
         directClosedCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList()
     ) {
         val activeSalesInvoices = salesInvoices.filter { it.invoiceType != "BUY" && !it.isVoided }
         if (activeSalesInvoices.isEmpty()) {
-            Toast.makeText(context, "هیچ فاکتور فروش فعالی برای خروجی اکسل وجود ندارد", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "هیچ فاکتور فروش فعالی برای ایجاد گزارش وجود ندارد", Toast.LENGTH_SHORT).show()
             return
         }
+        val summary = SalesDetailedReportSummary.calculate(
+            invoices = salesInvoices,
+            includeWageInProfit = includeWageInProfit,
+            directClosedCredits = directClosedCredits
+        )
+        val pdfFile = buildSalesReportPdfFile(
+            context = context,
+            salesInvoices = salesInvoices,
+            reportTitle = reportTitle,
+            includeWageInProfit = includeWageInProfit,
+            directClosedCredits = directClosedCredits
+        )
+        if (pdfFile == null) {
+            Toast.makeText(context, "خطا در تولید گزارش فروش", Toast.LENGTH_LONG).show()
+            return
+        }
+        shareSalesReportPdfFile(context, pdfFile, summary.totalCount, summary.totalSales.toDouble())
+    }
 
-        try {
+    /**
+     * صدور گزارش جامع فروش به فرمت اکسل
+     */
+    fun buildSalesReportExcelFile(
+        context: Context,
+        salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
+        reportTitle: String = "گزارش فروش طلا",
+        includeWageInProfit: Boolean = true,
+        directClosedCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList(),
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        val activeSalesInvoices = salesInvoices.filter { it.invoiceType != "BUY" && !it.isVoided }
+        if (activeSalesInvoices.isEmpty() || isCancelled()) {
+            return null
+        }
+
+        return try {
             val cacheDir = File(context.cacheDir, "excel_reports")
-            if (!cacheDir.exists()) cacheDir.mkdirs()
             val fileName = "گزارش_فروش_زرنگر_${System.currentTimeMillis()}.xls"
-            val file = File(cacheDir, fileName)
-
-            val fos = FileOutputStream(file)
-            val osw = OutputStreamWriter(fos, StandardCharsets.UTF_8)
-            val bw = BufferedWriter(osw)
 
             val summary = SalesDetailedReportSummary.calculate(
                 invoices = salesInvoices,
                 includeWageInProfit = includeWageInProfit,
                 directClosedCredits = directClosedCredits
             )
+            if (isCancelled()) return null
+
+            AtomicExportFileWriter.writeAtomically(
+                targetDir = cacheDir,
+                fileName = fileName,
+                isCancelled = isCancelled
+            ) { tempFile ->
+                BufferedWriter(OutputStreamWriter(FileOutputStream(tempFile), StandardCharsets.UTF_8), 32 * 1024).use { bw ->
 
             val colWidths = listOf(
                 "60px", "160px", "140px", "240px", "160px", "350px", "100px", "90px",
@@ -3914,6 +4349,7 @@ object PdfExportHelper {
             bw.write("  <tbody>\n")
 
             activeSalesInvoices.forEachIndexed { index, inv ->
+                if (index % 64 == 0 && isCancelled()) return@writeAtomically false
                 val paymentMethodLabel = when (inv.paymentMethod) {
                     "STORE_CREDIT" -> "اعتبار خرید"
                     "POS" -> "کارتخوان"
@@ -4136,31 +4572,69 @@ object PdfExportHelper {
 
             bw.write("</body>\n")
             bw.write("</html>\n")
-
             bw.flush()
-            bw.close()
-
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
-
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/vnd.ms-excel"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "خروجی اکسل گزارش فروش - زرنگر")
-                putExtra(Intent.EXTRA_TEXT, "فایل اکسل گزارش فروش فاکتورهای طلا صادر شده از سامانه زرنگر")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                !isCancelled()
             }
-
-            val chooser = Intent.createChooser(shareIntent, "ارسال و اشتراک‌گذاری فایل اکسل")
-            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(chooser)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در ایجاد فایل اکسل: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
         }
+    }
+
+    suspend fun buildSalesReportExcelFileAsync(
+        context: Context,
+        salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
+        reportTitle: String = "گزارش فروش طلا",
+        includeWageInProfit: Boolean = true,
+        directClosedCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList(),
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.IO) {
+        buildSalesReportExcelFile(
+            context = context,
+            salesInvoices = salesInvoices,
+            reportTitle = reportTitle,
+            includeWageInProfit = includeWageInProfit,
+            directClosedCredits = directClosedCredits,
+            isCancelled = isCancelled
+        )
+    }
+
+    fun shareSalesReportExcelFile(context: Context, excelFile: File) {
+        shareSpreadsheetFile(
+            context = context,
+            file = excelFile,
+            mimeType = "application/vnd.ms-excel",
+            subject = "خروجی اکسل گزارش فروش - زرنگر",
+            shareText = "فایل اکسل گزارش فروش فاکتورهای طلا صادر شده از سامانه زرنگر",
+            chooserTitle = "ارسال و اشتراک‌گذاری فایل اکسل"
+        )
+    }
+
+    fun generateAndShareSalesReportExcel(
+        context: Context,
+        salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
+        reportTitle: String = "گزارش فروش طلا",
+        includeWageInProfit: Boolean = true,
+        directClosedCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList()
+    ) {
+        val activeSalesInvoices = salesInvoices.filter { it.invoiceType != "BUY" && !it.isVoided }
+        if (activeSalesInvoices.isEmpty()) {
+            Toast.makeText(context, "هیچ فاکتور فروش فعالی برای خروجی اکسل وجود ندارد", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val file = buildSalesReportExcelFile(
+            context = context,
+            salesInvoices = salesInvoices,
+            reportTitle = reportTitle,
+            includeWageInProfit = includeWageInProfit,
+            directClosedCredits = directClosedCredits
+        )
+        if (file == null) {
+            Toast.makeText(context, "خطا در ایجاد فایل اکسل", Toast.LENGTH_LONG).show()
+            return
+        }
+        shareSalesReportExcelFile(context, file)
     }
 
     private fun escapeHtml(str: String): String {
@@ -4174,14 +4648,16 @@ object PdfExportHelper {
     /**
      * صدور ترازنامه وزنی طلا و صورت سود و زیان دقیق به فرمت PDF
      */
-    fun generateAndShareGoldBalancePdf(
+    fun buildGoldBalancePdfFile(
         context: Context,
         salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
         calc: GoldBalanceCalculation,
-        reportTitle: String = "ترازنامه وزنی طلا و سود و زیان"
-    ) {
-        try {
-            val pdfDocument = PdfDocument()
+        reportTitle: String = "ترازنامه وزنی طلا و سود و زیان",
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        if (isCancelled()) return null
+        val pdfDocument = PdfDocument()
+        return try {
             val pageWidth = 595
             val pageHeight = 842
             val leftMargin = 30f
@@ -4195,11 +4671,11 @@ object PdfExportHelper {
             val paint = Paint().apply { isAntiAlias = true }
             val boldPaint = Paint().apply {
                 isAntiAlias = true
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
             }
             val regularPaint = Paint().apply {
                 isAntiAlias = true
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                typeface = NORMAL_TYPEFACE
             }
 
             // 1. Header Banner
@@ -4454,11 +4930,12 @@ object PdfExportHelper {
                 drawDataRow("جمع اجرت و سود اقلام بدون بارکد", "${PersianFormatters.toPersianDigits(numFmt.format((calc.unbarcodedWageTotal + calc.unbarcodedProfitTotal).toLong()))} تومان", valColor = Color.rgb(5, 150, 105))
                 drawDataRow("جمع کل مبلغ اقلام بدون بارکد", "${PersianFormatters.toPersianDigits(numFmt.format(calc.unbarcodedSalesTotal.toLong()))} تومان", isHighlight = true, valColor = Color.rgb(180, 83, 9))
 
+                val descPaint = TextPaint(regularPaint).apply {
+                    textSize = 9f
+                    color = Color.rgb(71, 85, 105)
+                }
                 calc.unbarcodedItems.forEachIndexed { idx, uItem ->
-                    val descPaint = TextPaint(regularPaint).apply {
-                        textSize = 9f
-                        color = Color.rgb(71, 85, 105)
-                    }
+                    if ((idx and 15) == 0 && isCancelled()) return null
                     val descLayout = createStaticLayout(uItem.description, descPaint, (rightMargin - leftMargin - 20f).toInt())
                     val itemBoxH = 38f + descLayout.height
                     ensureSpace(itemBoxH + 8f)
@@ -4522,37 +4999,79 @@ object PdfExportHelper {
 
             pdfDocument.finishPage(page)
 
-            saveAndShare(
+            if (isCancelled()) return null
+            writePdfDocumentAtomically(
                 context = context,
                 pdfDocument = pdfDocument,
                 fileName = "ترازنامه_طلا_${System.currentTimeMillis()}.pdf",
-                subject = "ترازنامه وزنی طلا و صورت سود و زیان - زرنگر",
-                shareText = "ترازنامه وزنی و سود و زیان طلا: وزن خالص ${PersianFormatters.toPersianDigits(String.format("%.2f", calc.netGoldWeightTotal))} گرم طلا | سود خالص ${PersianFormatters.formatCurrency(calc.netOperatingProfit)} تومان - زرنگر"
+                isCancelled = isCancelled
             )
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در صدور PDF ترازنامه: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
+        } finally {
+            pdfDocument.close()
         }
     }
 
-    /**
-     * صدور ترازنامه وزنی طلا و صورت سود و زیان به فرمت اکسل (CSV کاملاً استاندارد با UTF-8 BOM)
-     */
-    fun generateAndShareGoldBalanceExcel(
+    suspend fun buildGoldBalancePdfFileAsync(
+        context: Context,
+        salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
+        calc: GoldBalanceCalculation,
+        reportTitle: String = "ترازنامه وزنی طلا و سود و زیان",
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildGoldBalancePdfFile(context, salesInvoices, calc, reportTitle, isCancelled)
+    }
+
+    fun shareGoldBalancePdfFile(
+        context: Context,
+        calc: GoldBalanceCalculation,
+        pdfFile: File
+    ) {
+        sharePdfFile(
+            context = context,
+            pdfFile = pdfFile,
+            subject = "ترازنامه وزنی طلا و صورت سود و زیان - زرنگر",
+            shareText = "ترازنامه وزنی و سود و زیان طلا: وزن خالص ${PersianFormatters.toPersianDigits(String.format("%.2f", calc.netGoldWeightTotal))} گرم طلا | سود خالص ${PersianFormatters.formatCurrency(calc.netOperatingProfit)} تومان - زرنگر"
+        )
+    }
+
+    fun generateAndShareGoldBalancePdf(
         context: Context,
         salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
         calc: GoldBalanceCalculation,
         reportTitle: String = "ترازنامه وزنی طلا و سود و زیان"
     ) {
-        try {
-            val cacheDir = File(context.cacheDir, "excel_reports")
-            if (!cacheDir.exists()) cacheDir.mkdirs()
-            val fileName = "ترازنامه_طلا_زرنگر_${System.currentTimeMillis()}.csv"
-            val file = File(cacheDir, fileName)
+        val pdfFile = buildGoldBalancePdfFile(context, salesInvoices, calc, reportTitle)
+        if (pdfFile == null) {
+            Toast.makeText(context, "خطا در صدور PDF ترازنامه", Toast.LENGTH_LONG).show()
+            return
+        }
+        shareGoldBalancePdfFile(context, calc, pdfFile)
+    }
 
-            val fos = FileOutputStream(file)
-            val osw = OutputStreamWriter(fos, StandardCharsets.UTF_8)
-            val bw = BufferedWriter(osw)
+    /**
+     * صدور ترازنامه وزنی طلا و صورت سود و زیان به فرمت اکسل (CSV کاملاً استاندارد با UTF-8 BOM)
+     */
+    fun buildGoldBalanceExcelFile(
+        context: Context,
+        salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
+        calc: GoldBalanceCalculation,
+        reportTitle: String = "ترازنامه وزنی طلا و سود و زیان",
+        isCancelled: () -> Boolean = { false }
+    ): File? {
+        if (isCancelled()) return null
+        return try {
+            val cacheDir = File(context.cacheDir, "excel_reports")
+            val fileName = "ترازنامه_طلا_زرنگر_${System.currentTimeMillis()}.csv"
+
+            AtomicExportFileWriter.writeAtomically(
+                targetDir = cacheDir,
+                fileName = fileName,
+                isCancelled = isCancelled
+            ) { tempFile ->
+                BufferedWriter(OutputStreamWriter(FileOutputStream(tempFile), StandardCharsets.UTF_8), 16 * 1024).use { bw ->
 
             // UTF-8 BOM
             bw.write("\uFEFF")
@@ -4765,29 +5284,48 @@ object PdfExportHelper {
             }
 
             bw.flush()
-            bw.close()
-
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
-
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/csv"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "ترازنامه وزنی طلا و سود و زیان (اکسل) - زرنگر")
-                putExtra(Intent.EXTRA_TEXT, "فایل اکسل ترازنامه وزنی طلا و صورت سود و زیان صادر شده از اپلیکیشن زرنگر")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                !isCancelled()
             }
-
-            val chooser = Intent.createChooser(shareIntent, "ارسال و اشتراک‌گذاری فایل اکسل ترازنامه")
-            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(chooser)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در صدور اکسل ترازنامه: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            null
         }
+    }
+
+    suspend fun buildGoldBalanceExcelFileAsync(
+        context: Context,
+        salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
+        calc: GoldBalanceCalculation,
+        reportTitle: String = "ترازنامه وزنی طلا و سود و زیان",
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.IO) {
+        buildGoldBalanceExcelFile(context, salesInvoices, calc, reportTitle, isCancelled)
+    }
+
+    fun shareGoldBalanceExcelFile(context: Context, csvFile: File) {
+        shareSpreadsheetFile(
+            context = context,
+            file = csvFile,
+            mimeType = "text/csv",
+            subject = "ترازنامه وزنی طلا و سود و زیان (اکسل) - زرنگر",
+            shareText = "فایل اکسل ترازنامه وزنی طلا و صورت سود و زیان صادر شده از اپلیکیشن زرنگر",
+            chooserTitle = "ارسال و اشتراک‌گذاری فایل اکسل ترازنامه"
+        )
+    }
+
+    fun generateAndShareGoldBalanceExcel(
+        context: Context,
+        salesInvoices: List<com.example.data.db.SalesInvoiceEntity>,
+        calc: GoldBalanceCalculation,
+        reportTitle: String = "ترازنامه وزنی طلا و سود و زیان"
+    ) {
+        val file = buildGoldBalanceExcelFile(context, salesInvoices, calc, reportTitle)
+        if (file == null) {
+            Toast.makeText(context, "خطا در صدور اکسل ترازنامه", Toast.LENGTH_LONG).show()
+            return
+        }
+        shareGoldBalanceExcelFile(context, file)
     }
 
     private fun escapeCsvCell(text: String): String {
@@ -4799,50 +5337,18 @@ object PdfExportHelper {
         }
     }
 
-    private fun saveAndShare(
-        context: Context,
-        pdfDocument: PdfDocument,
-        fileName: String,
-        subject: String,
-        shareText: String? = null,
-        chooserTitle: String = "ارسال و اشتراک‌گذاری فایل PDF"
-    ) {
-        val cacheDir = File(context.cacheDir, "pdf_reports")
-        if (!cacheDir.exists()) cacheDir.mkdirs()
-        val pdfFile = File(cacheDir, fileName)
-        val fos = FileOutputStream(pdfFile)
-        pdfDocument.writeTo(fos)
-        fos.close()
-        pdfDocument.close()
-
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            pdfFile
-        )
-
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            putExtra(Intent.EXTRA_TEXT, shareText ?: "$subject صادر شده از اپلیکیشن زرافزار")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-
-        val chooser = Intent.createChooser(shareIntent, chooserTitle)
-        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(chooser)
-    }
-
     /**
      * تولید فایل PDF رسید رسمی عودت وجه و مرجوعی طلا در قطع استاندارد ISO B6 (ابعاد ۱۲۵ در ۱۷۶ میلی‌متر)
      */
     fun buildRefundReceiptPdfFile(
         context: Context,
-        receipt: RefundReceipt
+        receipt: RefundReceipt,
+        isCancelled: () -> Boolean = { false }
     ): File? {
+        if (isCancelled()) return null
+        val pdfDocument = PdfDocument()
+        var sellerLogoBitmap: Bitmap? = null
         return try {
-            val pdfDocument = PdfDocument()
             val baseWidth = 499f
             val baseHeight = 709f
             val leftMargin = 22f
@@ -4887,7 +5393,7 @@ object PdfExportHelper {
             canvas.drawRoundRect(leftMargin + 4f, headerTop, rightMargin - 4f, headerBottom, 6f, 6f, paint)
 
             val sellerProfile = SellerProfilePreferences.getProfile(context)
-            val sellerLogoBitmap = SellerProfilePreferences.getLogoBitmap(context)
+            sellerLogoBitmap = SellerProfilePreferences.getLogoBitmap(context, maxSidePx = 256)
             val storeName = sellerProfile.storeName.ifBlank { "گالری طلا و جواهر" }
 
             // Store Name & Logo
@@ -4896,14 +5402,14 @@ object PdfExportHelper {
                 val titlePaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 13f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = borderGreen
                 }
                 drawTextRight(canvas, storeName, rightMargin - 68f, headerTop + 26f, titlePaint)
                 val subTitlePaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 10f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = darkTextColor
                 }
                 drawTextRight(canvas, "رسید رسمی عودت وجه و مرجوعی طلا", rightMargin - 68f, headerTop + 44f, subTitlePaint)
@@ -4911,14 +5417,14 @@ object PdfExportHelper {
                 val titlePaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 14f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = borderGreen
                 }
                 drawTextRight(canvas, storeName, rightMargin - 16f, headerTop + 26f, titlePaint)
                 val subTitlePaint = Paint().apply {
                     isAntiAlias = true
                     textSize = 10.5f
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    typeface = BOLD_TYPEFACE
                     color = darkTextColor
                 }
                 drawTextRight(canvas, "رسید رسمی عودت وجه و مرجوعی طلا", rightMargin - 16f, headerTop + 44f, subTitlePaint)
@@ -4933,7 +5439,7 @@ object PdfExportHelper {
             val metaBold = Paint().apply {
                 isAntiAlias = true
                 textSize = 9f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = darkTextColor
             }
             drawTextLeft(canvas, "شماره رسید: ${PersianFormatters.toPersianDigits(receipt.refundReceiptNumber)}", leftMargin + 14f, headerTop + 22f, metaBold)
@@ -4980,7 +5486,7 @@ object PdfExportHelper {
             val custValuePaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 9.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = darkTextColor
             }
 
@@ -4998,7 +5504,7 @@ object PdfExportHelper {
             val thPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 8.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = Color.rgb(255, 255, 255)
             }
             val thBgPaint = Paint().apply {
@@ -5036,7 +5542,7 @@ object PdfExportHelper {
             val tdBold = Paint().apply {
                 isAntiAlias = true
                 textSize = 8.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = darkTextColor
             }
             val rowLinePaint = Paint().apply {
@@ -5104,7 +5610,7 @@ object PdfExportHelper {
             val totalLabelPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 10f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = when {
                     isDebtOffsetReceipt -> Color.rgb(55, 48, 163)
                     isStoreCreditReceipt -> Color.rgb(146, 64, 14)
@@ -5114,7 +5620,7 @@ object PdfExportHelper {
             val totalValPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 13f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = bannerAccentColor
             }
             val bannerTitleText = when {
@@ -5132,7 +5638,7 @@ object PdfExportHelper {
             val breakLabelPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 9.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = darkTextColor
             }
             val breakdownHeaderText = when {
@@ -5291,7 +5797,7 @@ object PdfExportHelper {
             val signTextPaint = Paint().apply {
                 isAntiAlias = true
                 textSize = 9f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                typeface = BOLD_TYPEFACE
                 color = darkTextColor
             }
 
@@ -5313,64 +5819,46 @@ object PdfExportHelper {
 
             pdfDocument.finishPage(page)
 
+            if (isCancelled()) return null
             val safeCustomerName = receipt.customerName.replace(" ", "_").ifBlank { "مشتری" }
             val fileName = "رسید_عودت_وجه_${safeCustomerName}_${receipt.refundReceiptNumber}.pdf"
-            val cacheDir = File(context.cacheDir, "pdf_reports")
-            if (!cacheDir.exists()) cacheDir.mkdirs()
-            val pdfFile = File(cacheDir, fileName)
-            val fos = FileOutputStream(pdfFile)
-            pdfDocument.writeTo(fos)
-            fos.close()
-            pdfDocument.close()
-            pdfFile
+            writePdfDocumentAtomically(context, pdfDocument, fileName, isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "خطا در تولید فایل PDF رسید عودت: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
             null
+        } finally {
+            sellerLogoBitmap?.takeIf { !it.isRecycled }?.recycle()
+            pdfDocument.close()
         }
     }
 
-    /**
-     * اشتراک‌گذاری فایل PDF رسید رسمی عودت وجه
-     */
-    fun generateAndShareRefundReceiptPdf(
+    suspend fun buildRefundReceiptPdfFileAsync(
         context: Context,
-        receipt: RefundReceipt
-    ) {
-        val pdfFile = buildRefundReceiptPdfFile(context, receipt) ?: return
-        try {
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                pdfFile
-            )
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/pdf"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "رسید رسمی عودت وجه طلا - ${receipt.customerName}")
-                putExtra(
-                    Intent.EXTRA_TEXT,
-                    "رسید رسمی عودت وجه و مرجوعی طلا به نام ${receipt.customerName} به مبلغ ${PersianFormatters.formatCurrency(receipt.refundAmount)} تومان"
-                )
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(shareIntent, "ارسال رسید عودت وجه طلا (PDF)")
-            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(chooser)
-        } catch (e: Exception) {
-            e.printStackTrace()
-            Toast.makeText(context, "خطا در اشتراک‌گذاری فایل: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
-        }
+        receipt: RefundReceipt,
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        buildRefundReceiptPdfFile(context, receipt, isCancelled)
     }
 
-    /**
-     * چاپ مستقیم رسید رسمی عودت وجه با سیستم پرینت اندروید روی قطع استاندارد ISO B6
-     */
-    fun printRefundReceiptDirectly(
+    fun shareRefundReceiptPdfFile(
         context: Context,
-        receipt: RefundReceipt
+        receipt: RefundReceipt,
+        pdfFile: File
     ) {
-        val pdfFile = buildRefundReceiptPdfFile(context, receipt) ?: return
+        sharePdfFile(
+            context = context,
+            pdfFile = pdfFile,
+            subject = "رسید رسمی عودت وجه طلا - ${receipt.customerName}",
+            shareText = "رسید رسمی عودت وجه و مرجوعی طلا به نام ${receipt.customerName} به مبلغ ${PersianFormatters.formatCurrency(receipt.refundAmount)} تومان",
+            chooserTitle = "ارسال رسید عودت وجه طلا (PDF)"
+        )
+    }
+
+    fun printRefundReceiptPdfFile(
+        context: Context,
+        receipt: RefundReceipt,
+        pdfFile: File
+    ) {
         try {
             val printManager = context.getSystemService(Context.PRINT_SERVICE) as? android.print.PrintManager
             if (printManager != null) {
@@ -5382,7 +5870,7 @@ object PdfExportHelper {
                     .build()
 
                 val jobName = "رسید_عودت_${receipt.refundReceiptNumber}"
-                val adapter = PdfPrintDocumentAdapter(pdfFile, jobName)
+                val adapter = PdfPrintDocumentAdapter(pdfFile, jobName, pageCount = 1)
                 printManager.print(jobName, adapter, printAttributes)
             } else {
                 Toast.makeText(context, "سرویس چاپ روی این دستگاه در دسترس نیست", Toast.LENGTH_LONG).show()
@@ -5391,5 +5879,35 @@ object PdfExportHelper {
             e.printStackTrace()
             Toast.makeText(context, "خطا در ارسال به چاپگر: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    /**
+     * اشتراک‌گذاری فایل PDF رسید رسمی عودت وجه
+     */
+    fun generateAndShareRefundReceiptPdf(
+        context: Context,
+        receipt: RefundReceipt
+    ) {
+        val pdfFile = buildRefundReceiptPdfFile(context, receipt)
+        if (pdfFile == null) {
+            Toast.makeText(context, "خطا در تولید فایل PDF رسید عودت", Toast.LENGTH_LONG).show()
+            return
+        }
+        shareRefundReceiptPdfFile(context, receipt, pdfFile)
+    }
+
+    /**
+     * چاپ مستقیم رسید رسمی عودت وجه با سیستم پرینت اندروید روی قطع استاندارد ISO B6
+     */
+    fun printRefundReceiptDirectly(
+        context: Context,
+        receipt: RefundReceipt
+    ) {
+        val pdfFile = buildRefundReceiptPdfFile(context, receipt)
+        if (pdfFile == null) {
+            Toast.makeText(context, "خطا در تولید فایل PDF رسید عودت", Toast.LENGTH_LONG).show()
+            return
+        }
+        printRefundReceiptPdfFile(context, receipt, pdfFile)
     }
 }

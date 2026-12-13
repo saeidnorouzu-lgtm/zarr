@@ -213,6 +213,7 @@ fun StocktakingAuditDialog(
 
     // ورودی متن بارکدخوان فیزیکی / دستی
     var manualBarcodeInput by remember { mutableStateOf("") }
+    val auditExportController = com.example.data.util.rememberDocumentExportController()
     val manualFocusRequester = remember { FocusRequester() }
 
     // تب نمایش مغایرت‌ها (0: کسری‌ها، 1: شمرده‌شده‌ها، 2: مازاد/ناشناس، 3: کل اقلام)
@@ -1352,6 +1353,10 @@ fun StocktakingAuditDialog(
                 }
 
                 // نوار دکمه‌های پایانی و خروجی گزارش
+                com.example.data.util.DocumentExportProgressBanner(
+                    controller = auditExportController,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1361,47 +1366,64 @@ fun StocktakingAuditDialog(
                     // دکمه صدور PDF
                     Button(
                         onClick = {
-                            val nowShamsi = PersianFormatters.formatPersianDate(System.currentTimeMillis())
-                            val unitsMap = expectedItems.associate { it.id to scannedUnitsFor(it) }
-                            val missingSerialMap = expectedItems.associate { it.id to missingSerialsFor(it) }
-                            val excessDetailsMap = excessBarcodes.associateWith { code ->
-                                val cleanCode = normalizeBarcode(code)
-                                val existing = allInventory.firstOrNull { GoldBarcodeUtil.resolveMatchedActiveSerial(it, cleanCode) != null }
-                                    ?: allInventory.firstOrNull { GoldBarcodeUtil.matchesAnyBatchBarcode(it, cleanCode) }
-                                if (existing != null) {
-                                    val isSoldSerial = existing.status == GoldItemEntity.STATUS_SOLD ||
-                                        GoldBarcodeUtil.isSpecificSerialSold(existing, cleanCode)
-                                    val shownStatus = when {
-                                        isSoldSerial -> GoldItemEntity.STATUS_SOLD
-                                        !existing.isActive -> "غیرفعال (${existing.status})"
-                                        else -> existing.status
+                            val capturedLocation = selectedLocation
+                            val capturedExpected = expectedItems.toList()
+                            val capturedMatched = matchedItems.toList()
+                            val capturedMissing = missingItems.toList()
+                            val capturedExcess = excessBarcodes.toList()
+                            val capturedInventory = allInventory.toList()
+                            val unitsMap = capturedExpected.associate { it.id to scannedUnitsFor(it) }
+                            val missingSerialMap = capturedExpected.associate { it.id to missingSerialsFor(it) }
+                            auditExportController.launchFileExport(
+                                key = "stocktaking_audit_pdf",
+                                label = "در حال تولید صورت‌جلسه PDF انبارگردانی...",
+                                producer = { isCancelled ->
+                                    val nowShamsi = PersianFormatters.formatPersianDate(System.currentTimeMillis())
+                                    val excessDetailsMap = capturedExcess.associateWith { code ->
+                                        val cleanCode = normalizeBarcode(code)
+                                        val existing = capturedInventory.firstOrNull { GoldBarcodeUtil.resolveMatchedActiveSerial(it, cleanCode) != null }
+                                            ?: capturedInventory.firstOrNull { GoldBarcodeUtil.matchesAnyBatchBarcode(it, cleanCode) }
+                                        if (existing != null) {
+                                            val isSoldSerial = existing.status == GoldItemEntity.STATUS_SOLD ||
+                                                GoldBarcodeUtil.isSpecificSerialSold(existing, cleanCode)
+                                            val shownStatus = when {
+                                                isSoldSerial -> GoldItemEntity.STATUS_SOLD
+                                                !existing.isActive -> "غیرفعال (${existing.status})"
+                                                else -> existing.status
+                                            }
+                                            "«${existing.title}» — وضعیت: $shownStatus | موقعیت: ${existing.location}"
+                                        } else {
+                                            "بارکد در دیتابیس ثبت نیست (قطعه ناشناس)"
+                                        }
                                     }
-                                    "«${existing.title}» — وضعیت: $shownStatus | موقعیت: ${existing.location}"
-                                } else {
-                                    "بارکد در دیتابیس ثبت نیست (قطعه ناشناس)"
+                                    InventoryReportUtil.exportAuditReportToPdfAsync(
+                                        context = context,
+                                        targetLocation = capturedLocation,
+                                        expectedItems = capturedExpected,
+                                        scannedItems = capturedMatched,
+                                        missingItems = capturedMissing,
+                                        excessBarcodes = capturedExcess,
+                                        reportDateText = nowShamsi,
+                                        scannedUnitsByItemId = unitsMap,
+                                        missingSerialsByItemId = missingSerialMap,
+                                        excessDetailsByBarcode = excessDetailsMap,
+                                        isCancelled = isCancelled
+                                    )
+                                },
+                                onReady = { file ->
+                                    ShareUtil.shareFile(
+                                        context = context,
+                                        file = file,
+                                        mimeType = "application/pdf",
+                                        title = "اشتراک‌گذاری صورت‌جلسه انبارگردانی (PDF)"
+                                    )
+                                },
+                                onError = {
+                                    com.example.data.util.showExportToast(context, "خطا در تولید صورت‌جلسه PDF انبارگردانی", longDuration = true)
                                 }
-                            }
-                            val file = InventoryReportUtil.exportAuditReportToPdf(
-                                context = context,
-                                targetLocation = selectedLocation,
-                                expectedItems = expectedItems,
-                                scannedItems = matchedItems,
-                                missingItems = missingItems,
-                                excessBarcodes = excessBarcodes.toList(),
-                                reportDateText = nowShamsi,
-                                scannedUnitsByItemId = unitsMap,
-                                missingSerialsByItemId = missingSerialMap,
-                                excessDetailsByBarcode = excessDetailsMap
                             )
-                            if (file != null) {
-                                ShareUtil.shareFile(
-                                    context = context,
-                                    file = file,
-                                    mimeType = "application/pdf",
-                                    title = "اشتراک‌گذاری صورت‌جلسه انبارگردانی (PDF)"
-                                )
-                            }
                         },
+                        enabled = !auditExportController.isExporting,
                         colors = ButtonDefaults.buttonColors(containerColor = colors.cardElevated),
                         border = BorderStroke(1.dp, CrimsonRed.copy(alpha = 0.8f)),
                         shape = RoundedCornerShape(10.dp),
@@ -1415,47 +1437,65 @@ fun StocktakingAuditDialog(
                     // دکمه صدور اکسل CSV
                     Button(
                         onClick = {
-                            val nowShamsi = PersianFormatters.formatPersianDate(System.currentTimeMillis())
-                            val unitsMap = expectedItems.associate { it.id to scannedUnitsFor(it) }
-                            val missingSerialMap = expectedItems.associate { it.id to missingSerialsFor(it) }
-                            val excessDetailsMap = excessBarcodes.associateWith { code ->
-                                val cleanCode = normalizeBarcode(code)
-                                val existing = allInventory.firstOrNull { GoldBarcodeUtil.resolveMatchedActiveSerial(it, cleanCode) != null }
-                                    ?: allInventory.firstOrNull { GoldBarcodeUtil.matchesAnyBatchBarcode(it, cleanCode) }
-                                if (existing != null) {
-                                    val isSoldSerial = existing.status == GoldItemEntity.STATUS_SOLD ||
-                                        GoldBarcodeUtil.isSpecificSerialSold(existing, cleanCode)
-                                    val shownStatus = when {
-                                        isSoldSerial -> GoldItemEntity.STATUS_SOLD
-                                        !existing.isActive -> "غیرفعال (${existing.status})"
-                                        else -> existing.status
+                            val capturedLocation = selectedLocation
+                            val capturedExpected = expectedItems.toList()
+                            val capturedMatched = matchedItems.toList()
+                            val capturedMissing = missingItems.toList()
+                            val capturedExcess = excessBarcodes.toList()
+                            val capturedInventory = allInventory.toList()
+                            val unitsMap = capturedExpected.associate { it.id to scannedUnitsFor(it) }
+                            val missingSerialMap = capturedExpected.associate { it.id to missingSerialsFor(it) }
+                            auditExportController.launchFileExport(
+                                key = "stocktaking_audit_csv",
+                                label = "در حال تولید فایل اکسل مغایرت‌گیری...",
+                                useIoDispatcher = true,
+                                producer = { isCancelled ->
+                                    val nowShamsi = PersianFormatters.formatPersianDate(System.currentTimeMillis())
+                                    val excessDetailsMap = capturedExcess.associateWith { code ->
+                                        val cleanCode = normalizeBarcode(code)
+                                        val existing = capturedInventory.firstOrNull { GoldBarcodeUtil.resolveMatchedActiveSerial(it, cleanCode) != null }
+                                            ?: capturedInventory.firstOrNull { GoldBarcodeUtil.matchesAnyBatchBarcode(it, cleanCode) }
+                                        if (existing != null) {
+                                            val isSoldSerial = existing.status == GoldItemEntity.STATUS_SOLD ||
+                                                GoldBarcodeUtil.isSpecificSerialSold(existing, cleanCode)
+                                            val shownStatus = when {
+                                                isSoldSerial -> GoldItemEntity.STATUS_SOLD
+                                                !existing.isActive -> "غیرفعال (${existing.status})"
+                                                else -> existing.status
+                                            }
+                                            "«${existing.title}» — وضعیت: $shownStatus | موقعیت: ${existing.location}"
+                                        } else {
+                                            "بارکد در دیتابیس ثبت نیست (قطعه ناشناس)"
+                                        }
                                     }
-                                    "«${existing.title}» — وضعیت: $shownStatus | موقعیت: ${existing.location}"
-                                } else {
-                                    "بارکد در دیتابیس ثبت نیست (قطعه ناشناس)"
+                                    InventoryReportUtil.exportAuditReportToExcelCsvAsync(
+                                        context = context,
+                                        targetLocation = capturedLocation,
+                                        expectedItems = capturedExpected,
+                                        scannedItems = capturedMatched,
+                                        missingItems = capturedMissing,
+                                        excessBarcodes = capturedExcess,
+                                        reportDateText = nowShamsi,
+                                        scannedUnitsByItemId = unitsMap,
+                                        missingSerialsByItemId = missingSerialMap,
+                                        excessDetailsByBarcode = excessDetailsMap,
+                                        isCancelled = isCancelled
+                                    )
+                                },
+                                onReady = { file ->
+                                    ShareUtil.shareFile(
+                                        context = context,
+                                        file = file,
+                                        mimeType = "text/csv",
+                                        title = "اشتراک‌گذاری مغایرت‌گیری انبار (اکسل CSV)"
+                                    )
+                                },
+                                onError = {
+                                    com.example.data.util.showExportToast(context, "خطا در تولید فایل اکسل مغایرت‌گیری", longDuration = true)
                                 }
-                            }
-                            val file = InventoryReportUtil.exportAuditReportToExcelCsv(
-                                context = context,
-                                targetLocation = selectedLocation,
-                                expectedItems = expectedItems,
-                                scannedItems = matchedItems,
-                                missingItems = missingItems,
-                                excessBarcodes = excessBarcodes.toList(),
-                                reportDateText = nowShamsi,
-                                scannedUnitsByItemId = unitsMap,
-                                missingSerialsByItemId = missingSerialMap,
-                                excessDetailsByBarcode = excessDetailsMap
                             )
-                            if (file != null) {
-                                ShareUtil.shareFile(
-                                    context = context,
-                                    file = file,
-                                    mimeType = "text/csv",
-                                    title = "اشتراک‌گذاری مغایرت‌گیری انبار (اکسل CSV)"
-                                )
-                            }
                         },
+                        enabled = !auditExportController.isExporting,
                         colors = ButtonDefaults.buttonColors(containerColor = colors.cardElevated),
                         border = BorderStroke(1.dp, EmeraldGlow.copy(alpha = 0.8f)),
                         shape = RoundedCornerShape(10.dp),

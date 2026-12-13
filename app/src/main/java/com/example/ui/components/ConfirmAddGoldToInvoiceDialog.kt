@@ -54,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -835,16 +836,27 @@ fun ConfirmAddGoldToInvoiceDialog(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     val viewerContext = androidx.compose.ui.platform.LocalContext.current
-                                    val resolvedOriginalFile = remember(resolvedImageUri) {
-                                        com.example.data.util.ProductImageStorage.resolveOriginalFile(viewerContext, resolvedImageUri)
+                                    var resolvedOriginalModel by remember(resolvedImageUri) {
+                                        mutableStateOf(
+                                            com.example.data.util.ProductImageStorage.peekCachedDisplayModel(
+                                                resolvedImageUri,
+                                                preferThumbnail = false
+                                            )
+                                        )
                                     }
-                                    val fullImageModel = remember(resolvedOriginalFile) {
-                                        resolvedOriginalFile?.let { file ->
-                                            val key = "${file.absolutePath}_${file.length()}_${file.lastModified()}"
+                                    LaunchedEffect(resolvedImageUri) {
+                                        resolvedOriginalModel = com.example.data.util.ProductImageStorage
+                                            .resolveOriginalModelAsync(viewerContext, resolvedImageUri)
+                                    }
+                                    val fullImageModel = remember(resolvedOriginalModel) {
+                                        resolvedOriginalModel?.let { model ->
+                                            val key = model.cacheKey
                                             coil.request.ImageRequest.Builder(viewerContext)
-                                                .data(file)
+                                                .data(model.file)
                                                 .memoryCacheKey(key)
                                                 .diskCacheKey(key)
+                                                .size(1280, 1280)
+                                                .precision(coil.size.Precision.INEXACT)
                                                 .crossfade(true)
                                                 .build()
                                         }

@@ -325,81 +325,93 @@ object InventoryReportUtil {
     fun exportToExcelCsv(
         context: Context,
         items: List<GoldItemEntity>,
-        reportDateText: String
+        reportDateText: String,
+        isCancelled: () -> Boolean = { false }
     ): File? {
-        if (items.isEmpty()) return null
+        if (items.isEmpty() || isCancelled()) return null
         return try {
             val reportsDir = File(context.cacheDir, "reports").apply { if (!exists()) mkdirs() }
             val file = File(reportsDir, "inventory_report_${System.currentTimeMillis()}.csv")
 
-            FileOutputStream(file).use { fos ->
-                // درج BOM برای نمایش صحیح زبان فارسی در Excel
-                fos.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
-                OutputStreamWriter(fos, StandardCharsets.UTF_8).use { writer ->
-                    // سربرگ فایل
-                    writer.write("گزارش موجودی انبار طلا و شمش - سامانه زرنگر\n")
-                    writer.write("تاریخ گزارش: $reportDateText\n")
-                    writer.write("تعداد اقلام گزارش: ${items.size}\n\n")
+            AtomicExportFileWriter.writeAtomically(file, isCancelled) { tmp ->
+                FileOutputStream(tmp).use { fos ->
+                    // درج BOM برای نمایش صحیح زبان فارسی در Excel
+                    fos.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
+                    OutputStreamWriter(fos, StandardCharsets.UTF_8).buffered().use { writer ->
+                        // سربرگ فایل
+                        writer.write("گزارش موجودی انبار طلا و شمش - سامانه زرنگر\n")
+                        writer.write("تاریخ گزارش: $reportDateText\n")
+                        writer.write("تعداد اقلام گزارش: ${items.size}\n\n")
 
-                    // ستون‌های جدول
-                    writer.write("ردیف,کد بارکد,عنوان و مدل قطعه,موقعیت فیزیکی,دسته‌بندی,نوع طلا,عیار,وزن ناخالص (گرم),کسر سنگ (گرم),وزن خالص (گرم),تعداد,اجرت (٪),سود فروشنده (٪),متعلقات (تومان),وضعیت,وضعیت فعالیت,تاریخ ثبت\n")
+                        // ستون‌های جدول
+                        writer.write("ردیف,کد بارکد,عنوان و مدل قطعه,موقعیت فیزیکی,دسته‌بندی,نوع طلا,عیار,وزن ناخالص (گرم),کسر سنگ (گرم),وزن خالص (گرم),تعداد,اجرت (٪),سود فروشنده (٪),متعلقات (تومان),وضعیت,وضعیت فعالیت,تاریخ ثبت\n")
 
-                    var totalGrossWeight = 0.0
-                    var totalStoneWeight = 0.0
-                    var totalNetWeight = 0.0
-                    var totalQuantity = 0
+                        var totalGrossWeight = 0.0
+                        var totalStoneWeight = 0.0
+                        var totalNetWeight = 0.0
+                        var totalQuantity = 0
 
-                    items.forEachIndexed { index, item ->
-                        val isBankCoin = InventoryStockChecker.isStandardBankCoin(item)
-                        val unitQty = InventoryStockChecker.resolveInventoryUnitCount(item)
-                        val effectiveGross = if (isBankCoin) 0.0 else item.weight
-                        val effectiveStone = if (isBankCoin) 0.0 else item.stoneWeight
-                        val effectiveNet = InventoryStockChecker.resolveEffectiveNetWeight(item)
-                        totalGrossWeight += effectiveGross
-                        totalStoneWeight += effectiveStone
-                        totalNetWeight += effectiveNet
-                        totalQuantity += unitQty
+                        items.forEachIndexed { index, item ->
+                            if ((index and 63) == 0 && isCancelled()) return@writeAtomically
+                            val isBankCoin = InventoryStockChecker.isStandardBankCoin(item)
+                            val unitQty = InventoryStockChecker.resolveInventoryUnitCount(item)
+                            val effectiveGross = if (isBankCoin) 0.0 else item.weight
+                            val effectiveStone = if (isBankCoin) 0.0 else item.stoneWeight
+                            val effectiveNet = InventoryStockChecker.resolveEffectiveNetWeight(item)
+                            totalGrossWeight += effectiveGross
+                            totalStoneWeight += effectiveStone
+                            totalNetWeight += effectiveNet
+                            totalQuantity += unitQty
 
-                        val safeTitle = item.title.replace(",", " - ").replace("\"", "")
-                        val safeLocation = item.location.replace(",", " - ")
-                        val safeCategory = item.goldType.replace(",", " - ")
-                        val safeAccessories = item.accessories.replace(",", " - ")
-                        val dateCreated = PersianFormatters.formatPersianDate(item.createdAt)
-                        val caratCell = if (isBankCoin) "عددی (بانکی)" else item.carat.toString()
-                        val activeCell = if (item.isActive) "فعال" else "غیرفعال"
+                            val safeTitle = item.title.replace(",", " - ").replace("\"", "")
+                            val safeLocation = item.location.replace(",", " - ")
+                            val safeCategory = item.goldType.replace(",", " - ")
+                            val safeAccessories = item.accessories.replace(",", " - ")
+                            val dateCreated = PersianFormatters.formatPersianDate(item.createdAt)
+                            val caratCell = if (isBankCoin) "عددی (بانکی)" else item.carat.toString()
+                            val activeCell = if (item.isActive) "فعال" else "غیرفعال"
 
-                        writer.write(
-                            "${index + 1}," +
-                            "\"${item.barcode}\"," +
-                            "\"$safeTitle\"," +
-                            "\"$safeLocation\"," +
-                            "\"$safeCategory\"," +
-                            "\"${item.goldType}\"," +
-                            "\"$caratCell\"," +
-                            "$effectiveGross," +
-                            "$effectiveStone," +
-                            "$effectiveNet," +
-                            "$unitQty," +
-                            "${item.wagePercent}," +
-                            "${item.profitPercent}," +
-                            "\"$safeAccessories\"," +
-                            "\"${item.status}\"," +
-                            "\"$activeCell\"," +
-                            "\"$dateCreated\"\n"
-                        )
+                            writer.write(
+                                "${index + 1}," +
+                                "\"${item.barcode}\"," +
+                                "\"$safeTitle\"," +
+                                "\"$safeLocation\"," +
+                                "\"$safeCategory\"," +
+                                "\"${item.goldType}\"," +
+                                "\"$caratCell\"," +
+                                "$effectiveGross," +
+                                "$effectiveStone," +
+                                "$effectiveNet," +
+                                "$unitQty," +
+                                "${item.wagePercent}," +
+                                "${item.profitPercent}," +
+                                "\"$safeAccessories\"," +
+                                "\"${item.status}\"," +
+                                "\"$activeCell\"," +
+                                "\"$dateCreated\"\n"
+                            )
+                        }
+
+                        // سطر مجموع و خلاصه
+                        writer.write("\n")
+                        writer.write("مجموع کل,,,,,,,${PersianFormatters.formatWeight(totalGrossWeight)},${PersianFormatters.formatWeight(totalStoneWeight)},${PersianFormatters.formatWeight(totalNetWeight)},$totalQuantity,,,,,,\n")
+                        writer.flush()
                     }
-
-                    // سطر مجموع و خلاصه
-                    writer.write("\n")
-                    writer.write("مجموع کل,,,,,,,${PersianFormatters.formatWeight(totalGrossWeight)},${PersianFormatters.formatWeight(totalStoneWeight)},${PersianFormatters.formatWeight(totalNetWeight)},$totalQuantity,,,,,,\n")
-                    writer.flush()
                 }
             }
-            file
         } catch (e: Exception) {
             e.printStackTrace()
             null
         }
+    }
+
+    suspend fun exportToExcelCsvAsync(
+        context: Context,
+        items: List<GoldItemEntity>,
+        reportDateText: String,
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.IO) {
+        exportToExcelCsv(context, items, reportDateText, isCancelled)
     }
 
     /**
@@ -409,14 +421,14 @@ object InventoryReportUtil {
         context: Context,
         items: List<GoldItemEntity>,
         reportDateText: String,
-        storeName: String = "سامانه مدیریت طلا و جواهر زرنگر"
+        storeName: String = "سامانه مدیریت طلا و جواهر زرنگر",
+        isCancelled: () -> Boolean = { false }
     ): File? {
-        if (items.isEmpty()) return null
+        if (items.isEmpty() || isCancelled()) return null
+        val pdfDocument = PdfDocument()
         return try {
             val reportsDir = File(context.cacheDir, "reports").apply { if (!exists()) mkdirs() }
             val file = File(reportsDir, "inventory_report_${System.currentTimeMillis()}.pdf")
-
-            val pdfDocument = PdfDocument()
 
             // ابعاد استاندارد برگه A4 (عرض: 595، ارتفاع: 842 پیکسل/پوینت)
             val pageWidth = 595
@@ -461,6 +473,7 @@ object InventoryReportUtil {
             }
 
             for (pageNumber in 1..totalPages) {
+                if (isCancelled()) return null
                 val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
                 val page = pdfDocument.startPage(pageInfo)
                 val canvas: Canvas = page.canvas
@@ -558,15 +571,29 @@ object InventoryReportUtil {
                 pdfDocument.finishPage(page)
             }
 
-            FileOutputStream(file).use { out ->
-                pdfDocument.writeTo(out)
+            if (isCancelled()) return null
+            AtomicExportFileWriter.writeAtomically(file, isCancelled) { tmp ->
+                FileOutputStream(tmp).use { out ->
+                    pdfDocument.writeTo(out)
+                    out.flush()
+                }
             }
-            pdfDocument.close()
-            file
         } catch (e: Exception) {
             e.printStackTrace()
             null
+        } finally {
+            pdfDocument.close()
         }
+    }
+
+    suspend fun exportToPdfAsync(
+        context: Context,
+        items: List<GoldItemEntity>,
+        reportDateText: String,
+        storeName: String = "سامانه مدیریت طلا و جواهر زرنگر",
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        exportToPdf(context, items, reportDateText, storeName, isCancelled)
     }
 
     private fun resolveAuditUnitCount(item: GoldItemEntity): Int =
@@ -585,8 +612,10 @@ object InventoryReportUtil {
         reportDateText: String,
         scannedUnitsByItemId: Map<Long, Int> = emptyMap(),
         missingSerialsByItemId: Map<Long, List<String>> = emptyMap(),
-        excessDetailsByBarcode: Map<String, String> = emptyMap()
+        excessDetailsByBarcode: Map<String, String> = emptyMap(),
+        isCancelled: () -> Boolean = { false }
     ): File? {
+        if (isCancelled()) return null
         return try {
             val reportsDir = File(context.cacheDir, "reports").apply { if (!exists()) mkdirs() }
             val file = File(reportsDir, "stocktaking_audit_${System.currentTimeMillis()}.csv")
@@ -610,9 +639,10 @@ object InventoryReportUtil {
             val missingUnits = (expectedUnits - scannedUnits).coerceAtLeast(0)
             val missingWeight = (expectedWeight - scannedWeight).coerceAtLeast(0.0)
 
-            FileOutputStream(file).use { fos ->
-                fos.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
-                OutputStreamWriter(fos, StandardCharsets.UTF_8).use { writer ->
+            AtomicExportFileWriter.writeAtomically(file, isCancelled) { tmp ->
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
+                    OutputStreamWriter(fos, StandardCharsets.UTF_8).buffered().use { writer ->
                     writer.write("صورت‌جلسه و گزارش مغایرت‌گیری انبارگردانی طلا و جواهر - سامانه زرنگر\n")
                     writer.write("موقعیت مورد بررسی: $targetLocation\n")
                     writer.write("تاریخ و ساعت انبارگردانی: $reportDateText\n\n")
@@ -673,11 +703,31 @@ object InventoryReportUtil {
                     writer.flush()
                 }
             }
-            file
+            }
         } catch (e: Exception) {
             e.printStackTrace()
             null
         }
+    }
+
+    suspend fun exportAuditReportToExcelCsvAsync(
+        context: Context,
+        targetLocation: String,
+        expectedItems: List<GoldItemEntity>,
+        scannedItems: List<GoldItemEntity>,
+        missingItems: List<GoldItemEntity>,
+        excessBarcodes: List<String>,
+        reportDateText: String,
+        scannedUnitsByItemId: Map<Long, Int> = emptyMap(),
+        missingSerialsByItemId: Map<Long, List<String>> = emptyMap(),
+        excessDetailsByBarcode: Map<String, String> = emptyMap(),
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.IO) {
+        exportAuditReportToExcelCsv(
+            context, targetLocation, expectedItems, scannedItems, missingItems,
+            excessBarcodes, reportDateText, scannedUnitsByItemId, missingSerialsByItemId,
+            excessDetailsByBarcode, isCancelled
+        )
     }
 
     /**
@@ -694,13 +744,14 @@ object InventoryReportUtil {
         storeName: String = "سامانه مدیریت طلا و جواهر زرنگر",
         scannedUnitsByItemId: Map<Long, Int> = emptyMap(),
         missingSerialsByItemId: Map<Long, List<String>> = emptyMap(),
-        excessDetailsByBarcode: Map<String, String> = emptyMap()
+        excessDetailsByBarcode: Map<String, String> = emptyMap(),
+        isCancelled: () -> Boolean = { false }
     ): File? {
+        if (isCancelled()) return null
+        val pdfDocument = PdfDocument()
         return try {
             val reportsDir = File(context.cacheDir, "reports").apply { if (!exists()) mkdirs() }
             val file = File(reportsDir, "stocktaking_audit_${System.currentTimeMillis()}.pdf")
-
-            val pdfDocument = PdfDocument()
             val pageWidth = 595
             val pageHeight = 842
 
@@ -953,14 +1004,39 @@ object InventoryReportUtil {
 
             pdfDocument.finishPage(page)
 
-            FileOutputStream(file).use { out ->
-                pdfDocument.writeTo(out)
+            if (isCancelled()) return null
+            AtomicExportFileWriter.writeAtomically(file, isCancelled) { tmp ->
+                FileOutputStream(tmp).use { out ->
+                    pdfDocument.writeTo(out)
+                    out.flush()
+                }
             }
-            pdfDocument.close()
-            file
         } catch (e: Exception) {
             e.printStackTrace()
             null
+        } finally {
+            pdfDocument.close()
         }
+    }
+
+    suspend fun exportAuditReportToPdfAsync(
+        context: Context,
+        targetLocation: String,
+        expectedItems: List<GoldItemEntity>,
+        scannedItems: List<GoldItemEntity>,
+        missingItems: List<GoldItemEntity>,
+        excessBarcodes: List<String>,
+        reportDateText: String,
+        storeName: String = "سامانه مدیریت طلا و جواهر زرنگر",
+        scannedUnitsByItemId: Map<Long, Int> = emptyMap(),
+        missingSerialsByItemId: Map<Long, List<String>> = emptyMap(),
+        excessDetailsByBarcode: Map<String, String> = emptyMap(),
+        isCancelled: () -> Boolean = { false }
+    ): File? = withContext(Dispatchers.Default) {
+        exportAuditReportToPdf(
+            context, targetLocation, expectedItems, scannedItems, missingItems,
+            excessBarcodes, reportDateText, storeName, scannedUnitsByItemId,
+            missingSerialsByItemId, excessDetailsByBarcode, isCancelled
+        )
     }
 }

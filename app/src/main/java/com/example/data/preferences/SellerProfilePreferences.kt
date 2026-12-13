@@ -405,13 +405,17 @@ object SellerProfilePreferences {
             val bitmap = BitmapFactory.decodeStream(inputStream)
             inputStream.close()
             if (bitmap != null) {
-                val destFile = File(context.filesDir, LOGO_FILE_NAME)
-                val outStream = FileOutputStream(destFile)
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, outStream)
-                outStream.flush()
-                outStream.close()
-                getPrefs(context).edit().putString(KEY_LOGO_PATH, destFile.absolutePath).apply()
-                destFile.absolutePath
+                try {
+                    val destFile = File(context.filesDir, LOGO_FILE_NAME)
+                    FileOutputStream(destFile).use { outStream ->
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, outStream)
+                        outStream.flush()
+                    }
+                    getPrefs(context).edit().putString(KEY_LOGO_PATH, destFile.absolutePath).apply()
+                    destFile.absolutePath
+                } finally {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
             } else {
                 null
             }
@@ -431,17 +435,53 @@ object SellerProfilePreferences {
         } catch (_: Exception) {}
     }
 
-    fun getLogoBitmap(context: Context): Bitmap? {
+    suspend fun resolveLogoFileAsync(context: Context): Pair<File, Long>? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val file = File(context.filesDir, LOGO_FILE_NAME)
+                val target = when {
+                    file.exists() && file.isFile && file.length() > 0L -> file
+                    else -> {
+                        val path = getPrefs(context).getString(KEY_LOGO_PATH, null)
+                        if (!path.isNullOrBlank()) File(path).takeIf { it.exists() && it.isFile && it.length() > 0L } else null
+                    }
+                } ?: return@withContext null
+                target to target.lastModified()
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+    fun getLogoBitmap(context: Context, maxSidePx: Int = 512): Bitmap? {
         return try {
             val file = File(context.filesDir, LOGO_FILE_NAME)
-            if (file.exists()) {
-                BitmapFactory.decodeFile(file.absolutePath)
-            } else {
-                val path = getPrefs(context).getString(KEY_LOGO_PATH, null)
-                if (!path.isNullOrBlank() && File(path).exists()) {
-                    BitmapFactory.decodeFile(path)
-                } else null
+            val targetPath = when {
+                file.exists() && file.isFile && file.length() > 0L -> file.absolutePath
+                else -> {
+                    val path = getPrefs(context).getString(KEY_LOGO_PATH, null)
+                    if (!path.isNullOrBlank() && File(path).let { it.exists() && it.isFile && it.length() > 0L }) {
+                        path
+                    } else null
+                }
+            } ?: return null
+
+            if (maxSidePx <= 0) {
+                return BitmapFactory.decodeFile(targetPath)
             }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(targetPath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sampleSize = 1
+            while ((bounds.outWidth / (sampleSize * 2)) >= maxSidePx &&
+                (bounds.outHeight / (sampleSize * 2)) >= maxSidePx
+            ) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+            }
+            BitmapFactory.decodeFile(targetPath, decodeOpts)
         } catch (_: Exception) {
             null
         }
@@ -471,13 +511,17 @@ object SellerProfilePreferences {
             val bytes = android.util.Base64.decode(base64Str, android.util.Base64.DEFAULT)
             if (bytes.isEmpty()) return null
             val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-            val destFile = File(context.filesDir, LOGO_FILE_NAME)
-            FileOutputStream(destFile).use { outStream ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, outStream)
-                outStream.flush()
+            try {
+                val destFile = File(context.filesDir, LOGO_FILE_NAME)
+                FileOutputStream(destFile).use { outStream ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, outStream)
+                    outStream.flush()
+                }
+                getPrefs(context).edit().putString(KEY_LOGO_PATH, destFile.absolutePath).apply()
+                destFile.absolutePath
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
-            getPrefs(context).edit().putString(KEY_LOGO_PATH, destFile.absolutePath).apply()
-            destFile.absolutePath
         } catch (_: Exception) {
             null
         }

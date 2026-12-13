@@ -42,6 +42,7 @@ fun RefundReceiptViewDialog(
     val context = LocalContext.current
 
     val shareContent = rememberRefundReceiptShareText(receipt)
+    val exportController = com.example.data.util.rememberDocumentExportController()
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -324,14 +325,28 @@ fun RefundReceiptViewDialog(
                         .padding(top = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    com.example.data.util.DocumentExportProgressBanner(controller = exportController)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
                             onClick = {
-                                PdfExportHelper.printRefundReceiptDirectly(context, receipt)
+                                exportController.launchFileExport(
+                                    key = "refund_receipt_print_${receipt.refundReceiptNumber}",
+                                    label = "در حال آماده‌سازی چاپ رسید عودت...",
+                                    producer = { isCancelled ->
+                                        PdfExportHelper.buildRefundReceiptPdfFileAsync(context, receipt, isCancelled)
+                                    },
+                                    onReady = { pdfFile ->
+                                        PdfExportHelper.printRefundReceiptPdfFile(context, receipt, pdfFile)
+                                    },
+                                    onError = {
+                                        com.example.data.util.showExportToast(context, "خطا در تولید فایل PDF رسید عودت", longDuration = true)
+                                    }
+                                )
                             },
+                            enabled = !exportController.isExporting,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -354,8 +369,21 @@ fun RefundReceiptViewDialog(
 
                         Button(
                             onClick = {
-                                PdfExportHelper.generateAndShareRefundReceiptPdf(context, receipt)
+                                exportController.launchFileExport(
+                                    key = "refund_receipt_share_${receipt.refundReceiptNumber}",
+                                    label = "در حال تولید PDF رسید عودت...",
+                                    producer = { isCancelled ->
+                                        PdfExportHelper.buildRefundReceiptPdfFileAsync(context, receipt, isCancelled)
+                                    },
+                                    onReady = { pdfFile ->
+                                        PdfExportHelper.shareRefundReceiptPdfFile(context, receipt, pdfFile)
+                                    },
+                                    onError = {
+                                        com.example.data.util.showExportToast(context, "خطا در تولید فایل PDF رسید عودت", longDuration = true)
+                                    }
+                                )
                             },
+                            enabled = !exportController.isExporting,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(

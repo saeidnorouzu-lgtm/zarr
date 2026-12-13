@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -52,14 +53,15 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.data.util.ProductImageStorage
 import com.example.ui.theme.GoldPrimary
-import java.io.File
 
 /**
- * نمایشگر استاندارد تصویر بندانگشتی (Thumbnail ۱۹۲px) با استفاده از Resolver مرکزی و Coil.
- * - برای تصاویر قدیمی فاقد Thumbnail، فایل بندانگشتی را به‌صورت خودکار خارج از Main Thread تولید و جایگزین می‌کند.
- * - کلید کش Coil را بر اساس مسیر و تاریخ/اندازه فایل تنظیم می‌کند تا پس از تغییر عکس، تصویر جدید فوراً نمایش داده شود.
+ * نمایشگر استاندارد تصویر بندانگشتی (Thumbnail ۱۹۲px) با استفاده از Resolver مرکزی و Coil (PERF-11):
+ * - هیچ عملیات دیسک (`exists`, `length`, `lastModified`, `canonicalPath`) روی Main Thread انجام نمی‌شود.
+ * - برای تصاویر قدیمی فاقد Thumbnail، تولید تنبل هم‌گراشده (Coalesced) روی Dispatchers.IO انجام می‌شود.
+ * - اندازه دکود تصویر در Coil برای بندانگشتی‌ها محدود می‌ماند و با تغییر آیتم در اسکرول سریع لغو می‌شود.
  */
 @Composable
 fun ProductThumbnailImage(
@@ -71,44 +73,54 @@ fun ProductThumbnailImage(
     onClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
-    var resolvedFile by remember(imageRef, preferThumbnail) {
-        mutableStateOf<File?>(ProductImageStorage.resolveDisplayModel(context, imageRef, preferThumbnail))
+    var resolvedModel by remember(imageRef, preferThumbnail) {
+        mutableStateOf(ProductImageStorage.peekCachedDisplayModel(imageRef, preferThumbnail))
     }
 
-    // در صورت نبود Thumbnail برای تصاویر قدیمی یا پس از بازیابی، تولید تنبل آن روی Dispatchers.IO
     LaunchedEffect(imageRef, preferThumbnail) {
-        if (preferThumbnail && imageRef.isNotBlank()) {
-            val existingThumb = ProductImageStorage.resolveThumbnailFile(context, imageRef)
-            if (existingThumb != null) {
-                resolvedFile = existingThumb
-            } else {
-                val generated = ProductImageStorage.ensureThumbnailExistsAsync(context, imageRef)
-                if (generated != null) {
-                    resolvedFile = generated
-                } else {
-                    resolvedFile = ProductImageStorage.resolveOriginalFile(context, imageRef)
-                }
-            }
-        } else {
-            resolvedFile = ProductImageStorage.resolveOriginalFile(context, imageRef)
+        if (imageRef.isBlank()) {
+            resolvedModel = null
+            return@LaunchedEffect
         }
-    }
-
-    val modelFile = resolvedFile ?: return
-    val cacheKey = "${modelFile.absolutePath}_${modelFile.length()}_${modelFile.lastModified()}"
-    val request = remember(cacheKey) {
-        ImageRequest.Builder(context)
-            .data(modelFile)
-            .memoryCacheKey(cacheKey)
-            .diskCacheKey(cacheKey)
-            .crossfade(true)
-            .build()
+        val fresh = ProductImageStorage.resolveOrGenerateDisplayModelAsync(
+            context = context,
+            rawRef = imageRef,
+            preferThumbnail = preferThumbnail
+        )
+        if (fresh != resolvedModel) {
+            resolvedModel = fresh
+        }
     }
 
     val clickableModifier = if (onClick != null) {
         modifier.clickable(onClick = onClick)
     } else {
         modifier
+    }
+
+    val model = resolvedModel
+    if (model == null) {
+        Box(modifier = clickableModifier)
+        return
+    }
+
+    val cacheKey = model.cacheKey
+    val request = remember(cacheKey, preferThumbnail) {
+        ImageRequest.Builder(context)
+            .data(model.file)
+            .memoryCacheKey(cacheKey)
+            .diskCacheKey(cacheKey)
+            .apply {
+                if (preferThumbnail) {
+                    size(256, 256)
+                    precision(Precision.INEXACT)
+                } else {
+                    size(1024, 1024)
+                    precision(Precision.INEXACT)
+                }
+            }
+            .crossfade(true)
+            .build()
     }
 
     AsyncImage(
@@ -122,6 +134,7 @@ fun ProductThumbnailImage(
 /**
  * نمایشگر تمام‌صفحه تصویر اصلی کالا (۱۰۲۴px WebP) با قابلیت بزرگ‌نمایی (Pinch-to-Zoom)،
  * دو بار ضربه برای زوم، جابه‌جایی روان تصویر (Pan) و دکمه بازگشت/بستن.
+ * تمامی عملیات خواندن فایل و متادیتا خارج از Main Thread (روی Dispatchers.IO) انجام می‌شود.
  */
 @Composable
 fun ProductImageViewerDialog(
@@ -131,8 +144,23 @@ fun ProductImageViewerDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val originalFile = remember(imageRef) {
-        ProductImageStorage.resolveOriginalFile(context, imageRef)
+    var resolvedOriginal by remember(imageRef) {
+        mutableStateOf(ProductImageStorage.peekCachedDisplayModel(imageRef, preferThumbnail = false))
+    }
+    var isResolving by remember(imageRef) {
+        mutableStateOf(resolvedOriginal == null && imageRef.isNotBlank())
+    }
+
+    LaunchedEffect(imageRef) {
+        if (imageRef.isBlank()) {
+            resolvedOriginal = null
+            isResolving = false
+            return@LaunchedEffect
+        }
+        isResolving = resolvedOriginal == null
+        val fresh = ProductImageStorage.resolveOriginalModelAsync(context, imageRef)
+        resolvedOriginal = fresh
+        isResolving = false
     }
 
     var scale by remember { mutableFloatStateOf(1f) }
@@ -198,13 +226,16 @@ fun ProductImageViewerDialog(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                if (originalFile != null) {
-                    val cacheKey = "${originalFile.absolutePath}_${originalFile.length()}_${originalFile.lastModified()}"
+                val originalModel = resolvedOriginal
+                if (originalModel != null) {
+                    val cacheKey = originalModel.cacheKey
                     val request = remember(cacheKey) {
                         ImageRequest.Builder(context)
-                            .data(originalFile)
+                            .data(originalModel.file)
                             .memoryCacheKey(cacheKey)
                             .diskCacheKey(cacheKey)
+                            .size(1280, 1280)
+                            .precision(Precision.INEXACT)
                             .crossfade(true)
                             .build()
                     }
@@ -223,6 +254,8 @@ fun ProductImageViewerDialog(
                             )
                             .testTag("product_image_viewer_image")
                     )
+                } else if (isResolving) {
+                    CircularProgressIndicator(color = GoldPrimary)
                 } else {
                     Text(
                         text = "فایل تصویر اصلی این کالا در حافظه دستگاه موجود نیست.",

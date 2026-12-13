@@ -1181,6 +1181,10 @@ fun GoldBalanceAndProfitModalDialog(
     val filteredManualAbshodehItems = if (hasSnapshotForCurrentTimeframe) computedSnapshot?.filteredManualAbshodehItems ?: emptyList() else emptyList()
     val calc = if (hasSnapshotForCurrentTimeframe) computedSnapshot?.calc else null
     val weightFmt = remember { DecimalFormat("#,##0.000") }
+    val exportController = com.example.data.util.rememberDocumentExportController()
+    val latestSnapshotValidState = rememberUpdatedState(isSnapshotValidForCurrentRequest)
+    val latestPublishedSeqState = rememberUpdatedState(publishedRequestSeq)
+    val latestPublishedCoreKeyState = rememberUpdatedState(publishedCoreKey)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1322,20 +1326,45 @@ fun GoldBalanceAndProfitModalDialog(
                             // Export PDF Button
                             Button(
                                 onClick = {
-                                    if (!isSnapshotValidForCurrentRequest) return@Button
+                                    if (!isSnapshotValidForCurrentRequest || exportController.isExporting) return@Button
                                     val readyCalc = calc ?: return@Button
                                     if (filteredInvoices.isEmpty() && filteredMeltBatches.isEmpty() && filteredManualAbshodehItems.isEmpty()) {
                                         Toast.makeText(context, "داده یا فاکتوری برای گزارش وجود ندارد", Toast.LENGTH_SHORT).show()
                                     } else {
-                                        PdfExportHelper.generateAndShareGoldBalancePdf(
-                                            context = context,
-                                            salesInvoices = filteredInvoices,
-                                            calc = readyCalc,
-                                            reportTitle = periodTitle
+                                        val capturedSeq = publishedRequestSeq
+                                        val capturedCoreKey = publishedCoreKey
+                                        val capturedInvoices = filteredInvoices.toList()
+                                        val capturedTitle = periodTitle
+                                        exportController.launchFileExport(
+                                            key = "gold_balance_pdf",
+                                            label = "در حال تولید PDF ترازنامه...",
+                                            snapshotValidator = {
+                                                latestSnapshotValidState.value &&
+                                                    latestPublishedSeqState.value == capturedSeq &&
+                                                    latestPublishedCoreKeyState.value == capturedCoreKey
+                                            },
+                                            producer = { isCancelled ->
+                                                PdfExportHelper.buildGoldBalancePdfFileAsync(
+                                                    context = context,
+                                                    salesInvoices = capturedInvoices,
+                                                    calc = readyCalc,
+                                                    reportTitle = capturedTitle,
+                                                    isCancelled = isCancelled
+                                                )
+                                            },
+                                            onReady = { pdfFile ->
+                                                PdfExportHelper.shareGoldBalancePdfFile(context, readyCalc, pdfFile)
+                                            },
+                                            onError = {
+                                                Toast.makeText(context, "خطا در صدور PDF ترازنامه", Toast.LENGTH_LONG).show()
+                                            },
+                                            onStaleSnapshot = {
+                                                Toast.makeText(context, "بازه زمانی یا نرخ طلا تغییر کرد؛ لطفاً پس از به‌روزرسانی دوباره خروجی بگیرید", Toast.LENGTH_SHORT).show()
+                                            }
                                         )
                                     }
                                 },
-                                enabled = isSnapshotValidForCurrentRequest,
+                                enabled = isSnapshotValidForCurrentRequest && !exportController.isExporting,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(42.dp),
@@ -1357,20 +1386,46 @@ fun GoldBalanceAndProfitModalDialog(
                             // Export Excel Button
                             Button(
                                 onClick = {
-                                    if (!isSnapshotValidForCurrentRequest) return@Button
+                                    if (!isSnapshotValidForCurrentRequest || exportController.isExporting) return@Button
                                     val readyCalc = calc ?: return@Button
                                     if (filteredInvoices.isEmpty() && filteredMeltBatches.isEmpty() && filteredManualAbshodehItems.isEmpty()) {
                                         Toast.makeText(context, "داده یا فاکتوری برای خروجی اکسل وجود ندارد", Toast.LENGTH_SHORT).show()
                                     } else {
-                                        PdfExportHelper.generateAndShareGoldBalanceExcel(
-                                            context = context,
-                                            salesInvoices = filteredInvoices,
-                                            calc = readyCalc,
-                                            reportTitle = periodTitle
+                                        val capturedSeq = publishedRequestSeq
+                                        val capturedCoreKey = publishedCoreKey
+                                        val capturedInvoices = filteredInvoices.toList()
+                                        val capturedTitle = periodTitle
+                                        exportController.launchFileExport(
+                                            key = "gold_balance_excel",
+                                            label = "در حال تولید Excel ترازنامه...",
+                                            useIoDispatcher = true,
+                                            snapshotValidator = {
+                                                latestSnapshotValidState.value &&
+                                                    latestPublishedSeqState.value == capturedSeq &&
+                                                    latestPublishedCoreKeyState.value == capturedCoreKey
+                                            },
+                                            producer = { isCancelled ->
+                                                PdfExportHelper.buildGoldBalanceExcelFileAsync(
+                                                    context = context,
+                                                    salesInvoices = capturedInvoices,
+                                                    calc = readyCalc,
+                                                    reportTitle = capturedTitle,
+                                                    isCancelled = isCancelled
+                                                )
+                                            },
+                                            onReady = { csvFile ->
+                                                PdfExportHelper.shareGoldBalanceExcelFile(context, csvFile)
+                                            },
+                                            onError = {
+                                                Toast.makeText(context, "خطا در صدور اکسل ترازنامه", Toast.LENGTH_LONG).show()
+                                            },
+                                            onStaleSnapshot = {
+                                                Toast.makeText(context, "بازه زمانی یا نرخ طلا تغییر کرد؛ لطفاً پس از به‌روزرسانی دوباره خروجی بگیرید", Toast.LENGTH_SHORT).show()
+                                            }
                                         )
                                     }
                                 },
-                                enabled = isSnapshotValidForCurrentRequest,
+                                enabled = isSnapshotValidForCurrentRequest && !exportController.isExporting,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(42.dp),
@@ -1388,6 +1443,11 @@ fun GoldBalanceAndProfitModalDialog(
                                     Text("Excel ترازنامه", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
+                        }
+
+                        if (exportController.isExporting) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            com.example.data.util.DocumentExportProgressBanner(controller = exportController)
                         }
 
                         if (isComputing && calc != null) {

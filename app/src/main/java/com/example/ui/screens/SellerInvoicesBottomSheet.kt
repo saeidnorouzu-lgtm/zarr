@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -103,6 +104,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.delay
@@ -260,6 +262,7 @@ fun SellerInvoicesBottomSheet(
         onDispose { paginationController.cancelAll() }
     }
     val paginationState by paginationController.state.collectAsState()
+    val invoiceExportController = com.example.data.util.rememberDocumentExportController()
 
     // هماهنگی یکپارچه Refresh هنگام تغییر فیلتر، جستجو یا هر تغییر دیتابیس (با نسل یکنواخت افزایشی و بدون Race Condition)
     LaunchedEffect(paginationController, effectiveSearchQuery, selectedFilterTab, selectedTypeFilter, todayStartMs, invoiceDbInvalidationTick) {
@@ -869,6 +872,12 @@ fun SellerInvoicesBottomSheet(
                         }
                     }
                 }
+                if (invoiceExportController.isExporting) {
+                    com.example.data.util.DocumentExportProgressBanner(
+                        controller = invoiceExportController,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
@@ -888,10 +897,34 @@ fun SellerInvoicesBottomSheet(
                             onViewDetails = { invoiceForDetails = invoice },
                             onAddPayment = { invoiceForPayment = invoice },
                             onExportPdf = {
-                                PdfExportHelper.generateAndShareSalesInvoicePdf(context, invoice)
+                                invoiceExportController.launchFileExport(
+                                    key = "seller_invoice_share_${invoice.id}",
+                                    label = "در حال تولید PDF فاکتور...",
+                                    producer = { isCancelled ->
+                                        PdfExportHelper.buildSalesInvoicePdfFileAsync(context, invoice, isCancelled)
+                                    },
+                                    onReady = { pdfFile ->
+                                        PdfExportHelper.shareSalesInvoicePdfFile(context, invoice, pdfFile)
+                                    },
+                                    onError = {
+                                        com.example.data.util.showExportToast(context, "خطا در تولید فایل فاکتور", longDuration = true)
+                                    }
+                                )
                             },
                             onPrintPdf = {
-                                PdfExportHelper.printSalesInvoiceDirectly(context, invoice)
+                                invoiceExportController.launchFileExport(
+                                    key = "seller_invoice_print_${invoice.id}",
+                                    label = "در حال آماده‌سازی چاپ فاکتور...",
+                                    producer = { isCancelled ->
+                                        PdfExportHelper.buildSalesInvoicePdfFileAsync(context, invoice, isCancelled)
+                                    },
+                                    onReady = { pdfFile ->
+                                        PdfExportHelper.printSalesInvoicePdfFile(context, invoice, pdfFile)
+                                    },
+                                    onError = {
+                                        com.example.data.util.showExportToast(context, "خطا در تولید فایل فاکتور", longDuration = true)
+                                    }
+                                )
                             },
                             onMarkSettled = { invoiceToSettle = invoice },
                             onToggleReminder = { viewModel.toggleSalesInvoiceReminder(invoice) },
@@ -976,10 +1009,34 @@ fun SellerInvoicesBottomSheet(
             invoice = currentDetailsInv,
             onDismiss = { invoiceForDetails = null },
             onSharePdf = {
-                PdfExportHelper.generateAndShareSalesInvoicePdf(context, currentDetailsInv)
+                invoiceExportController.launchFileExport(
+                    key = "seller_invoice_details_share_${currentDetailsInv.id}",
+                    label = "در حال تولید PDF فاکتور...",
+                    producer = { isCancelled ->
+                        PdfExportHelper.buildSalesInvoicePdfFileAsync(context, currentDetailsInv, isCancelled)
+                    },
+                    onReady = { pdfFile ->
+                        PdfExportHelper.shareSalesInvoicePdfFile(context, currentDetailsInv, pdfFile)
+                    },
+                    onError = {
+                        com.example.data.util.showExportToast(context, "خطا در تولید فایل فاکتور", longDuration = true)
+                    }
+                )
             },
             onPrintPdf = {
-                PdfExportHelper.printSalesInvoiceDirectly(context, currentDetailsInv)
+                invoiceExportController.launchFileExport(
+                    key = "seller_invoice_details_print_${currentDetailsInv.id}",
+                    label = "در حال آماده‌سازی چاپ فاکتور...",
+                    producer = { isCancelled ->
+                        PdfExportHelper.buildSalesInvoicePdfFileAsync(context, currentDetailsInv, isCancelled)
+                    },
+                    onReady = { pdfFile ->
+                        PdfExportHelper.printSalesInvoicePdfFile(context, currentDetailsInv, pdfFile)
+                    },
+                    onError = {
+                        com.example.data.util.showExportToast(context, "خطا در تولید فایل فاکتور", longDuration = true)
+                    }
+                )
             },
             onAddPayment = if (canMutatePayments) {
                 {
@@ -1385,6 +1442,9 @@ private fun SalesReportModalDialog(
     val filteredList = reportSnapshot?.filteredList ?: emptyList()
     val filteredDirectClosedCredits = reportSnapshot?.filteredDirectClosedCredits ?: emptyList()
     val summary = reportSnapshot?.summary
+    val reportExportController = com.example.data.util.rememberDocumentExportController()
+    val latestIsComputingReportState = rememberUpdatedState(isComputingReport)
+    val latestReportSnapshotState = rememberUpdatedState(reportSnapshot)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1506,15 +1566,48 @@ private fun SalesReportModalDialog(
                             // Export PDF Button
                             Button(
                                 onClick = {
-                                    PdfExportHelper.generateAndShareSalesReportPdf(
-                                        context = context,
-                                        salesInvoices = filteredList,
-                                        reportTitle = periodTitle,
-                                        includeWageInProfit = includeWageInProfit,
-                                        directClosedCredits = filteredDirectClosedCredits
+                                    val capturedSnapshot = reportSnapshot ?: return@Button
+                                    val activeInvoices = capturedSnapshot.filteredList.filter { it.invoiceType != "BUY" && !it.isVoided }
+                                    if (activeInvoices.isEmpty()) {
+                                        Toast.makeText(context, "هیچ فاکتور فروش فعالی برای ایجاد گزارش وجود ندارد", Toast.LENGTH_SHORT).show()
+                                        return@Button
+                                    }
+                                    val capturedTitle = periodTitle
+                                    val capturedIncludeWage = includeWageInProfit
+                                    reportExportController.launchFileExport(
+                                        key = "sales_report_pdf",
+                                        label = "در حال تولید PDF گزارش فروش...",
+                                        snapshotValidator = {
+                                            !latestIsComputingReportState.value &&
+                                                latestReportSnapshotState.value === capturedSnapshot
+                                        },
+                                        producer = { isCancelled ->
+                                            PdfExportHelper.buildSalesReportPdfFileAsync(
+                                                context = context,
+                                                salesInvoices = capturedSnapshot.filteredList,
+                                                reportTitle = capturedTitle,
+                                                includeWageInProfit = capturedIncludeWage,
+                                                directClosedCredits = capturedSnapshot.filteredDirectClosedCredits,
+                                                isCancelled = isCancelled
+                                            )
+                                        },
+                                        onReady = { pdfFile ->
+                                            PdfExportHelper.shareSalesReportPdfFile(
+                                                context = context,
+                                                pdfFile = pdfFile,
+                                                totalCount = capturedSnapshot.summary.totalCount,
+                                                totalSales = capturedSnapshot.summary.totalSales.toDouble()
+                                            )
+                                        },
+                                        onError = {
+                                            Toast.makeText(context, "خطا در تولید گزارش فروش", Toast.LENGTH_LONG).show()
+                                        },
+                                        onStaleSnapshot = {
+                                            Toast.makeText(context, "فیلتر گزارش تغییر کرد؛ لطفاً دوباره خروجی بگیرید", Toast.LENGTH_SHORT).show()
+                                        }
                                     )
                                 },
-                                enabled = !isComputingReport && summary != null,
+                                enabled = !isComputingReport && summary != null && !reportExportController.isExporting,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp),
@@ -1536,15 +1629,44 @@ private fun SalesReportModalDialog(
                             // Export Excel Button
                             Button(
                                 onClick = {
-                                    PdfExportHelper.generateAndShareSalesReportExcel(
-                                        context = context,
-                                        salesInvoices = filteredList,
-                                        reportTitle = periodTitle,
-                                        includeWageInProfit = includeWageInProfit,
-                                        directClosedCredits = filteredDirectClosedCredits
+                                    val capturedSnapshot = reportSnapshot ?: return@Button
+                                    val activeInvoices = capturedSnapshot.filteredList.filter { it.invoiceType != "BUY" && !it.isVoided }
+                                    if (activeInvoices.isEmpty()) {
+                                        Toast.makeText(context, "هیچ فاکتور فروش فعالی برای خروجی اکسل وجود ندارد", Toast.LENGTH_SHORT).show()
+                                        return@Button
+                                    }
+                                    val capturedTitle = periodTitle
+                                    val capturedIncludeWage = includeWageInProfit
+                                    reportExportController.launchFileExport(
+                                        key = "sales_report_excel",
+                                        label = "در حال تولید Excel گزارش فروش...",
+                                        useIoDispatcher = true,
+                                        snapshotValidator = {
+                                            !latestIsComputingReportState.value &&
+                                                latestReportSnapshotState.value === capturedSnapshot
+                                        },
+                                        producer = { isCancelled ->
+                                            PdfExportHelper.buildSalesReportExcelFileAsync(
+                                                context = context,
+                                                salesInvoices = capturedSnapshot.filteredList,
+                                                reportTitle = capturedTitle,
+                                                includeWageInProfit = capturedIncludeWage,
+                                                directClosedCredits = capturedSnapshot.filteredDirectClosedCredits,
+                                                isCancelled = isCancelled
+                                            )
+                                        },
+                                        onReady = { excelFile ->
+                                            PdfExportHelper.shareSalesReportExcelFile(context, excelFile)
+                                        },
+                                        onError = {
+                                            Toast.makeText(context, "خطا در ایجاد فایل اکسل", Toast.LENGTH_LONG).show()
+                                        },
+                                        onStaleSnapshot = {
+                                            Toast.makeText(context, "فیلتر گزارش تغییر کرد؛ لطفاً دوباره خروجی بگیرید", Toast.LENGTH_SHORT).show()
+                                        }
                                     )
                                 },
-                                enabled = !isComputingReport && summary != null,
+                                enabled = !isComputingReport && summary != null && !reportExportController.isExporting,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp),
@@ -1562,6 +1684,10 @@ private fun SalesReportModalDialog(
                                     Text("خروجی Excel", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
+                        }
+
+                        if (reportExportController.isExporting) {
+                            com.example.data.util.DocumentExportProgressBanner(controller = reportExportController)
                         }
 
                         if (isComputingReport && summary != null) {
@@ -3094,14 +3220,18 @@ private fun InvoiceDetailsDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     val context = androidx.compose.ui.platform.LocalContext.current
-                    val storeLogoFile = remember {
-                        val file = File(context.filesDir, "seller_invoice_logo.png")
-                        if (file.exists()) file else null
+                    var storeLogoInfo by remember { mutableStateOf<Pair<File, Long>?>(null) }
+                    LaunchedEffect(Unit) {
+                        storeLogoInfo = SellerProfilePreferences.resolveLogoFileAsync(context)
                     }
+                    val storeLogoFile = storeLogoInfo?.first
                     if (storeLogoFile != null) {
+                        val logoKey = "${storeLogoFile.absolutePath}_${storeLogoInfo?.second ?: 0L}"
                         AsyncImage(
                             model = ImageRequest.Builder(context)
                                 .data(storeLogoFile)
+                                .memoryCacheKey(logoKey)
+                                .size(96, 96)
                                 .crossfade(true)
                                 .build(),
                             contentDescription = "لوگوی فروشگاه",

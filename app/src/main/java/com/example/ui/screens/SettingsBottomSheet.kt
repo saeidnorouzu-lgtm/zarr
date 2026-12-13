@@ -96,6 +96,7 @@ import com.example.data.preferences.SellerPosDevice
 import com.example.data.preferences.SellerProfilePreferences
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -182,13 +183,10 @@ fun SettingsBottomSheet(
     var addressState by remember(sellerAddress) { mutableStateOf(sellerAddress) }
     var isSellerEnabledState by remember(isSellerProfileEnabled) { mutableStateOf(isSellerProfileEnabled) }
 
-    val effectiveLogoPath = remember(sellerLogoPath) {
-        if (!sellerLogoPath.isNullOrBlank() && File(sellerLogoPath).exists()) {
-            sellerLogoPath
-        } else {
-            val file = File(context.filesDir, "seller_invoice_logo.png")
-            if (file.exists()) file.absolutePath else null
-        }
+    var effectiveLogoPath by remember(sellerLogoPath) { mutableStateOf(sellerLogoPath) }
+    LaunchedEffect(sellerLogoPath) {
+        val resolved = com.example.data.preferences.SellerProfilePreferences.resolveLogoFileAsync(context)
+        effectiveLogoPath = resolved?.first?.absolutePath
     }
 
     // Photo picker launcher for custom background
@@ -757,6 +755,14 @@ private fun SellerProfileTabSection(
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     // Logo Image Preview Box
+                    var verifiedLogoFile by remember(logoPath) { mutableStateOf<File?>(null) }
+                    LaunchedEffect(logoPath) {
+                        verifiedLogoFile = if (!logoPath.isNullOrBlank()) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                File(logoPath).takeIf { it.isFile && it.length() > 0L }
+                            }
+                        } else null
+                    }
                     Box(
                         modifier = Modifier
                             .size(76.dp)
@@ -765,10 +771,12 @@ private fun SellerProfileTabSection(
                             .border(1.5.dp, if (logoPath != null) colors.goldAccent else colors.cardBorder, RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (logoPath != null && File(logoPath).exists()) {
+                        val logoFile = verifiedLogoFile
+                        if (logoFile != null) {
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
-                                    .data(File(logoPath))
+                                    .data(logoFile)
+                                    .size(192, 192)
                                     .crossfade(true)
                                     .build(),
                                 contentDescription = "لوگوی فروشگاه",
@@ -1528,13 +1536,21 @@ private fun SellerProfileTabSection(
         }
 
         // Card 3: پیش‌نمایش زنده سربرگ فاکتور PDF
+        var previewLogoFile by remember(logoPath) { mutableStateOf<File?>(null) }
+        LaunchedEffect(logoPath) {
+            previewLogoFile = if (!logoPath.isNullOrBlank()) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    File(logoPath).takeIf { it.isFile && it.length() > 0L }
+                }
+            } else null
+        }
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
             border = androidx.compose.foundation.BorderStroke(1.dp, colors.goldAccent.copy(alpha = 0.4f))
         ) {
-            val hasLogo = !logoPath.isNullOrBlank() && File(logoPath).exists()
+            val hasLogo = previewLogoFile != null
 
             Column(
                 modifier = Modifier
@@ -1644,10 +1660,12 @@ private fun SellerProfileTabSection(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                if (hasLogo && logoPath != null) {
+                                val resolvedPreviewLogo = previewLogoFile
+                                if (resolvedPreviewLogo != null) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(context)
-                                            .data(File(logoPath))
+                                            .data(resolvedPreviewLogo)
+                                            .size(128, 128)
                                             .crossfade(true)
                                             .build(),
                                         contentDescription = "لوگوی فروشگاه",

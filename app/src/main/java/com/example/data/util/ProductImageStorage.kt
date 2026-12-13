@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.util.Log
+import android.util.LruCache
 import com.example.data.db.AppDatabase
 import com.example.data.db.CustomerCreditEntity
 import com.example.data.db.GoldItemEntity
@@ -12,6 +13,8 @@ import com.example.data.db.SalesInvoiceEntity
 import com.example.data.model.InvoiceGoldItem
 import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -24,9 +27,13 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.CRC32
+import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
 
 /**
  * مدیریت متمرکز تصاویر کالاهای انبار با نام‌گذاری مبتنی بر محتوا (SHA-256)،
@@ -67,8 +74,64 @@ object ProductImageStorage {
     private val activeRestoreSlot = AtomicReference<String?>(null)
     private val fileMutationLock = Any()
 
+    data class ResolvedImageModel(
+        val canonicalRef: String,
+        val file: File,
+        val isThumbnail: Boolean,
+        val fileSizeBytes: Long,
+        val lastModifiedMs: Long
+    ) {
+        val cacheKey: String
+            get() = "${file.absolutePath}_${fileSizeBytes}_${lastModifiedMs}"
+    }
+
+    private const val MAX_DISPLAY_CACHE_ENTRIES = 512
+    private val displayModelCache = LruCache<String, ResolvedImageModel>(MAX_DISPLAY_CACHE_ENTRIES)
+    private val inFlightThumbGenerations = ConcurrentHashMap<String, CompletableFuture<File?>>()
+
+    @Volatile
+    private var cachedFilesDirAbsPath: String? = null
+    @Volatile
+    private var cachedImagesCanonicalPrefix: String? = null
+    @Volatile
+    private var cachedThumbsCanonicalPrefix: String? = null
+
+    @VisibleForTesting
+    internal val thumbnailGenerationCount = AtomicInteger(0)
+
     @VisibleForTesting
     internal var atomicMoveOverrideForTest: ((File, File) -> Boolean)? = null
+
+    private fun ensureContextScope(context: Context) {
+        val filesAbs = context.filesDir.absolutePath
+        if (cachedFilesDirAbsPath != filesAbs) {
+            cachedFilesDirAbsPath = filesAbs
+            cachedImagesCanonicalPrefix = null
+            cachedThumbsCanonicalPrefix = null
+            displayModelCache.evictAll()
+        }
+    }
+
+    private fun displayCacheKey(canonicalRef: String, preferThumbnail: Boolean): String =
+        if (preferThumbnail) "T:$canonicalRef" else "O:$canonicalRef"
+
+    fun invalidateCacheForRef(rawRef: String?) {
+        val canonical = normalizeToCanonicalRef(rawRef) ?: return
+        displayModelCache.remove(displayCacheKey(canonical, true))
+        displayModelCache.remove(displayCacheKey(canonical, false))
+    }
+
+    fun clearDisplayCache() {
+        displayModelCache.evictAll()
+        cachedImagesCanonicalPrefix = null
+        cachedThumbsCanonicalPrefix = null
+    }
+
+    @VisibleForTesting
+    internal fun resetImageMetricsForTest() {
+        thumbnailGenerationCount.set(0)
+        clearDisplayCache()
+    }
 
     fun registerActiveStagingDir(dir: File) {
         activeStagingDirNames.add(dir.name)
@@ -172,28 +235,46 @@ object ProductImageStorage {
         }
     }
 
+    private fun isFileStrictlyInsideCachedDir(baseDir: File, candidate: File, isThumbs: Boolean): Boolean {
+        return try {
+            var prefix = if (isThumbs) cachedThumbsCanonicalPrefix else cachedImagesCanonicalPrefix
+            if (prefix == null) {
+                val baseCanonical = baseDir.canonicalPath
+                prefix = if (baseCanonical.endsWith(File.separator)) baseCanonical else baseCanonical + File.separator
+                if (isThumbs) cachedThumbsCanonicalPrefix = prefix else cachedImagesCanonicalPrefix = prefix
+            }
+            candidate.canonicalPath.startsWith(prefix)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * Resolver مرکزی فایل اصلی تصویر (هم برای مسیر نسبی جدید و هم مسیر مطلق قدیمی).
      * مسیرهای خارج از پوشه مجاز `product_images` همیشه null برمی‌گردانند.
      */
     fun resolveOriginalFile(context: Context, rawRef: String?): File? {
+        ensureContextScope(context)
         val fileName = extractSafeFileName(rawRef) ?: return null
-        val dir = getImagesDir(context)
+        val dir = File(context.filesDir, IMAGES_DIR_NAME)
+        if (!dir.isDirectory) return null
         val file = File(dir, fileName)
-        if (!isFileStrictlyInsideDir(dir, file)) return null
-        return if (file.exists() && file.isFile && file.length() > 0L) file else null
+        if (!isFileStrictlyInsideCachedDir(dir, file, isThumbs = false)) return null
+        return if (file.isFile && file.length() > 0L) file else null
     }
 
     /**
      * Resolver مرکزی فایل Thumbnail متناظر با تصویر اصلی.
      */
     fun resolveThumbnailFile(context: Context, rawRef: String?): File? {
+        ensureContextScope(context)
         val fileName = extractSafeFileName(rawRef) ?: return null
-        val thumbsDir = getThumbsDir(context)
+        val thumbsDir = File(context.filesDir, THUMBS_DIR_NAME)
+        if (!thumbsDir.isDirectory) return null
         val thumbName = thumbnailFileNameFor(fileName)
         val file = File(thumbsDir, thumbName)
-        if (!isFileStrictlyInsideDir(thumbsDir, file)) return null
-        return if (file.exists() && file.isFile && file.length() > 0L) file else null
+        if (!isFileStrictlyInsideCachedDir(thumbsDir, file, isThumbs = true)) return null
+        return if (file.isFile && file.length() > 0L) file else null
     }
 
     fun thumbnailFileNameFor(originalFileName: String): String {
@@ -202,34 +283,187 @@ object ProductImageStorage {
     }
 
     /**
-     * Resolver واحد جهت نمایش تصویر در Coil و رابط کاربری.
-     * - اگر [preferThumbnail] برابر true باشد ابتدا Thumbnail را برمی‌گرداند و در نبود آن به فایل اصلی برمی‌گردد.
-     * - هیچ مسیر محلی خارج از پوشه مجاز `product_images` را نمی‌پذیرد.
+     * خواندن سریع متادیتای تصویر از کش حافظه (بدون هیچ عملیات دیسک یا syscall روی Main Thread).
+     */
+    fun peekCachedDisplayModel(rawRef: String?, preferThumbnail: Boolean): ResolvedImageModel? {
+        val canonical = normalizeToCanonicalRef(rawRef) ?: return null
+        return displayModelCache.get(displayCacheKey(canonical, preferThumbnail))
+    }
+
+    private fun resolveAndCacheModelOnIo(
+        context: Context,
+        rawRef: String?,
+        preferThumbnail: Boolean
+    ): ResolvedImageModel? {
+        ensureContextScope(context)
+        val canonical = normalizeToCanonicalRef(rawRef) ?: return null
+        val cacheKey = displayCacheKey(canonical, preferThumbnail)
+        val cached = displayModelCache.get(cacheKey)
+        if (cached != null) {
+            val f = cached.file
+            val curLen = if (f.isFile) f.length() else 0L
+            if (curLen > 0L && curLen == cached.fileSizeBytes && f.lastModified() == cached.lastModifiedMs) {
+                return cached
+            }
+            displayModelCache.remove(cacheKey)
+        }
+
+        if (preferThumbnail) {
+            resolveThumbnailFile(context, canonical)?.let { thumb ->
+                val model = ResolvedImageModel(
+                    canonicalRef = canonical,
+                    file = thumb,
+                    isThumbnail = true,
+                    fileSizeBytes = thumb.length(),
+                    lastModifiedMs = thumb.lastModified()
+                )
+                displayModelCache.put(cacheKey, model)
+                return model
+            }
+        }
+        val orig = resolveOriginalFile(context, canonical) ?: return null
+        val model = ResolvedImageModel(
+            canonicalRef = canonical,
+            file = orig,
+            isThumbnail = false,
+            fileSizeBytes = orig.length(),
+            lastModifiedMs = orig.lastModified()
+        )
+        displayModelCache.put(cacheKey, model)
+        return model
+    }
+
+    /**
+     * Resolver واحد جهت نمایش تصویر در Coil و رابط کاربری (با پشتیبانی کش محدود و بدون استفاده روی Main Thread برای اسکرول).
      */
     fun resolveDisplayModel(context: Context, rawRef: String?, preferThumbnail: Boolean): File? {
-        if (preferThumbnail) {
-            resolveThumbnailFile(context, rawRef)?.let { return it }
+        return resolveAndCacheModelOnIo(context, rawRef, preferThumbnail)?.file
+    }
+
+    suspend fun resolveDisplayModelAsync(
+        context: Context,
+        rawRef: String?,
+        preferThumbnail: Boolean
+    ): ResolvedImageModel? = withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        resolveAndCacheModelOnIo(context, rawRef, preferThumbnail)
+    }
+
+    suspend fun resolveOriginalModelAsync(
+        context: Context,
+        rawRef: String?
+    ): ResolvedImageModel? = withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        resolveAndCacheModelOnIo(context, rawRef, preferThumbnail = false)
+    }
+
+    /**
+     * Resolve + تولید تنبل هم‌گراشده (Coalesced) Thumbnail روی Dispatchers.IO با پشتیبانی از لغو فوری در اسکرول سریع.
+     */
+    suspend fun resolveOrGenerateDisplayModelAsync(
+        context: Context,
+        rawRef: String?,
+        preferThumbnail: Boolean
+    ): ResolvedImageModel? = withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        val initial = resolveAndCacheModelOnIo(context, rawRef, preferThumbnail)
+        if (!preferThumbnail) return@withContext initial
+        if (initial != null && initial.isThumbnail) return@withContext initial
+
+        coroutineContext.ensureActive()
+        val generatedThumb = ensureThumbnailExistsAsync(context, rawRef)
+        coroutineContext.ensureActive()
+        if (generatedThumb != null && generatedThumb.isFile && generatedThumb.length() > 0L) {
+            val canonical = normalizeToCanonicalRef(rawRef) ?: return@withContext null
+            val model = ResolvedImageModel(
+                canonicalRef = canonical,
+                file = generatedThumb,
+                isThumbnail = true,
+                fileSizeBytes = generatedThumb.length(),
+                lastModifiedMs = generatedThumb.lastModified()
+            )
+            displayModelCache.put(displayCacheKey(canonical, true), model)
+            return@withContext model
         }
-        return resolveOriginalFile(context, rawRef)
+        resolveAndCacheModelOnIo(context, rawRef, preferThumbnail = false)
+    }
+
+    private suspend fun awaitThumbFutureCancellably(future: CompletableFuture<File?>): File? =
+        suspendCancellableCoroutine { cont ->
+            future.whenComplete { file, error ->
+                if (!cont.isActive) return@whenComplete
+                if (error != null) {
+                    cont.resume(null)
+                } else {
+                    cont.resume(file)
+                }
+            }
+        }
+
+    private fun runThumbGenerationLeader(
+        context: Context,
+        canonicalRef: String,
+        leaderFuture: CompletableFuture<File?>
+    ): File? {
+        return try {
+            val existing = resolveThumbnailFile(context, canonicalRef)
+            val result = if (existing != null) {
+                existing
+            } else {
+                val original = resolveOriginalFile(context, canonicalRef)
+                val fileName = extractSafeFileName(canonicalRef)
+                if (original != null && fileName != null) {
+                    val thumbsDir = getThumbsDir(context)
+                    val targetThumb = File(thumbsDir, thumbnailFileNameFor(fileName))
+                    if (isFileStrictlyInsideDir(thumbsDir, targetThumb)) {
+                        thumbnailGenerationCount.incrementAndGet()
+                        generateThumbnailFromOriginalFile(original, targetThumb)?.also {
+                            invalidateCacheForRef(canonicalRef)
+                        }
+                    } else null
+                } else null
+            }
+            leaderFuture.complete(result)
+            result
+        } catch (t: Throwable) {
+            leaderFuture.completeExceptionally(t)
+            null
+        } finally {
+            inFlightThumbGenerations.remove(canonicalRef, leaderFuture)
+        }
     }
 
     /**
      * ساخت یا اطمینان از وجود Thumbnail (حداکثر ضلع ۱۹۲ پیکسل، WebP با کیفیت ۷۵ و حفظ نسبت ابعاد)
+     * با تجمیع درخواست‌های هم‌زمان (Single-Flight Coalescing) برای جلوگیری از دکود تکراری روی یک تصویر.
      */
     fun ensureThumbnailExists(context: Context, rawRef: String?): File? {
-        val original = resolveOriginalFile(context, rawRef) ?: return null
-        val fileName = extractSafeFileName(rawRef) ?: return null
-        val thumbsDir = getThumbsDir(context)
-        val targetThumb = File(thumbsDir, thumbnailFileNameFor(fileName))
-        if (!isFileStrictlyInsideDir(thumbsDir, targetThumb)) return null
-        if (targetThumb.exists() && targetThumb.isFile && targetThumb.length() > 0L) {
-            return targetThumb
+        resolveThumbnailFile(context, rawRef)?.let { return it }
+        val canonicalRef = normalizeToCanonicalRef(rawRef) ?: return null
+        val newFuture = CompletableFuture<File?>()
+        val existingFuture = inFlightThumbGenerations.putIfAbsent(canonicalRef, newFuture)
+        if (existingFuture != null) {
+            return runCatching { existingFuture.get() }.getOrNull()
         }
-        return generateThumbnailFromOriginalFile(original, targetThumb)
+        return runThumbGenerationLeader(context, canonicalRef, newFuture)
     }
 
     suspend fun ensureThumbnailExistsAsync(context: Context, rawRef: String?): File? =
-        withContext(Dispatchers.IO) { ensureThumbnailExists(context, rawRef) }
+        withContext(Dispatchers.IO) {
+            coroutineContext.ensureActive()
+            resolveThumbnailFile(context, rawRef)?.let { return@withContext it }
+            val canonicalRef = normalizeToCanonicalRef(rawRef) ?: return@withContext null
+            val existingFuture = inFlightThumbGenerations[canonicalRef]
+            if (existingFuture != null) {
+                return@withContext awaitThumbFutureCancellably(existingFuture)
+            }
+            val newFuture = CompletableFuture<File?>()
+            val raceWinner = inFlightThumbGenerations.putIfAbsent(canonicalRef, newFuture)
+            if (raceWinner != null) {
+                return@withContext awaitThumbFutureCancellably(raceWinner)
+            }
+            runThumbGenerationLeader(context, canonicalRef, newFuture)
+        }
 
     fun generateThumbnailFromOriginalFile(originalFile: File, targetThumbFile: File): File? {
         return try {
@@ -362,6 +596,7 @@ object ProductImageStorage {
             }
         }
 
+        invalidateCacheForRef(canonicalRef)
         if (createThumbnail) {
             ensureThumbnailExists(context, canonicalRef)
         }
@@ -439,6 +674,7 @@ object ProductImageStorage {
                 tmp.delete()
                 throw e
             }
+            invalidateCacheForRef(canonicalRef)
             return Pair(canonicalRef, true)
         }
     }
@@ -1041,6 +1277,7 @@ object ProductImageStorage {
                         tf.delete()
                     }
                 }
+                clearDisplayCache()
             }
             deletedCount
         }
@@ -1053,6 +1290,7 @@ object ProductImageStorage {
     }
 
     private fun deleteImageAndThumbFilesLocked(context: Context, canonicalRef: String): Boolean {
+        invalidateCacheForRef(canonicalRef)
         val fileName = extractSafeFileName(canonicalRef) ?: return false
         val imagesDir = getImagesDir(context)
         val thumbsDir = getThumbsDir(context)
