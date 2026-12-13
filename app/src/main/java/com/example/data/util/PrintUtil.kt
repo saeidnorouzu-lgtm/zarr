@@ -21,15 +21,20 @@ import com.example.data.preferences.LabelVerticalAlignment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 object PrintUtil {
 
@@ -221,8 +226,11 @@ object PrintUtil {
     ): PrintDocumentAdapter = object : PrintDocumentAdapter() {
         private var currentAttributes: PrintAttributes? = null
         private val adapterScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+        private val stateLock = Any()
         private var activeWriteJob: Job? = null
-        private val finished = AtomicBoolean(false)
+        private val inFlightWrites = AtomicInteger(0)
+        private val finishRequested = AtomicBoolean(false)
+        private val finishedDelivered = AtomicBoolean(false)
 
         override fun onLayout(
             oldAttributes: PrintAttributes?,
@@ -231,7 +239,7 @@ object PrintUtil {
             callback: LayoutResultCallback?,
             extras: Bundle?
         ) {
-            if (cancellationSignal?.isCanceled == true) {
+            if (cancellationSignal?.isCanceled == true || finishRequested.get()) {
                 callback?.onLayoutCancelled()
                 return
             }
@@ -250,7 +258,7 @@ object PrintUtil {
             cancellationSignal: CancellationSignal?,
             callback: WriteResultCallback?
         ) {
-            if (cancellationSignal?.isCanceled == true) {
+            if (cancellationSignal?.isCanceled == true || finishRequested.get()) {
                 callback?.onWriteCancelled()
                 return
             }
@@ -259,120 +267,164 @@ object PrintUtil {
                 callback?.onWriteFailed("مقصد چاپ در دسترس نیست.")
                 return
             }
+            if (pages != null && pages.isEmpty()) {
+                callback?.onWriteFinished(emptyArray())
+                return
+            }
 
             val attrsSnapshot = currentAttributes
             val callbackDone = AtomicBoolean(false)
+            inFlightWrites.incrementAndGet()
 
-            activeWriteJob?.cancel()
-            val job = adapterScope.launch(ioDispatcher) {
-                var outcomeCode = 0 // 0 = cancelled, 1 = finished, 2 = failed
-                var writtenRanges: Array<PageRange> = emptyArray()
-                var failureMessage: String? = null
-                val pdfDoc = PdfDocument()
-                try {
-                    val mediaSize = attrsSnapshot?.mediaSize ?: PrintAttributes.MediaSize.NA_INDEX_4X6.asLandscape()
-                    val pageWidth = if (mediaSize.widthMils > 0) (mediaSize.widthMils * 72 / 1000) else 432
-                    val pageHeight = if (mediaSize.heightMils > 0) (mediaSize.heightMils * 72 / 1000) else 288
+            lateinit var job: Job
+            val previousWrite = synchronized(stateLock) {
+                val prev = activeWriteJob
+                job = adapterScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                    var outcomeCode = 0 // 0 = cancelled, 1 = finished, 2 = failed
+                    var writtenRanges: Array<PageRange> = emptyArray()
+                    var failureMessage: String? = null
+                    val pdfDoc = PdfDocument()
+                    try {
+                        prev?.cancelAndJoin()
+                        if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                            outcomeCode = 0
+                        } else {
+                            val mediaSize = attrsSnapshot?.mediaSize ?: PrintAttributes.MediaSize.NA_INDEX_4X6.asLandscape()
+                            val pageWidth = if (mediaSize.widthMils > 0) (mediaSize.widthMils * 72 / 1000) else 432
+                            val pageHeight = if (mediaSize.heightMils > 0) (mediaSize.heightMils * 72 / 1000) else 288
 
-                    val marginH = (pageWidth * 0.03f).coerceAtLeast(8f)
-                    val marginV = (pageHeight * 0.04f).coerceAtLeast(10f)
-                    val usableW = (pageWidth - (marginH * 2f)).coerceAtLeast(10f)
-                    val usableH = (pageHeight - (marginV * 2f)).coerceAtLeast(10f)
-                    val pointsPerMm = 72f / 25.4f
-                    val hOffset = horizontalOffsetMm * pointsPerMm
-                    val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                            val marginH = (pageWidth * 0.03f).coerceAtLeast(8f)
+                            val marginV = (pageHeight * 0.04f).coerceAtLeast(10f)
+                            val usableW = (pageWidth - (marginH * 2f)).coerceAtLeast(10f)
+                            val usableH = (pageHeight - (marginV * 2f)).coerceAtLeast(10f)
+                            val pointsPerMm = 72f / 25.4f
+                            val hOffset = horizontalOffsetMm * pointsPerMm
+                            val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-                    val writtenIndices = ArrayList<Int>(pageCount)
-                    var outPageNum = 1
-                    var cancelled = false
-                    for (idx in 0 until pageCount) {
-                        if (cancellationSignal?.isCanceled == true) {
-                            cancelled = true
-                            break
-                        }
-                        if (!isPageInRanges(idx, pages)) continue
+                            val writtenIndices = ArrayList<Int>(pageCount)
+                            var outPageNum = 1
+                            var cancelled = false
+                            for (idx in 0 until pageCount) {
+                                if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                                    cancelled = true
+                                    break
+                                }
+                                if (!isPageInRanges(idx, pages)) continue
 
-                        val (bmp, shouldRecycle) = bitmapProvider(idx)
-                        try {
-                            if (cancellationSignal?.isCanceled == true) {
-                                cancelled = true
-                                break
+                                val (bmp, shouldRecycle) = bitmapProvider(idx)
+                                try {
+                                    if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                                        cancelled = true
+                                        break
+                                    }
+                                    if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) continue
+                                    val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, outPageNum).create()
+                                    val scale = minOf(usableW / bmp.width.toFloat(), usableH / bmp.height.toFloat())
+                                    val destW = bmp.width * scale
+                                    val destH = bmp.height * scale
+                                    val baseLeft = (pageWidth - destW) / 2f
+                                    val left = (baseLeft + hOffset).coerceIn(
+                                        marginH / 2f,
+                                        (pageWidth - destW - (marginH / 2f)).coerceAtLeast(0f)
+                                    )
+                                    val top = calculateVerticalPosition(
+                                        pageHeight = pageHeight.toFloat(),
+                                        destH = destH,
+                                        marginV = marginV,
+                                        alignment = alignment,
+                                        offsetMm = offsetMm,
+                                        pointsPerMm = pointsPerMm
+                                    )
+                                    val destRect = RectF(left, top, left + destW, top + destH)
+                                    val page = pdfDoc.startPage(pageInfo)
+                                    try {
+                                        val canvas = page.canvas
+                                        canvas.drawColor(Color.WHITE)
+                                        canvas.drawBitmap(bmp, null, destRect, drawPaint)
+                                    } finally {
+                                        pdfDoc.finishPage(page)
+                                    }
+                                    writtenIndices.add(idx)
+                                    outPageNum++
+                                } finally {
+                                    if (shouldRecycle && !bmp.isRecycled) {
+                                        bmp.recycle()
+                                    }
+                                }
                             }
-                            if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) continue
-                            val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, outPageNum).create()
-                            val scale = minOf(usableW / bmp.width.toFloat(), usableH / bmp.height.toFloat())
-                            val destW = bmp.width * scale
-                            val destH = bmp.height * scale
-                            val baseLeft = (pageWidth - destW) / 2f
-                            val left = (baseLeft + hOffset).coerceIn(
-                                marginH / 2f,
-                                (pageWidth - destW - (marginH / 2f)).coerceAtLeast(0f)
-                            )
-                            val top = calculateVerticalPosition(
-                                pageHeight = pageHeight.toFloat(),
-                                destH = destH,
-                                marginV = marginV,
-                                alignment = alignment,
-                                offsetMm = offsetMm,
-                                pointsPerMm = pointsPerMm
-                            )
-                            val destRect = RectF(left, top, left + destW, top + destH)
-                            val page = pdfDoc.startPage(pageInfo)
-                            val canvas = page.canvas
-                            canvas.drawColor(Color.WHITE)
-                            canvas.drawBitmap(bmp, null, destRect, drawPaint)
-                            pdfDoc.finishPage(page)
-                            writtenIndices.add(idx)
-                            outPageNum++
-                        } finally {
-                            if (shouldRecycle && !bmp.isRecycled) {
-                                bmp.recycle()
+
+                            if (cancelled || cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                                outcomeCode = 0
+                            } else {
+                                FileOutputStream(fd).use { out ->
+                                    pdfDoc.writeTo(out)
+                                    out.flush()
+                                }
+                                writtenRanges = computeWrittenPageRanges(writtenIndices, pageCount)
+                                outcomeCode = 1
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                        outcomeCode = 0
+                    } catch (t: Throwable) {
+                        t.printStackTrace()
+                        if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                            outcomeCode = 0
+                        } else {
+                            outcomeCode = 2
+                            failureMessage = t.localizedMessage ?: t.message
+                        }
+                    } finally {
+                        withContext(NonCancellable) {
+                            var closeErr: Throwable? = null
+                            try {
+                                pdfDoc.close()
+                            } catch (t: Throwable) {
+                                closeErr = t
+                            }
+                            if (closeErr != null && outcomeCode == 1 &&
+                                cancellationSignal?.isCanceled != true &&
+                                !finishRequested.get()
+                            ) {
+                                outcomeCode = 2
+                                failureMessage = closeErr.localizedMessage ?: closeErr.message ?: "خطا در بستن سند چاپ"
+                            }
+
+                            if (callbackDone.compareAndSet(false, true)) {
+                                withContext(mainDispatcher) {
+                                    when (outcomeCode) {
+                                        1 -> callback?.onWriteFinished(writtenRanges)
+                                        2 -> callback?.onWriteFailed(failureMessage)
+                                        else -> callback?.onWriteCancelled()
+                                    }
+                                }
+                            }
+
+                            val remaining = inFlightWrites.decrementAndGet()
+                            if (finishRequested.get() && remaining == 0 && finishedDelivered.compareAndSet(false, true)) {
+                                withContext(mainDispatcher) {
+                                    adapterScope.cancel()
+                                    onAdapterFinished?.invoke()
+                                }
                             }
                         }
                     }
-
-                    if (cancelled || cancellationSignal?.isCanceled == true) {
-                        outcomeCode = 0
-                    } else {
-                        FileOutputStream(fd).use { out ->
-                            pdfDoc.writeTo(out)
-                            out.flush()
-                        }
-                        writtenRanges = computeWrittenPageRanges(writtenIndices, pageCount)
-                        outcomeCode = 1
-                    }
-                } catch (_: CancellationException) {
-                    outcomeCode = 0
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    if (cancellationSignal?.isCanceled == true) {
-                        outcomeCode = 0
-                    } else {
-                        outcomeCode = 2
-                        failureMessage = e.localizedMessage ?: e.message
-                    }
-                } finally {
-                    pdfDoc.close()
                 }
-                if (callbackDone.compareAndSet(false, true)) {
-                    withContext(kotlinx.coroutines.NonCancellable + mainDispatcher) {
-                        when (outcomeCode) {
-                            1 -> callback?.onWriteFinished(writtenRanges)
-                            2 -> callback?.onWriteFailed(failureMessage)
-                            else -> callback?.onWriteCancelled()
-                        }
-                    }
-                }
+                activeWriteJob = job
+                prev
             }
-            activeWriteJob = job
             cancellationSignal?.setOnCancelListener { job.cancel() }
+            job.start()
         }
 
         override fun onFinish() {
-            activeWriteJob?.cancel()
-            activeWriteJob = null
-            adapterScope.cancel()
-            if (finished.compareAndSet(false, true)) {
+            finishRequested.set(true)
+            val jobToCancel = synchronized(stateLock) {
+                activeWriteJob.also { activeWriteJob = null }
+            }
+            jobToCancel?.cancel()
+            if (inFlightWrites.get() == 0 && finishedDelivered.compareAndSet(false, true)) {
+                adapterScope.cancel()
                 onAdapterFinished?.invoke()
             }
             super.onFinish()
@@ -486,18 +538,19 @@ object PrintUtil {
             if (isCancelled()) return null
             val cachePath = File(context.cacheDir, "pdf")
             if (!cachePath.exists()) cachePath.mkdirs()
-            val targetFile = File(cachePath, "${filenamePrefix}_${System.currentTimeMillis()}.pdf")
+            val targetFile = File(cachePath, "${filenamePrefix}_${AtomicExportFileWriter.uniqueExportToken()}.pdf")
             AtomicExportFileWriter.writeAtomically(targetFile, isCancelled) { tmp ->
                 FileOutputStream(tmp).use { out ->
                     pdfDoc.writeTo(out)
                     out.flush()
+                    runCatching { out.fd.sync() }
                 }
             }
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDoc.close()
+            runCatching { pdfDoc.close() }
         }
     }
 
@@ -641,18 +694,19 @@ object PrintUtil {
             if (isCancelled()) return null
             val cachePath = File(context.cacheDir, "pdf")
             if (!cachePath.exists()) cachePath.mkdirs()
-            val targetFile = File(cachePath, "${filenamePrefix}_all_${System.currentTimeMillis()}.pdf")
+            val targetFile = File(cachePath, "${filenamePrefix}_all_${AtomicExportFileWriter.uniqueExportToken()}.pdf")
             AtomicExportFileWriter.writeAtomically(targetFile, isCancelled) { tmp ->
                 FileOutputStream(tmp).use { out ->
                     pdfDoc.writeTo(out)
                     out.flush()
+                    runCatching { out.fd.sync() }
                 }
             }
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDoc.close()
+            runCatching { pdfDoc.close() }
         }
     }
 
@@ -748,18 +802,19 @@ object PrintUtil {
             if (isCancelled()) return null
             val cachePath = File(context.cacheDir, "pdf")
             if (!cachePath.exists()) cachePath.mkdirs()
-            val targetFile = File(cachePath, "${filenamePrefix}_all_${System.currentTimeMillis()}.pdf")
+            val targetFile = File(cachePath, "${filenamePrefix}_all_${AtomicExportFileWriter.uniqueExportToken()}.pdf")
             AtomicExportFileWriter.writeAtomically(targetFile, isCancelled) { tmp ->
                 FileOutputStream(tmp).use { out ->
                     pdfDoc.writeTo(out)
                     out.flush()
+                    runCatching { out.fd.sync() }
                 }
             }
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDoc.close()
+            runCatching { pdfDoc.close() }
         }
     }
 

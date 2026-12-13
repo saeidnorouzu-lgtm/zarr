@@ -88,6 +88,7 @@ object ProductImageStorage {
     private const val MAX_DISPLAY_CACHE_ENTRIES = 512
     private val displayModelCache = LruCache<String, ResolvedImageModel>(MAX_DISPLAY_CACHE_ENTRIES)
     private val inFlightThumbGenerations = ConcurrentHashMap<String, CompletableFuture<File?>>()
+    private val activeThumbTempPaths = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var cachedFilesDirAbsPath: String? = null
@@ -308,29 +309,34 @@ object ProductImageStorage {
             displayModelCache.remove(cacheKey)
         }
 
-        if (preferThumbnail) {
-            resolveThumbnailFile(context, canonical)?.let { thumb ->
-                val model = ResolvedImageModel(
-                    canonicalRef = canonical,
-                    file = thumb,
-                    isThumbnail = true,
-                    fileSizeBytes = thumb.length(),
-                    lastModifiedMs = thumb.lastModified()
-                )
-                displayModelCache.put(cacheKey, model)
-                return model
+        return synchronized(fileMutationLock) {
+            val orig = resolveOriginalFile(context, canonical) ?: run {
+                invalidateCacheForRef(canonical)
+                return@synchronized null
             }
+            if (preferThumbnail) {
+                resolveThumbnailFile(context, canonical)?.let { thumb ->
+                    val model = ResolvedImageModel(
+                        canonicalRef = canonical,
+                        file = thumb,
+                        isThumbnail = true,
+                        fileSizeBytes = thumb.length(),
+                        lastModifiedMs = thumb.lastModified()
+                    )
+                    displayModelCache.put(cacheKey, model)
+                    return@synchronized model
+                }
+            }
+            val model = ResolvedImageModel(
+                canonicalRef = canonical,
+                file = orig,
+                isThumbnail = false,
+                fileSizeBytes = orig.length(),
+                lastModifiedMs = orig.lastModified()
+            )
+            displayModelCache.put(cacheKey, model)
+            model
         }
-        val orig = resolveOriginalFile(context, canonical) ?: return null
-        val model = ResolvedImageModel(
-            canonicalRef = canonical,
-            file = orig,
-            isThumbnail = false,
-            fileSizeBytes = orig.length(),
-            lastModifiedMs = orig.lastModified()
-        )
-        displayModelCache.put(cacheKey, model)
-        return model
     }
 
     /**
@@ -373,17 +379,26 @@ object ProductImageStorage {
         coroutineContext.ensureActive()
         val generatedThumb = ensureThumbnailExistsAsync(context, rawRef)
         coroutineContext.ensureActive()
-        if (generatedThumb != null && generatedThumb.isFile && generatedThumb.length() > 0L) {
+        if (generatedThumb != null) {
             val canonical = normalizeToCanonicalRef(rawRef) ?: return@withContext null
-            val model = ResolvedImageModel(
-                canonicalRef = canonical,
-                file = generatedThumb,
-                isThumbnail = true,
-                fileSizeBytes = generatedThumb.length(),
-                lastModifiedMs = generatedThumb.lastModified()
-            )
-            displayModelCache.put(displayCacheKey(canonical, true), model)
-            return@withContext model
+            val cachedModel = synchronized(fileMutationLock) {
+                val origAlive = resolveOriginalFile(context, canonical) != null
+                if (origAlive && generatedThumb.isFile && generatedThumb.length() > 0L) {
+                    val model = ResolvedImageModel(
+                        canonicalRef = canonical,
+                        file = generatedThumb,
+                        isThumbnail = true,
+                        fileSizeBytes = generatedThumb.length(),
+                        lastModifiedMs = generatedThumb.lastModified()
+                    )
+                    displayModelCache.put(displayCacheKey(canonical, true), model)
+                    model
+                } else {
+                    invalidateCacheForRef(canonical)
+                    null
+                }
+            }
+            if (cachedModel != null) return@withContext cachedModel
         }
         resolveAndCacheModelOnIo(context, rawRef, preferThumbnail = false)
     }
@@ -413,12 +428,14 @@ object ProductImageStorage {
                 val original = resolveOriginalFile(context, canonicalRef)
                 val fileName = extractSafeFileName(canonicalRef)
                 if (original != null && fileName != null) {
-                    val thumbsDir = getThumbsDir(context)
+                    val thumbsDir = File(context.filesDir, THUMBS_DIR_NAME)
                     val targetThumb = File(thumbsDir, thumbnailFileNameFor(fileName))
                     if (isFileStrictlyInsideDir(thumbsDir, targetThumb)) {
                         thumbnailGenerationCount.incrementAndGet()
                         generateThumbnailFromOriginalFile(original, targetThumb)?.also {
-                            invalidateCacheForRef(canonicalRef)
+                            synchronized(fileMutationLock) {
+                                invalidateCacheForRef(canonicalRef)
+                            }
                         }
                     } else null
                 } else null
@@ -489,8 +506,11 @@ object ProductImageStorage {
                     decoded
                 }
                 try {
+                    if (!originalFile.isFile || originalFile.length() <= 0L) return null
                     targetThumbFile.parentFile?.mkdirs()
                     val tempFile = File(targetThumbFile.parentFile, "${targetThumbFile.name}.${System.nanoTime()}.tmp")
+                    val canonicalTmp = runCatching { tempFile.canonicalPath }.getOrElse { tempFile.absolutePath }
+                    activeThumbTempPaths.add(canonicalTmp)
                     try {
                         FileOutputStream(tempFile).use { out ->
                             val ok = thumbBitmap.compress(webpLossyFormat(), THUMB_WEBP_QUALITY, out)
@@ -501,16 +521,26 @@ object ProductImageStorage {
                             out.flush()
                             runCatching { out.fd.sync() }
                         }
-                        atomicMoveToDestination(
-                            tempFile = tempFile,
-                            destFile = targetThumbFile,
-                            expectedSha256 = null,
-                            preserveExistingIfValid = false
-                        )
-                        if (targetThumbFile.exists() && targetThumbFile.length() > 0L) targetThumbFile else null
+                        synchronized(fileMutationLock) {
+                            // بررسی اتمی بقای فایل اصلی زیر قفل fileMutationLock پیش از انتقال تامبنیل (جلوگیری از تامبنیل یتیم)
+                            if (!originalFile.exists() || !originalFile.isFile || originalFile.length() <= 0L) {
+                                tempFile.delete()
+                                return@synchronized null
+                            }
+                            atomicMoveToDestination(
+                                tempFile = tempFile,
+                                destFile = targetThumbFile,
+                                expectedSha256 = null,
+                                preserveExistingIfValid = false
+                            )
+                            if (targetThumbFile.exists() && targetThumbFile.length() > 0L) targetThumbFile else null
+                        }
                     } catch (e: Exception) {
                         tempFile.delete()
                         throw e
+                    } finally {
+                        activeThumbTempPaths.remove(canonicalTmp)
+                        runCatching { if (tempFile.exists()) tempFile.delete() }
                     }
                 } finally {
                     if (thumbBitmap !== decoded) {
@@ -1273,7 +1303,10 @@ object ProductImageStorage {
                     ?.toSet()
                     ?: emptySet()
                 thumbsDir.listFiles()?.forEach { tf ->
-                    if (tf.isFile && (tf.name.endsWith(".tmp") || tf.name !in existingOriginalThumbNames)) {
+                    val canonical = runCatching { tf.canonicalPath }.getOrElse { tf.absolutePath }
+                    if (tf.isFile && canonical !in activeThumbTempPaths &&
+                        (tf.name.endsWith(".tmp") || tf.name !in existingOriginalThumbNames)
+                    ) {
                         tf.delete()
                     }
                 }
@@ -1292,16 +1325,28 @@ object ProductImageStorage {
     private fun deleteImageAndThumbFilesLocked(context: Context, canonicalRef: String): Boolean {
         invalidateCacheForRef(canonicalRef)
         val fileName = extractSafeFileName(canonicalRef) ?: return false
-        val imagesDir = getImagesDir(context)
-        val thumbsDir = getThumbsDir(context)
+        val imagesDir = File(context.filesDir, IMAGES_DIR_NAME)
+        val thumbsDir = File(context.filesDir, THUMBS_DIR_NAME)
         val orig = File(imagesDir, fileName)
-        val thumb = File(thumbsDir, thumbnailFileNameFor(fileName))
+        val thumbName = thumbnailFileNameFor(fileName)
+        val thumb = File(thumbsDir, thumbName)
         var deleted = false
-        if (isFileStrictlyInsideDir(imagesDir, orig) && orig.exists()) {
+        if (imagesDir.isDirectory && isFileStrictlyInsideDir(imagesDir, orig) && orig.exists()) {
             deleted = orig.delete()
         }
-        if (isFileStrictlyInsideDir(thumbsDir, thumb) && thumb.exists()) {
-            thumb.delete()
+        if (thumbsDir.isDirectory) {
+            if (isFileStrictlyInsideDir(thumbsDir, thumb) && thumb.exists()) {
+                thumb.delete()
+            }
+            // پاک‌سازی فایل‌های .tmp هم‌نام تامبنیل در صورت عدم فعالیت هم‌زمان
+            thumbsDir.listFiles()?.forEach { tf ->
+                val canonical = runCatching { tf.canonicalPath }.getOrElse { tf.absolutePath }
+                if (tf.isFile && tf.name.startsWith("$thumbName.") && tf.name.endsWith(".tmp") &&
+                    canonical !in activeThumbTempPaths
+                ) {
+                    tf.delete()
+                }
+            }
         }
         return deleted
     }

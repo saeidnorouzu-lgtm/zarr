@@ -24,7 +24,7 @@ object ShareUtil {
             val cachePath = File(context.cacheDir, "images")
             if (!cachePath.exists()) cachePath.mkdirs()
 
-            val targetFile = File(cachePath, "${filenamePrefix}_${System.currentTimeMillis()}.png")
+            val targetFile = File(cachePath, "${filenamePrefix}_${AtomicExportFileWriter.uniqueExportToken()}.png")
             val savedFile = AtomicExportFileWriter.writeAtomically(targetFile, isCancelled) { tmp ->
                 FileOutputStream(tmp).use { stream ->
                     val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
@@ -32,6 +32,7 @@ object ShareUtil {
                         throw java.io.IOException("فشرده‌سازی تصویر PNG ناموفق بود.")
                     }
                     stream.flush()
+                    runCatching { stream.fd.sync() }
                 }
             } ?: return null
 

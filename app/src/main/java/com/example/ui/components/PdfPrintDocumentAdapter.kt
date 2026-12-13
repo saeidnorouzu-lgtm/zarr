@@ -7,37 +7,49 @@ import android.print.PageRange
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
+import com.example.data.util.PdfPageSubsetter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * آداپتور اختصاصی چاپ فایل PDF برای سیستم PrintManager اندروید با پشتیبانی از قطع استاندارد ISO B6 (PERF-04 / PERF-18):
- * - خواندن و نوشتن فایل PDF را به صورت ناهمزمان روی Dispatchers.IO انجام می‌دهد تا Main Thread مسدود نشود.
- * - CancellationSignal را هم پیش از شروع و هم حین کپی بلوک‌ها بررسی کرده و در صورت لغو Job را فوراً متوقف می‌کند.
- * - تمامی callbackهای Android Print Framework را دقیقاً یک بار و ایمن روی Main Thread فراخوانی می‌کند.
- * - در onFinish تمامی منابع و Coroutineهای فعال را آزاد می‌سازد و فایل منبع در حال چاپ را پیش از اتمام نیاز حذف نمی‌کند.
+ * آداپتور اختصاصی چاپ فایل PDF برای سیستم PrintManager اندروید با پشتیبانی کامل از قرارداد چاپ اندروید (PERF-04 / PERF-18):
+ * - محاسبه واقعی تعداد صفحات در `onLayout` خارج از Main Thread (در صورت نامشخص بودن `pageCount`) و پشتیبانی از لغو/تغییر تنظیمات.
+ * - پشتیبانی کامل از انتخاب صفحات جزئی و غیرپیوسته (`PageRange[]`) در `onWrite` به‌صورت Lossless Vector Subsetting بدون Rasterization.
+ * - بررسی مستمر `CancellationSignal` پیش از شروع و حین پردازش/نوشتن، و فراخوانی تضمینی و تک‌باره callbackها روی Main Thread
+ *   تنها پس از بسته‌شدن کامل استریم‌ها و منابع.
+ * - همگام‌سازی کامل چرخه حیات `onFinish` با عملیات در حال اجرا تا هیچ منبعی پیش از اتمام `onWrite` آزاد نشود.
  */
 class PdfPrintDocumentAdapter(
     private val pdfFile: File,
     private val documentName: String = "فاکتور طلا",
     private val pageCount: Int = PrintDocumentInfo.PAGE_COUNT_UNKNOWN,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val onAdapterFinished: (() -> Unit)? = null
 ) : PrintDocumentAdapter() {
 
     private val adapterScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private var activeLayoutJob: Job? = null
     private var activeWriteJob: Job? = null
+    private val inFlightLayouts = AtomicInteger(0)
+    private val inFlightWrites = AtomicInteger(0)
+    private val finishRequested = AtomicBoolean(false)
+    private val finishedDelivered = AtomicBoolean(false)
+    private val stateLock = Any()
 
     override fun onLayout(
         oldAttributes: PrintAttributes?,
@@ -46,19 +58,99 @@ class PdfPrintDocumentAdapter(
         callback: LayoutResultCallback?,
         extras: Bundle?
     ) {
-        if (cancellationSignal?.isCanceled == true) {
+        if (cancellationSignal?.isCanceled == true || finishRequested.get()) {
             callback?.onLayoutCancelled()
             return
         }
 
-        val resolvedPageCount = if (pageCount > 0) pageCount else PrintDocumentInfo.PAGE_COUNT_UNKNOWN
-        val pdi = PrintDocumentInfo.Builder(documentName)
-            .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
-            .setPageCount(resolvedPageCount)
-            .build()
-
         val changed = oldAttributes == null || oldAttributes != newAttributes
-        callback?.onLayoutFinished(pdi, changed)
+        if (pageCount > 0) {
+            val previousLayout = synchronized(stateLock) {
+                activeLayoutJob.also { activeLayoutJob = null }
+            }
+            previousLayout?.cancel()
+            val pdi = PrintDocumentInfo.Builder(documentName)
+                .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                .setPageCount(pageCount)
+                .build()
+            callback?.onLayoutFinished(pdi, changed)
+            return
+        }
+
+        val callbackCompleted = AtomicBoolean(false)
+        inFlightLayouts.incrementAndGet()
+        val previousLayout = synchronized(stateLock) { activeLayoutJob }
+        val job = adapterScope.launch(ioDispatcher) {
+            var outcomeCode = 0 // 0 = cancelled, 1 = finished, 2 = failed
+            var resolvedCount = PrintDocumentInfo.PAGE_COUNT_UNKNOWN
+            var failureMessage: String? = null
+            try {
+                previousLayout?.cancelAndJoin()
+                if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                    outcomeCode = 0
+                } else if (!pdfFile.exists() || !pdfFile.isFile || pdfFile.length() <= 0L) {
+                    outcomeCode = 2
+                    failureMessage = "فایل PDF آماده چاپ یافت نشد یا خالی است."
+                } else {
+                    val counted = PdfPageSubsetter.countPages(pdfFile) {
+                        cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()
+                    }
+                    if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                        outcomeCode = 0
+                    } else if (counted > 0) {
+                        resolvedCount = counted
+                        outcomeCode = 1
+                    } else {
+                        outcomeCode = 2
+                        failureMessage = "ساختار فایل PDF برای چاپ معتبر نیست."
+                    }
+                }
+            } catch (_: CancellationException) {
+                outcomeCode = 0
+            } catch (_: PdfPageSubsetter.InterruptedWriteException) {
+                outcomeCode = 0
+            } catch (t: Throwable) {
+                if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                    outcomeCode = 0
+                } else {
+                    outcomeCode = 2
+                    failureMessage = t.localizedMessage ?: t.message ?: "خطا در آماده‌سازی چیدمان چاپ PDF"
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    if (callbackCompleted.compareAndSet(false, true)) {
+                        withContext(mainDispatcher) {
+                            when (outcomeCode) {
+                                1 -> {
+                                    val pdi = PrintDocumentInfo.Builder(documentName)
+                                        .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                                        .setPageCount(resolvedCount)
+                                        .build()
+                                    callback?.onLayoutFinished(pdi, changed)
+                                }
+                                2 -> callback?.onLayoutFailed(failureMessage)
+                                else -> callback?.onLayoutCancelled()
+                            }
+                        }
+                    }
+                    val remainingLayouts = inFlightLayouts.decrementAndGet()
+                    if (finishRequested.get() && inFlightWrites.get() == 0 && remainingLayouts == 0) {
+                        if (finishedDelivered.compareAndSet(false, true)) {
+                            withContext(mainDispatcher) {
+                                adapterScope.cancel()
+                                onAdapterFinished?.invoke()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        synchronized(stateLock) {
+            activeLayoutJob = job
+        }
+        cancellationSignal?.setOnCancelListener {
+            job.cancel()
+        }
     }
 
     override fun onWrite(
@@ -67,7 +159,7 @@ class PdfPrintDocumentAdapter(
         cancellationSignal: CancellationSignal?,
         callback: WriteResultCallback?
     ) {
-        if (cancellationSignal?.isCanceled == true) {
+        if (cancellationSignal?.isCanceled == true || finishRequested.get()) {
             callback?.onWriteCancelled()
             return
         }
@@ -82,64 +174,94 @@ class PdfPrintDocumentAdapter(
         }
 
         val callbackCompleted = AtomicBoolean(false)
+        inFlightWrites.incrementAndGet()
+        val previousWrite = synchronized(stateLock) { activeWriteJob }
 
-        activeWriteJob?.cancel()
         val job = adapterScope.launch(ioDispatcher) {
             var outcomeCode = 0 // 0 = cancelled, 1 = finished, 2 = failed
+            var writtenRanges: Array<PageRange> = emptyArray()
             var failureMessage: String? = null
             try {
-                if (cancellationSignal?.isCanceled == true) {
+                previousWrite?.cancelAndJoin()
+                if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
                     outcomeCode = 0
                 } else if (!pdfFile.exists() || !pdfFile.isFile || pdfFile.length() <= 0L) {
                     outcomeCode = 2
                     failureMessage = "فایل PDF آماده چاپ یافت نشد یا خالی است."
                 } else {
-                    var cancelledMidCopy = false
-                    FileInputStream(pdfFile).use { input ->
-                        FileOutputStream(fd).use { output ->
-                            val buffer = ByteArray(16 * 1024)
-                            while (true) {
-                                if (cancellationSignal?.isCanceled == true) {
-                                    cancelledMidCopy = true
-                                    break
-                                }
-                                val bytesRead = input.read(buffer)
-                                if (bytesRead <= 0) break
-                                if (cancellationSignal?.isCanceled == true) {
-                                    cancelledMidCopy = true
-                                    break
-                                }
-                                output.write(buffer, 0, bytesRead)
+                    var writeCloseError: Throwable? = null
+                    var subsetResult: PdfPageSubsetter.SubsetResult? = null
+                    val outStream = FileOutputStream(fd)
+                    try {
+                        subsetResult = PdfPageSubsetter.writeSubsetPdf(
+                            pdfFile = pdfFile,
+                            requestedRanges = pages,
+                            output = outStream,
+                            isCancelled = {
+                                cancellationSignal?.isCanceled == true ||
+                                    !coroutineContext.isActive ||
+                                    finishRequested.get()
                             }
-                            if (!cancelledMidCopy) {
-                                output.flush()
-                            }
+                        )
+                        outStream.flush()
+                    } finally {
+                        try {
+                            outStream.close()
+                        } catch (closeErr: Throwable) {
+                            writeCloseError = closeErr
                         }
                     }
-                    outcomeCode = if (cancelledMidCopy || cancellationSignal?.isCanceled == true) 0 else 1
+                    if (writeCloseError != null &&
+                        cancellationSignal?.isCanceled != true &&
+                        coroutineContext.isActive &&
+                        !finishRequested.get()
+                    ) {
+                        throw writeCloseError!!
+                    }
+                    if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
+                        outcomeCode = 0
+                    } else {
+                        writtenRanges = subsetResult?.writtenRanges ?: arrayOf(PageRange.ALL_PAGES)
+                        outcomeCode = 1
+                    }
                 }
             } catch (_: CancellationException) {
                 outcomeCode = 0
-            } catch (e: Exception) {
-                e.printStackTrace()
-                if (cancellationSignal?.isCanceled == true) {
+            } catch (_: PdfPageSubsetter.InterruptedWriteException) {
+                outcomeCode = 0
+            } catch (t: Throwable) {
+                if (cancellationSignal?.isCanceled == true || !coroutineContext.isActive || finishRequested.get()) {
                     outcomeCode = 0
                 } else {
                     outcomeCode = 2
-                    failureMessage = e.localizedMessage ?: e.message ?: "خطا در ارسال فایل به چاپگر"
+                    failureMessage = t.localizedMessage ?: t.message ?: "خطا در ارسال فایل به چاپگر"
                 }
-            }
-            if (callbackCompleted.compareAndSet(false, true)) {
-                withContext(kotlinx.coroutines.NonCancellable + mainDispatcher) {
-                    when (outcomeCode) {
-                        1 -> callback?.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
-                        2 -> callback?.onWriteFailed(failureMessage)
-                        else -> callback?.onWriteCancelled()
+            } finally {
+                withContext(NonCancellable) {
+                    if (callbackCompleted.compareAndSet(false, true)) {
+                        withContext(mainDispatcher) {
+                            when (outcomeCode) {
+                                1 -> callback?.onWriteFinished(writtenRanges)
+                                2 -> callback?.onWriteFailed(failureMessage)
+                                else -> callback?.onWriteCancelled()
+                            }
+                        }
+                    }
+                    val remainingWrites = inFlightWrites.decrementAndGet()
+                    if (finishRequested.get() && remainingWrites == 0 && inFlightLayouts.get() == 0) {
+                        if (finishedDelivered.compareAndSet(false, true)) {
+                            withContext(mainDispatcher) {
+                                adapterScope.cancel()
+                                onAdapterFinished?.invoke()
+                            }
+                        }
                     }
                 }
             }
         }
-        activeWriteJob = job
+        synchronized(stateLock) {
+            activeWriteJob = job
+        }
 
         cancellationSignal?.setOnCancelListener {
             job.cancel()
@@ -147,9 +269,27 @@ class PdfPrintDocumentAdapter(
     }
 
     override fun onFinish() {
-        activeWriteJob?.cancel()
-        activeWriteJob = null
-        adapterScope.cancel()
+        finishRequested.set(true)
+        val layoutToCancel: Job?
+        val writeToCancel: Job?
+        synchronized(stateLock) {
+            layoutToCancel = activeLayoutJob
+            writeToCancel = activeWriteJob
+            activeLayoutJob = null
+            activeWriteJob = null
+        }
+        layoutToCancel?.cancel()
+        writeToCancel?.cancel()
+        tryInvokeAdapterFinished()
         super.onFinish()
+    }
+
+    private fun tryInvokeAdapterFinished() {
+        if (finishRequested.get() && inFlightWrites.get() == 0 && inFlightLayouts.get() == 0) {
+            if (finishedDelivered.compareAndSet(false, true)) {
+                adapterScope.cancel()
+                onAdapterFinished?.invoke()
+            }
+        }
     }
 }

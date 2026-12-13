@@ -331,7 +331,7 @@ object InventoryReportUtil {
         if (items.isEmpty() || isCancelled()) return null
         return try {
             val reportsDir = File(context.cacheDir, "reports").apply { if (!exists()) mkdirs() }
-            val file = File(reportsDir, "inventory_report_${System.currentTimeMillis()}.csv")
+            val file = File(reportsDir, "inventory_report_${AtomicExportFileWriter.uniqueExportToken()}.csv")
 
             AtomicExportFileWriter.writeAtomically(file, isCancelled) { tmp ->
                 FileOutputStream(tmp).use { fos ->
@@ -428,7 +428,7 @@ object InventoryReportUtil {
         val pdfDocument = PdfDocument()
         return try {
             val reportsDir = File(context.cacheDir, "reports").apply { if (!exists()) mkdirs() }
-            val file = File(reportsDir, "inventory_report_${System.currentTimeMillis()}.pdf")
+            val file = File(reportsDir, "inventory_report_${AtomicExportFileWriter.uniqueExportToken()}.pdf")
 
             // ابعاد استاندارد برگه A4 (عرض: 595، ارتفاع: 842 پیکسل/پوینت)
             val pageWidth = 595
@@ -576,13 +576,14 @@ object InventoryReportUtil {
                 FileOutputStream(tmp).use { out ->
                     pdfDocument.writeTo(out)
                     out.flush()
+                    runCatching { out.fd.sync() }
                 }
             }
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -618,7 +619,7 @@ object InventoryReportUtil {
         if (isCancelled()) return null
         return try {
             val reportsDir = File(context.cacheDir, "reports").apply { if (!exists()) mkdirs() }
-            val file = File(reportsDir, "stocktaking_audit_${System.currentTimeMillis()}.csv")
+            val file = File(reportsDir, "stocktaking_audit_${AtomicExportFileWriter.uniqueExportToken()}.csv")
 
             val expectedUnits = expectedItems.sumOf { resolveAuditUnitCount(it) }
             val expectedWeight = expectedItems.sumOf { InventoryStockChecker.resolveEffectiveNetWeight(it) }
@@ -751,7 +752,7 @@ object InventoryReportUtil {
         val pdfDocument = PdfDocument()
         return try {
             val reportsDir = File(context.cacheDir, "reports").apply { if (!exists()) mkdirs() }
-            val file = File(reportsDir, "stocktaking_audit_${System.currentTimeMillis()}.pdf")
+            val file = File(reportsDir, "stocktaking_audit_${AtomicExportFileWriter.uniqueExportToken()}.pdf")
             val pageWidth = 595
             val pageHeight = 842
 
@@ -1009,13 +1010,14 @@ object InventoryReportUtil {
                 FileOutputStream(tmp).use { out ->
                     pdfDocument.writeTo(out)
                     out.flush()
+                    runCatching { out.fd.sync() }
                 }
             }
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 

@@ -1,7 +1,9 @@
 package com.example.data.util
 
 import android.content.Context
+import android.os.Build
 import android.widget.Toast
+import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -34,23 +36,30 @@ import com.example.ui.theme.GoldPrimary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 /**
  * هماهنگ‌کننده ایمن تولید و تحویل اسناد (PDF / Excel / CSV / چاپ / لیبل) خارج از Main Thread (PERF-04 / PERF-18):
- * - جلوگیری از اجرای هم‌زمان چند درخواست یکسان (Single-Flight / Deduplication) در برابر کلیک‌های متوالی
- * - تفکیک کامل تولید فایل (Dispatchers.Default / IO) از عملیات رابط کاربری (Share / Print / Toast روی Main)
- * - پشتیبانی کامل از لغو ایمن عملیات و پاک‌سازی خودکار فایل‌های موقت هنگام لغو یا خطا
- * - بررسی اعتبار Snapshot پیش از شروع و پیش از ارائه نتیجه (جلوگیری از خروجی با داده قدیمی پس از تغییر فیلتر/قیمت)
+ * - حفظ مالکیت انحصاری Single-Flight (`activeJob`) تا پایان کامل عملیات پس‌زمینه و پاک‌سازی I/O روی `Dispatchers.IO`.
+ * - تفکیک کامل تولید، بررسی وجود/اندازه و حذف فایل (روی `computeDispatcher`/`ioDispatcher`) از تحویل نهایی (`Main`).
+ * - پشتیبانی از لغو در هر مرحله (پیش از شروع بدنه Coroutine، حین رسم، حین نوشتن و پس از تولید فایل).
+ * - بررسی اعتبار Snapshot پیش از شروع و پیش از ارائه نتیجه (جلوگیری از خروجی با داده قدیمی پس از تغییر فیلتر/قیمت).
  */
 @Stable
 class DocumentExportController(
@@ -60,6 +69,9 @@ class DocumentExportController(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
 ) {
     var isExporting by mutableStateOf(false)
+        private set
+
+    var isCancelling by mutableStateOf(false)
         private set
 
     var activeLabel by mutableStateOf<String?>(null)
@@ -74,47 +86,54 @@ class DocumentExportController(
     private var activeCancelCallback: (() -> Unit)? = null
 
     /**
-     * آیا یک عملیات با کلید مشخص یا به‌طور کلی در این کنترلر در حال اجراست؟
+     * آیا یک عملیات با کلید مشخص یا به‌طور کلی (از جمله در مرحله لغو و پاک‌سازی I/O) فعال است؟
      */
     fun isRunning(key: String? = null): Boolean = synchronized(lock) {
-        val job = activeJob
-        if (job == null || !job.isActive) return false
+        val job = activeJob ?: return false
+        if (!job.isActive && !isCancelling) return false
         key == null || activeKey == key
     }
 
     /**
-     * لغو ایمن عملیات در حال اجرا (مثلاً با کلیک روی دکمه لغو یا هنگام بسته شدن دیالوگ).
+     * لغو ایمن عملیات در حال اجرا بدون رهاسازی زودهنگام مالکیت Single-Flight:
+     * وضعیت [isExporting] و مالکیت صف تا پایان کامل پاک‌سازی I/O و اتمام [activeJob] حفظ می‌شوند
+     * و [isCancelling] تا اتمام لغو برابر `true` می‌ماند.
      */
     fun cancelActive(notifyCancel: Boolean = true) {
         val jobToCancel: Job?
-        val cancelCb: (() -> Unit)?
         synchronized(lock) {
-            activeCancelFlag?.set(true)
             jobToCancel = activeJob
-            cancelCb = if (notifyCancel) activeCancelCallback else null
-            activeJob = null
-            activeCancelFlag = null
-            activeCancelCallback = null
-            activeKey = null
-            activeLabel = null
-            isExporting = false
+            if (jobToCancel == null) {
+                isExporting = false
+                isCancelling = false
+                activeKey = null
+                activeLabel = null
+                activeCancelFlag = null
+                activeCancelCallback = null
+                return
+            }
+            activeCancelFlag?.set(true)
+            if (!notifyCancel) {
+                activeCancelCallback = null
+            }
+            isCancelling = true
         }
         jobToCancel?.cancel()
-        cancelCb?.invoke()
+    }
+
+    private suspend fun safeDeleteUndeliveredOnIo(file: File?) {
+        if (file == null) return
+        withContext(NonCancellable + ioDispatcher) {
+            runCatching {
+                if (file.exists()) {
+                    file.delete()
+                }
+            }
+        }
     }
 
     /**
      * اجرای یک عملیات تولید فایل خارج از Main Thread و تحویل نتیجه روی Main Thread.
-     *
-     * @param key کلید یکتای عملیات جهت جلوگیری از اجرای هم‌زمان تکراری در کلیک‌های متوالی
-     * @param label عنوان فارسی جهت نمایش وضعیت Loading به کاربر
-     * @param snapshotValidator تابع بررسی اعتبار Snapshot (اگر پیش از شروع یا پیش از تحویل false شود، خروجی منقضی لغو و پاک‌سازی می‌شود)
-     * @param useIoDispatcher اگر true باشد عملیات تولید روی [ioDispatcher] وگرنه روی [computeDispatcher] اجرا می‌شود
-     * @param producer تولید فایل واقعی؛ از طریق لامبدای [isCancelled] باید لغو را چک کند
-     * @param onReady تحویل فایل نهایی روی Main Thread (اشتراک‌گذاری یا چاپ)؛ فقط پس از تکمیل واقعی و معتبر بودن فایل فراخوانی می‌شود
-     * @param onError نمایش پیام خطا روی Main Thread
-     * @param onStaleSnapshot واکنش اختیاری در صورت تغییر فیلتر/بازه/قیمت حین تولید سند
-     * @param onCancel واکنش اختیاری هنگام لغو صریح عملیات توسط کاربر
      */
     fun launchFileExport(
         key: String,
@@ -133,76 +152,138 @@ class DocumentExportController(
         }
 
         val cancelFlag = AtomicBoolean(false)
+        val cleanupDone = AtomicBoolean(false)
+        val cancelNotified = AtomicBoolean(false)
+
+        lateinit var job: Job
+        val targetDispatcher = if (useIoDispatcher) ioDispatcher else computeDispatcher
         synchronized(lock) {
-            if (activeJob?.isActive == true) {
-                // کلیک تکراری روی عملیات در حال اجرا را نادیده می‌گیریم تا چند فایل تکراری ساخته نشود
+            if (activeJob != null) {
                 return false
             }
             activeCancelFlag = cancelFlag
             activeCancelCallback = onCancel
             activeKey = key
             activeLabel = label
+            isCancelling = false
             isExporting = true
+            job = scope.launch(mainDispatcher, start = CoroutineStart.LAZY) {
+                var producedFile: File? = null
+                var deliveredToCaller = false
+                var cancelledExecution = false
+                try {
+                    if (cancelFlag.get() || !coroutineContext.isActive) {
+                        cancelledExecution = true
+                        return@launch
+                    }
+
+                    val pair = withContext(targetDispatcher) {
+                        coroutineContext.ensureActive()
+                        val generated = producer { cancelFlag.get() || !coroutineContext.isActive }
+                        producedFile = generated
+                        if (cancelFlag.get() || !coroutineContext.isActive) {
+                            generated to false
+                        } else {
+                            val validFile = withContext(ioDispatcher) {
+                                generated != null && generated.exists() && generated.isFile && generated.length() > 0L
+                            }
+                            generated to validFile
+                        }
+                    }
+
+                    val file = pair.first
+                    val isValidFile = pair.second
+                    producedFile = file
+
+                    if (cancelFlag.get() || !coroutineContext.isActive) {
+                        cancelledExecution = true
+                        return@launch
+                    }
+
+                    if (snapshotValidator != null && !snapshotValidator()) {
+                        safeDeleteUndeliveredOnIo(file)
+                        producedFile = null
+                        onStaleSnapshot?.invoke()
+                        return@launch
+                    }
+
+                    if (file != null && isValidFile) {
+                        deliveredToCaller = true
+                        onReady(file)
+                    } else {
+                        safeDeleteUndeliveredOnIo(file)
+                        producedFile = null
+                        onError?.invoke(null)
+                    }
+                } catch (_: CancellationException) {
+                    cancelledExecution = true
+                } catch (t: Throwable) {
+                    safeDeleteUndeliveredOnIo(producedFile)
+                    producedFile = null
+                    if (cancelFlag.get()) {
+                        cancelledExecution = true
+                    } else {
+                        onError?.invoke(t)
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        if (!deliveredToCaller) {
+                            safeDeleteUndeliveredOnIo(producedFile)
+                        }
+                        val cancelCb: (() -> Unit)? = synchronized(lock) {
+                            val shouldNotify = (cancelledExecution || cancelFlag.get()) && cancelNotified.compareAndSet(false, true)
+                            val cb = if (shouldNotify) activeCancelCallback else null
+                            if (activeCancelFlag === cancelFlag) {
+                                activeJob = null
+                                activeCancelFlag = null
+                                activeCancelCallback = null
+                                activeKey = null
+                                activeLabel = null
+                                isCancelling = false
+                                isExporting = false
+                            }
+                            cleanupDone.set(true)
+                            cb
+                        }
+                        if (cancelCb != null) {
+                            withContext(mainDispatcher) {
+                                cancelCb.invoke()
+                            }
+                        }
+                    }
+                }
+            }
+            activeJob = job
         }
 
-        val targetDispatcher = if (useIoDispatcher) ioDispatcher else computeDispatcher
-        val job = scope.launch(mainDispatcher) {
-            var producedFile: File? = null
-            try {
-                val file = withContext(targetDispatcher) {
-                    coroutineContext.ensureActive()
-                    val generated = producer { cancelFlag.get() || activeJob?.isCancelled == true }
-                    producedFile = generated
-                    if (cancelFlag.get()) {
-                        generated?.let { runCatching { if (it.exists()) it.delete() } }
-                    }
-                    generated
-                }
-                producedFile = file
-
-                // بررسی مجدد لغو و اعتبار Snapshot پیش از ارائه فایل به کاربر
-                coroutineContext.ensureActive()
-                if (cancelFlag.get()) {
-                    file?.let { runCatching { if (it.exists()) it.delete() } }
-                    return@launch
-                }
-                if (snapshotValidator != null && !snapshotValidator()) {
-                    // Snapshot در حین تولید منقضی شده است؛ فایل موقت/منقضی را ارائه نده و پاک کن
-                    file?.let { runCatching { if (it.exists()) it.delete() } }
-                    onStaleSnapshot?.invoke()
-                    return@launch
-                }
-
-                if (file != null && file.exists() && file.length() > 0L) {
-                    onReady(file)
-                } else {
-                    onError?.invoke(null)
-                }
-            } catch (ce: CancellationException) {
-                // در صورت لغو پس از ساخت اما پیش از تحویل، فایل تحویل‌نشده پاک شود
-                producedFile?.let { runCatching { if (it.exists()) it.delete() } }
-                throw ce
-            } catch (t: Throwable) {
-                producedFile?.let { runCatching { if (it.exists()) it.delete() } }
-                onError?.invoke(t)
-            } finally {
-                synchronized(lock) {
+        // تضمین آزادسازی مالکیت و تحویل onCancel حتی اگر Job پیش از ورود به بدنه Coroutine لغو شود
+        job.invokeOnCompletion { _ ->
+            if (!cleanupDone.get()) {
+                val preStartCb: (() -> Unit)? = synchronized(lock) {
+                    val cb = if (cancelFlag.get() && cancelNotified.compareAndSet(false, true)) {
+                        activeCancelCallback
+                    } else null
                     if (activeCancelFlag === cancelFlag) {
                         activeJob = null
                         activeCancelFlag = null
                         activeCancelCallback = null
                         activeKey = null
                         activeLabel = null
+                        isCancelling = false
                         isExporting = false
+                    }
+                    cleanupDone.set(true)
+                    cb
+                }
+                if (preStartCb != null) {
+                    scope.launch(NonCancellable + mainDispatcher) {
+                        preStartCb.invoke()
                     }
                 }
             }
         }
-        synchronized(lock) {
-            if (activeCancelFlag === cancelFlag) {
-                activeJob = job
-            }
-        }
+
+        job.start()
         return true
     }
 
@@ -226,68 +307,131 @@ class DocumentExportController(
         }
 
         val cancelFlag = AtomicBoolean(false)
+        val cleanupDone = AtomicBoolean(false)
+        val cancelNotified = AtomicBoolean(false)
+
+        lateinit var job: Job
+        val targetDispatcher = if (useIoDispatcher) ioDispatcher else computeDispatcher
         synchronized(lock) {
-            if (activeJob?.isActive == true) {
+            if (activeJob != null) {
                 return false
             }
             activeCancelFlag = cancelFlag
             activeCancelCallback = onCancel
             activeKey = key
             activeLabel = label
+            isCancelling = false
             isExporting = true
+            job = scope.launch(mainDispatcher, start = CoroutineStart.LAZY) {
+                var cancelledExecution = false
+                try {
+                    if (cancelFlag.get() || !coroutineContext.isActive) {
+                        cancelledExecution = true
+                        return@launch
+                    }
+                    val result = withContext(targetDispatcher) {
+                        coroutineContext.ensureActive()
+                        producer { cancelFlag.get() || !coroutineContext.isActive }
+                    }
+                    if (cancelFlag.get() || !coroutineContext.isActive) {
+                        cancelledExecution = true
+                        return@launch
+                    }
+                    if (snapshotValidator != null && !snapshotValidator()) {
+                        onStaleSnapshot?.invoke()
+                        return@launch
+                    }
+                    if (result != null) {
+                        onReady(result)
+                    } else {
+                        onError?.invoke(null)
+                    }
+                } catch (_: CancellationException) {
+                    cancelledExecution = true
+                } catch (t: Throwable) {
+                    if (cancelFlag.get()) {
+                        cancelledExecution = true
+                    } else {
+                        onError?.invoke(t)
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        val cancelCb: (() -> Unit)? = synchronized(lock) {
+                            val shouldNotify = (cancelledExecution || cancelFlag.get()) && cancelNotified.compareAndSet(false, true)
+                            val cb = if (shouldNotify) activeCancelCallback else null
+                            if (activeCancelFlag === cancelFlag) {
+                                activeJob = null
+                                activeCancelFlag = null
+                                activeCancelCallback = null
+                                activeKey = null
+                                activeLabel = null
+                                isCancelling = false
+                                isExporting = false
+                            }
+                            cleanupDone.set(true)
+                            cb
+                        }
+                        if (cancelCb != null) {
+                            withContext(mainDispatcher) {
+                                cancelCb.invoke()
+                            }
+                        }
+                    }
+                }
+            }
+            activeJob = job
         }
 
-        val targetDispatcher = if (useIoDispatcher) ioDispatcher else computeDispatcher
-        val job = scope.launch(mainDispatcher) {
-            try {
-                val result = withContext(targetDispatcher) {
-                    coroutineContext.ensureActive()
-                    producer { cancelFlag.get() || activeJob?.isCancelled == true }
-                }
-                coroutineContext.ensureActive()
-                if (cancelFlag.get()) return@launch
-                if (snapshotValidator != null && !snapshotValidator()) {
-                    onStaleSnapshot?.invoke()
-                    return@launch
-                }
-                if (result != null) {
-                    onReady(result)
-                } else {
-                    onError?.invoke(null)
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                onError?.invoke(t)
-            } finally {
-                synchronized(lock) {
+        job.invokeOnCompletion { _ ->
+            if (!cleanupDone.get()) {
+                val preStartCb: (() -> Unit)? = synchronized(lock) {
+                    val cb = if (cancelFlag.get() && cancelNotified.compareAndSet(false, true)) {
+                        activeCancelCallback
+                    } else null
                     if (activeCancelFlag === cancelFlag) {
                         activeJob = null
                         activeCancelFlag = null
                         activeCancelCallback = null
                         activeKey = null
                         activeLabel = null
+                        isCancelling = false
                         isExporting = false
+                    }
+                    cleanupDone.set(true)
+                    cb
+                }
+                if (preStartCb != null) {
+                    scope.launch(NonCancellable + mainDispatcher) {
+                        preStartCb.invoke()
                     }
                 }
             }
         }
-        synchronized(lock) {
-            if (activeCancelFlag === cancelFlag) {
-                activeJob = job
-            }
-        }
+
+        job.start()
         return true
     }
 }
 
 /**
- * ابزار سراسری نوشتن اتمی فایل‌های خروجی (PDF / Excel / CSV / PNG) برای جلوگیری کامل از ایجاد فایل ناقص
- * در صورت خطای دیسک یا لغو عملیات در میانه کار.
+ * ابزار سراسری نوشتن کاملاً اتمی فایل‌های خروجی (PDF / Excel / CSV / PNG):
+ * - هرگز فایل مقصد قبلی را پیش از تکمیل و همگام‌سازی کامل فایل `.tmp` حذف نمی‌کند.
+ * - هرگز از کپی مستقیم روی فایل مقصد (copy fallback) استفاده نمی‌کند.
+ * - مسیرهای `.tmp` فعال را در [activeTempPaths] ثبت می‌کند تا پاک‌سازی فایل‌های یتیم به خروجی‌های هم‌زمان آسیب نزند.
  */
 object AtomicExportFileWriter {
 
     private val activeGlobalKeys = ConcurrentHashMap.newKeySet<String>()
+    private val activeTempPaths = ConcurrentHashMap.newKeySet<String>()
+    private val exportFilenameSeq = AtomicLong(0L)
+    private val tempFileSeq = AtomicLong(0L)
+
+    @VisibleForTesting
+    @Volatile
+    internal var moveOverrideForTest: ((tempFile: File, finalFile: File) -> Boolean)? = null
+
+    fun uniqueExportToken(): String =
+        "${System.currentTimeMillis()}_${exportFilenameSeq.incrementAndGet()}"
 
     fun tryAcquireGlobalKey(key: String): Boolean = activeGlobalKeys.add(key)
 
@@ -295,9 +439,59 @@ object AtomicExportFileWriter {
         activeGlobalKeys.remove(key)
     }
 
+    @PublishedApi
+    internal fun registerActiveTempFile(tempFile: File): String {
+        val canonical = runCatching { tempFile.canonicalPath }.getOrElse { tempFile.absolutePath }
+        activeTempPaths.add(canonical)
+        return canonical
+    }
+
+    @PublishedApi
+    internal fun unregisterActiveTempFile(canonicalPath: String) {
+        activeTempPaths.remove(canonicalPath)
+    }
+
+    @PublishedApi
+    internal fun nextTempFile(parent: File, finalFileName: String): File =
+        File(parent, "${finalFileName}.${System.nanoTime()}_${tempFileSeq.incrementAndGet()}.tmp")
+
+    @PublishedApi
+    internal fun syncAndAtomicMove(tempFile: File, finalFile: File): Boolean {
+        val tempParent = runCatching { tempFile.parentFile?.canonicalFile }.getOrNull()
+        val finalParent = runCatching { finalFile.parentFile?.canonicalFile }.getOrNull()
+        if (tempParent == null || finalParent == null || tempParent != finalParent) {
+            return false
+        }
+        // تضمین ثبت داده‌های tempFile روی دیسک پیش از انتقال اتمی
+        runCatching {
+            FileOutputStream(tempFile, true).use { fos ->
+                fos.fd.sync()
+            }
+        }
+        val overrideHook = moveOverrideForTest
+        if (overrideHook != null) {
+            return runCatching { overrideHook.invoke(tempFile, finalFile) }.getOrDefault(false)
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                Files.move(
+                    tempFile.toPath(),
+                    finalFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+                true
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            tempFile.renameTo(finalFile)
+        }
+    }
+
     /**
-     * نوشتن فایل در یک مسیر موقت `.tmp` هم‌فایل‌سیستم و انتقال اتمی به [finalFile] فقط در صورت موفقیت کامل.
-     * در صورت لغو یا بروز هرگونه استثنا، فایل `.tmp` بلافاصله حذف می‌شود و [finalFile] ناقص باقی نمی‌ماند.
+     * نوشتن فایل در یک مسیر موقت `.tmp` هم‌فایل‌سیستم و انتقال اتمی به [finalFile] فقط پس از تکمیل و Sync کامل.
+     * در صورت لغو یا بروز هرگونه استثنا یا شکست انتقال اتمی، فقط فایل `.tmp` حذف می‌شود و هرگز به [finalFile] قبلی آسیب نمی‌رسد.
      */
     inline fun writeAtomically(
         finalFile: File,
@@ -308,35 +502,24 @@ object AtomicExportFileWriter {
         if (!parent.exists()) {
             parent.mkdirs()
         }
-        val tempFile = File(parent, "${finalFile.name}.${System.nanoTime()}.tmp")
+        val tempFile = nextTempFile(parent, finalFile.name)
+        val activeToken = registerActiveTempFile(tempFile)
         var succeeded = false
         try {
             if (isCancelled()) return null
             writerBlock(tempFile)
             if (isCancelled()) return null
-            if (!tempFile.exists() || tempFile.length() <= 0L) {
+            if (!tempFile.exists() || !tempFile.isFile || tempFile.length() <= 0L) {
                 return null
             }
-            if (finalFile.exists() && !finalFile.delete()) {
-                // fallback if finalFile exists on some filesystems
-            }
-            if (!tempFile.renameTo(finalFile)) {
-                // fallback copy-then-delete if rename across same dir failed unexpectedly
-                tempFile.inputStream().use { input ->
-                    finalFile.outputStream().use { output ->
-                        input.copyTo(output, bufferSize = 16 * 1024)
-                        output.flush()
-                    }
-                }
-                tempFile.delete()
-            }
-            if (isCancelled()) {
-                runCatching { finalFile.delete() }
+            if (isCancelled()) return null
+            if (!syncAndAtomicMove(tempFile, finalFile)) {
                 return null
             }
-            succeeded = finalFile.exists() && finalFile.length() > 0L
+            succeeded = finalFile.exists() && finalFile.isFile && finalFile.length() > 0L
             return if (succeeded) finalFile else null
         } finally {
+            unregisterActiveTempFile(activeToken)
             if (!succeeded) {
                 runCatching { if (tempFile.exists()) tempFile.delete() }
             }
@@ -366,7 +549,7 @@ object AtomicExportFileWriter {
     }
 
     /**
-     * پاک‌سازی ایمن فایل‌های `.tmp` یتیم در پوشه‌های خروجی (بدون دست زدن به فایل‌های نهایی در حال چاپ/اشتراک‌گذاری).
+     * پاک‌سازی ایمن فایل‌های `.tmp` یتیم در پوشه‌های خروجی (با حفظ کامل فایل‌های `.tmp` فعال در حال تولید و فایل‌های نهایی).
      */
     fun cleanupOrphanTempFiles(context: Context, maxAgeMs: Long = 60_000L): Int {
         val dirs = listOf(
@@ -381,9 +564,12 @@ object AtomicExportFileWriter {
         for (dir in dirs) {
             if (!dir.exists() || !dir.isDirectory) continue
             dir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.endsWith(".tmp") && (now - f.lastModified() >= maxAgeMs)) {
-                    if (runCatching { f.delete() }.getOrDefault(false)) {
-                        deleted++
+                if (f.isFile && f.name.endsWith(".tmp")) {
+                    val canonical = runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+                    if (canonical !in activeTempPaths && (now - f.lastModified() >= maxAgeMs)) {
+                        if (runCatching { f.delete() }.getOrDefault(false)) {
+                            deleted++
+                        }
                     }
                 }
             }
@@ -439,7 +625,11 @@ fun DocumentExportProgressBanner(
                 modifier = Modifier.size(16.dp)
             )
             Text(
-                text = controller.activeLabel ?: "در حال آماده‌سازی سند...",
+                text = if (controller.isCancelling) {
+                    "در حال لغو عملیات..."
+                } else {
+                    controller.activeLabel ?: "در حال آماده‌سازی سند..."
+                },
                 color = GoldPrimary,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Bold,
@@ -449,11 +639,12 @@ fun DocumentExportProgressBanner(
         }
         TextButton(
             onClick = { controller.cancelActive() },
+            enabled = !controller.isCancelling,
             modifier = Modifier.testTag("document_export_cancel_button")
         ) {
             Text(
                 text = "لغو",
-                color = Color(0xFFEF4444),
+                color = if (controller.isCancelling) Color(0xFF9CA3AF) else Color(0xFFEF4444),
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Bold
             )

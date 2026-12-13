@@ -122,6 +122,7 @@ object PdfExportHelper {
             FileOutputStream(tmp).use { fos ->
                 pdfDocument.writeTo(fos)
                 fos.flush()
+                runCatching { fos.fd.sync() }
             }
         }
     }
@@ -1787,7 +1788,7 @@ object PdfExportHelper {
             if (isCancelled()) return null
             val safeCustomerName = invoice.customerName.replace(" ", "_").ifBlank { "مشتری" }
             val invoiceTypeTitle = if (isBuyInvoice) "خرید" else "فروش"
-            val fileName = "فاکتور_${invoiceTypeTitle}_${safeCustomerName}_${invoice.invoiceNumber}.pdf"
+            val fileName = "فاکتور_${invoiceTypeTitle}_${safeCustomerName}_${invoice.invoiceNumber}_${AtomicExportFileWriter.uniqueExportToken()}.pdf"
             writePdfDocumentAtomically(context, pdfDocument, fileName, isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
@@ -1795,7 +1796,7 @@ object PdfExportHelper {
         } finally {
             cornerFlowers?.close()
             sellerLogoBitmap?.let { if (!it.isRecycled) it.recycle() }
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -2253,13 +2254,13 @@ object PdfExportHelper {
 
             pdfDocument.finishPage(page)
 
-            writePdfDocumentAtomically(context, pdfDocument, "Invoice_${System.currentTimeMillis()}.pdf", isCancelled = isCancelled)
+            writePdfDocumentAtomically(context, pdfDocument, "Invoice_${AtomicExportFileWriter.uniqueExportToken()}.pdf", isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
             sellerLogoBitmap?.let { if (!it.isRecycled) it.recycle() }
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -2578,12 +2579,12 @@ object PdfExportHelper {
 
             pdfDocument.finishPage(page)
 
-            writePdfDocumentAtomically(context, pdfDocument, "Invoice_${item.id}_${System.currentTimeMillis()}.pdf", isCancelled = isCancelled)
+            writePdfDocumentAtomically(context, pdfDocument, "Invoice_${item.id}_${AtomicExportFileWriter.uniqueExportToken()}.pdf", isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -2808,12 +2809,12 @@ object PdfExportHelper {
                 pdfDocument.finishPage(page)
             }
 
-            writePdfDocumentAtomically(context, pdfDocument, "All_Gold_Invoices_${System.currentTimeMillis()}.pdf", isCancelled = isCancelled)
+            writePdfDocumentAtomically(context, pdfDocument, "All_Gold_Invoices_${AtomicExportFileWriter.uniqueExportToken()}.pdf", isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -3134,13 +3135,13 @@ object PdfExportHelper {
 
             if (isCancelled()) return null
             val sanitizedTitle = item.title.filter { it.isLetterOrDigit() }.take(25)
-            val fileName = "News_${sanitizedTitle.ifEmpty { "Report" }}_${System.currentTimeMillis()}.pdf"
+            val fileName = "News_${sanitizedTitle.ifEmpty { "Report" }}_${AtomicExportFileWriter.uniqueExportToken()}.pdf"
             writePdfDocumentAtomically(context, pdfDocument, fileName, isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -3595,13 +3596,13 @@ object PdfExportHelper {
 
             if (isCancelled()) return null
             val sanitizedTitle = itemName.replace("[^a-zA-Z0-9آ-ی]+".toRegex(), "_").trim('_')
-            val fileName = "Chart_${sanitizedTitle.ifEmpty { "Price" }}_${System.currentTimeMillis()}.pdf"
+            val fileName = "Chart_${sanitizedTitle.ifEmpty { "Price" }}_${AtomicExportFileWriter.uniqueExportToken()}.pdf"
             writePdfDocumentAtomically(context, pdfDocument, fileName, isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -4171,14 +4172,14 @@ object PdfExportHelper {
             writePdfDocumentAtomically(
                 context = context,
                 pdfDocument = pdfDocument,
-                fileName = "گزارش_فروش_زرنگر_${System.currentTimeMillis()}.pdf",
+                fileName = "گزارش_فروش_زرنگر_${AtomicExportFileWriter.uniqueExportToken()}.pdf",
                 isCancelled = isCancelled
             )
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -4263,7 +4264,7 @@ object PdfExportHelper {
 
         return try {
             val cacheDir = File(context.cacheDir, "excel_reports")
-            val fileName = "گزارش_فروش_زرنگر_${System.currentTimeMillis()}.xls"
+            val fileName = "گزارش_فروش_زرنگر_${AtomicExportFileWriter.uniqueExportToken()}.xls"
 
             val summary = SalesDetailedReportSummary.calculate(
                 invoices = salesInvoices,
@@ -5003,14 +5004,14 @@ object PdfExportHelper {
             writePdfDocumentAtomically(
                 context = context,
                 pdfDocument = pdfDocument,
-                fileName = "ترازنامه_طلا_${System.currentTimeMillis()}.pdf",
+                fileName = "ترازنامه_طلا_${AtomicExportFileWriter.uniqueExportToken()}.pdf",
                 isCancelled = isCancelled
             )
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
@@ -5064,7 +5065,7 @@ object PdfExportHelper {
         if (isCancelled()) return null
         return try {
             val cacheDir = File(context.cacheDir, "excel_reports")
-            val fileName = "ترازنامه_طلا_زرنگر_${System.currentTimeMillis()}.csv"
+            val fileName = "ترازنامه_طلا_زرنگر_${AtomicExportFileWriter.uniqueExportToken()}.csv"
 
             AtomicExportFileWriter.writeAtomically(
                 targetDir = cacheDir,
@@ -5821,14 +5822,14 @@ object PdfExportHelper {
 
             if (isCancelled()) return null
             val safeCustomerName = receipt.customerName.replace(" ", "_").ifBlank { "مشتری" }
-            val fileName = "رسید_عودت_وجه_${safeCustomerName}_${receipt.refundReceiptNumber}.pdf"
+            val fileName = "رسید_عودت_وجه_${safeCustomerName}_${receipt.refundReceiptNumber}_${AtomicExportFileWriter.uniqueExportToken()}.pdf"
             writePdfDocumentAtomically(context, pdfDocument, fileName, isCancelled = isCancelled)
         } catch (e: Exception) {
             e.printStackTrace()
             null
         } finally {
             sellerLogoBitmap?.takeIf { !it.isRecycled }?.recycle()
-            pdfDocument.close()
+            runCatching { pdfDocument.close() }
         }
     }
 
