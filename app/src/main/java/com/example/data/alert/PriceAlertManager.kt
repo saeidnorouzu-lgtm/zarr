@@ -40,6 +40,11 @@ object PriceAlertManager {
     const val CHECK_INTERVAL_MS = 3 * 60 * 1000L // 3 minutes for AlarmManager when active
     private const val ALARM_REQUEST_CODE = 9988
 
+    private data class VerifiedQuote(
+        val price: Double,
+        val sourceTimestamp: Long
+    )
+
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val checkMutex = Mutex()
     private val backgroundCheckSingleFlight = com.example.data.api.SingleFlightGroup<String, Int>()
@@ -344,19 +349,17 @@ object PriceAlertManager {
 
         val now = clockMsProvider()
         val distinctSymbols = activeAlerts.map { it.symbolKey }.distinct()
-        val latestVerifiedFreshPrices = mutableMapOf<String, Double>()
+        val latestVerifiedFreshPrices = mutableMapOf<String, VerifiedQuote>()
 
-        if (knownPrices != null) {
+        if (knownPrices != null && knownPriceTimestamps != null) {
             for ((sym, p) in knownPrices) {
                 if (p > 0.0 && p.isFinite()) {
-                    val isFreshKnown = if (knownPriceTimestamps != null) {
-                        val ts = knownPriceTimestamps[sym] ?: 0L
-                        com.example.ui.viewmodel.GoldCalculatorViewModel.isPriceFresh(ts, now)
-                    } else {
-                        true
-                    }
-                    if (isFreshKnown) {
-                        latestVerifiedFreshPrices[sym] = p
+                    val ts = knownPriceTimestamps[sym] ?: 0L
+                    if (com.example.ui.viewmodel.GoldCalculatorViewModel.isPriceFresh(ts, now)) {
+                        latestVerifiedFreshPrices[sym] = VerifiedQuote(
+                            price = p,
+                            sourceTimestamp = ts
+                        )
                     }
                 }
             }
@@ -365,7 +368,7 @@ object PriceAlertManager {
         val symbolsNeedingNetwork = if (allowNetworkFetchForMissingSymbols) {
             distinctSymbols.filter { sym ->
                 val existing = latestVerifiedFreshPrices[sym]
-                existing == null || existing <= 0.0
+                existing == null || existing.price <= 0.0
             }
         } else {
             emptyList()
@@ -430,7 +433,10 @@ object PriceAlertManager {
                         val isFreshQuote = com.example.ui.viewmodel.GoldCalculatorViewModel.isPriceFresh(srcTs, fetchTs)
 
                         if (isFreshQuote) {
-                            latestVerifiedFreshPrices[symbolKey] = chartData.latestPrice
+                            latestVerifiedFreshPrices[symbolKey] = VerifiedQuote(
+                                price = chartData.latestPrice,
+                                sourceTimestamp = srcTs
+                            )
                         } else {
                             Log.w(
                                 TAG,
@@ -470,15 +476,23 @@ object PriceAlertManager {
             }
 
             for (alert in activeAlerts) {
-                if (alert.expiresAt > 0L && now > alert.expiresAt) {
+                val evalNow = clockMsProvider()
+                if (alert.expiresAt > 0L && evalNow > alert.expiresAt) {
                     alertDao.setAlertEnabled(alert.id, false)
                     Log.d(TAG, "Alert ${alert.id} for ${alert.symbolTitle} expired.")
                     continue
                 }
 
-                val currentPrice = latestVerifiedFreshPrices[alert.symbolKey]
-                if (currentPrice == null || currentPrice <= 0.0) {
-                    // قیمت زنده و تازه در دسترس نیست -> هشدار حذف/غیرفعال/Trigger نمی‌شود و برای بررسی بعدی فعال می‌ماند
+                val verifiedQuote = latestVerifiedFreshPrices[alert.symbolKey]
+                val currentPrice = verifiedQuote?.price
+                val isFreshAtEvalTime = verifiedQuote != null &&
+                    currentPrice != null &&
+                    currentPrice > 0.0 &&
+                    currentPrice.isFinite() &&
+                    com.example.ui.viewmodel.GoldCalculatorViewModel.isPriceFresh(verifiedQuote.sourceTimestamp, evalNow)
+
+                if (!isFreshAtEvalTime || currentPrice == null) {
+                    // قیمت زنده و تازه در زمان واقعی ارزیابی در دسترس نیست -> هشدار حذف/غیرفعال/Trigger نمی‌شود و برای بررسی بعدی فعال می‌ماند
                     remainingActiveCount++
                     continue
                 }
@@ -493,7 +507,7 @@ object PriceAlertManager {
                 if (isConditionMet) {
                     Log.i(TAG, "TRIGGERING ALERT ${alert.id} for ${alert.symbolTitle}: current=$currentPrice, target=${alert.targetPrice}")
                     PriceAlertNotificationHelper.showPriceTriggeredNotification(appContext, alert, currentPrice)
-                    alertDao.markAlertTriggered(alert.id, now, currentPrice)
+                    alertDao.markAlertTriggered(alert.id, evalNow, currentPrice)
                     triggeredNotificationsCount.incrementAndGet()
                 } else {
                     remainingActiveCount++

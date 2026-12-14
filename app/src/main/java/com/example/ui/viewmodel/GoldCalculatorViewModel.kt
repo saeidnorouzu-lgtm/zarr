@@ -8514,29 +8514,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             _toastEvents.emit("هشدار نوسان قیمت برای $symbolTitle با موفقیت فعال شد")
             // Schedule background checks for both foreground & closed app states
             PriceAlertManager.scheduleNextCheck(getApplication(), PriceAlertManager.CHECK_INTERVAL_MS)
-            val checkNowMs = System.currentTimeMillis()
-            val validFreshItems = _uiState.value.marketItems.filter { item ->
-                item.status == PriceStatus.VALID &&
-                    item.price > 0.0 &&
-                    isPriceFresh(item.sourceTimestamp, checkNowMs)
-            }
-            val validFreshPrices = validFreshItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
-            val validFreshTimestamps = validFreshItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.sourceTimestamp }
-            PriceAlertManager.checkAlertsNow(
-                context = getApplication(),
-                knownPrices = validFreshPrices,
-                knownPriceTimestamps = validFreshTimestamps,
-                allowNetworkFetchForMissingSymbols = true
-            )
-        }
-    }
-
-    fun togglePriceAlert(id: Long, enabled: Boolean) {
-        viewModelScope.launch {
-            if (!ensureDbCompatible()) return@launch
-            priceAlertDao.setAlertEnabled(id, enabled)
-            if (enabled) {
-                PriceAlertManager.scheduleNextCheck(getApplication(), PriceAlertManager.CHECK_INTERVAL_MS)
+            val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+            if (isOnline) {
                 val checkNowMs = System.currentTimeMillis()
                 val validFreshItems = _uiState.value.marketItems.filter { item ->
                     item.status == PriceStatus.VALID &&
@@ -8551,6 +8530,49 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     knownPriceTimestamps = validFreshTimestamps,
                     allowNetworkFetchForMissingSymbols = true
                 )
+            } else {
+                evaluatePricesFreshness()
+                PriceAlertManager.checkAlertsNow(
+                    context = getApplication(),
+                    knownPrices = null,
+                    knownPriceTimestamps = null,
+                    allowNetworkFetchForMissingSymbols = true
+                )
+            }
+        }
+    }
+
+    fun togglePriceAlert(id: Long, enabled: Boolean) {
+        viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
+            priceAlertDao.setAlertEnabled(id, enabled)
+            if (enabled) {
+                PriceAlertManager.scheduleNextCheck(getApplication(), PriceAlertManager.CHECK_INTERVAL_MS)
+                val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+                if (isOnline) {
+                    val checkNowMs = System.currentTimeMillis()
+                    val validFreshItems = _uiState.value.marketItems.filter { item ->
+                        item.status == PriceStatus.VALID &&
+                            item.price > 0.0 &&
+                            isPriceFresh(item.sourceTimestamp, checkNowMs)
+                    }
+                    val validFreshPrices = validFreshItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
+                    val validFreshTimestamps = validFreshItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.sourceTimestamp }
+                    PriceAlertManager.checkAlertsNow(
+                        context = getApplication(),
+                        knownPrices = validFreshPrices,
+                        knownPriceTimestamps = validFreshTimestamps,
+                        allowNetworkFetchForMissingSymbols = true
+                    )
+                } else {
+                    evaluatePricesFreshness()
+                    PriceAlertManager.checkAlertsNow(
+                        context = getApplication(),
+                        knownPrices = null,
+                        knownPriceTimestamps = null,
+                        allowNetworkFetchForMissingSymbols = true
+                    )
+                }
                 _toastEvents.emit("هشدار قیمت فعال شد")
             } else {
                 if (priceAlertDao.getActiveAlerts().isEmpty()) {

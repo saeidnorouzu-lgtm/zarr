@@ -665,11 +665,11 @@ class ZarNegarPhase6HardeningTest {
 
         val vm = createTrackedViewModel()
         awaitViewModelReady(vm)
+        vm.onAppForegroundChanged(false)
         // صبر تا استعلام اولیه loadCachedPricesFromDb به‌طور کامل اجرا و تمام شود، و توقف پولینگ خودکار
         withTimeout(8_000L) {
-            while (vm.getLastMarketAttemptEpochMs() == 0L || vm.uiState.value.isMarketUpdating) delay(20L)
+            while (vm.getLastSuccessfulMarketFetchEpochMs() == 0L || vm.uiState.value.isMarketUpdating) delay(20L)
         }
-        vm.onAppForegroundChanged(false)
         assertFalse("Initial fetch must leave isMarketUpdating == false", vm.uiState.value.isMarketUpdating)
 
         // الف) لغو میان‌راه fetchLivePricesFromServer -> isMarketUpdating باید فوراً false شود
@@ -736,7 +736,7 @@ class ZarNegarPhase6HardeningTest {
         vm.onAppForegroundChanged(false)
         // صبر تا fetch اولیه loadCachedPricesFromDb به‌طور کامل شروع و تمام شود
         withTimeout(8_000L) {
-            while (vm.getLastMarketAttemptEpochMs() == 0L || vm.uiState.value.isMarketUpdating) delay(20L)
+            while (vm.getLastSuccessfulMarketFetchEpochMs() == 0L || vm.uiState.value.isMarketUpdating) delay(20L)
         }
         gold18Hits.set(0)
         localServer.resetCounts()
@@ -1095,4 +1095,480 @@ class ZarNegarPhase6HardeningTest {
             dbFile.readBytes()
         )
     }
+
+    // =========================================================================
+    // 11. تست اختصاصی knownPriceTimestamps=null با قیمت عبورکرده از آستانه،
+    //     تازگی در زمان واقعی ارزیابی هشدار، و قطع اینترنت در addPriceAlert/toggle
+    // =========================================================================
+    @Test
+    fun test11_knownPriceTimestampsNull_crossedThreshold_blocksWithoutTimestampAndReEvaluatesAtEvalTime() = runBlocking {
+        val db = AppDatabase.getInstanceIfCompatible(app)!!
+        val alertDao = db.priceAlertDao()
+        val marketDao = db.marketPriceDao()
+        val baseTime = System.currentTimeMillis()
+        var simulatedClock = baseTime
+        PriceAlertManager.clockMsProvider = { simulatedClock }
+
+        val alertId = alertDao.insertAlert(
+            PriceAlertEntity(
+                symbolKey = "gold18",
+                symbolTitle = "طلای ۱۸ عیار",
+                targetPrice = 7_000_000.0,
+                conditionType = "ABOVE",
+                isEnabled = true,
+                isTriggered = false,
+                createdAt = baseTime
+            )
+        )
+
+        // الف) قیمت عبورکرده از آستانه با knownPriceTimestamps=null و بدون اجازه شبکه -> هرگز Trigger نشود
+        localServer.totalRequests.set(0)
+        localServer.requestsBySymbol.clear()
+        val remNoNet = PriceAlertManager.checkAlertsInternal(
+            context = app,
+            knownPrices = mapOf("gold18" to 9_500_000.0),
+            knownPriceTimestamps = null,
+            allowNetworkFetchForMissingSymbols = false
+        )
+        assertEquals("Alert must remain active when knownPriceTimestamps is null and network disabled", 1, remNoNet)
+        assertEquals(0, localServer.totalRequests.get())
+        assertEquals(0, PriceAlertManager.getWakeLockAcquireCount())
+        assertEquals(0, PriceAlertManager.getTriggeredNotificationsCount())
+        assertFalse(alertDao.getAllAlertsList().first { it.id == alertId }.isTriggered)
+
+        // ب) حالت آفلاین با کش قدیمی در DB و knownPriceTimestamps=null (حتی با allowNetworkFetch=true) -> هرگز Trigger نشود
+        marketDao.insertOrUpdatePrice(
+            MarketPriceEntity(
+                symbolKey = "gold18",
+                title = "طلای ۱۸ عیار",
+                price = 9_500_000.0,
+                priceFormatted = "9,500,000",
+                changePercent = 1.0,
+                sparklinePoints = "9400000,9500000",
+                currency = "تومان",
+                lastUpdatedTimestamp = baseTime - 3_600_000L,
+                sourceTimestamp = baseTime - 3_600_000L,
+                fetchTimestamp = baseTime - 3_600_000L
+            )
+        )
+        setNetworkOnline(false)
+        val remOfflineNullTs = PriceAlertManager.checkAlertsInternal(
+            context = app,
+            knownPrices = mapOf("gold18" to 9_500_000.0),
+            knownPriceTimestamps = null,
+            allowNetworkFetchForMissingSymbols = true
+        )
+        assertEquals(1, remOfflineNullTs)
+        assertEquals(0, localServer.totalRequests.get())
+        assertEquals(0, PriceAlertManager.getTriggeredNotificationsCount())
+        assertFalse(alertDao.getAllAlertsList().first { it.id == alertId }.isTriggered)
+
+        // ج) آنلاین با knownPriceTimestamps=null و allowNetworkFetch=true:
+        //    ۱) پاسخ HTTP 200 بدون Timestamp نباید Trigger کند
+        //    ۲) پاسخ تازه بعدی باید از شبکه دریافت شده و دقیقاً یک‌بار Trigger کند
+        setNetworkOnline(true)
+        localServer.handler = { LocalLoopbackServer.ResponseSpec(200, buildChartJson("gold18", 9_600_000.0, null)) }
+        val remHttpNoTs = PriceAlertManager.checkAlertsInternal(
+            context = app,
+            knownPrices = mapOf("gold18" to 9_500_000.0),
+            knownPriceTimestamps = null,
+            allowNetworkFetchForMissingSymbols = true
+        )
+        assertEquals(1, remHttpNoTs)
+        assertEquals(1, localServer.totalRequests.get())
+        assertEquals(0, PriceAlertManager.getTriggeredNotificationsCount())
+        assertFalse(alertDao.getAllAlertsList().first { it.id == alertId }.isTriggered)
+
+        localServer.handler = { LocalLoopbackServer.ResponseSpec(200, buildChartJson("gold18", 9_700_000.0, simulatedClock - 15_000L)) }
+        val remFreshNet = PriceAlertManager.checkAlertsInternal(
+            context = app,
+            knownPrices = mapOf("gold18" to 9_500_000.0),
+            knownPriceTimestamps = null,
+            allowNetworkFetchForMissingSymbols = true
+        )
+        assertEquals(0, remFreshNet)
+        assertEquals(2, localServer.totalRequests.get())
+        assertEquals(1, PriceAlertManager.getTriggeredNotificationsCount())
+        assertTrue(alertDao.getAllAlertsList().first { it.id == alertId }.isTriggered)
+
+        // د) بررسی تازگی قیمت در زمان واقعی ارزیابی هشدار:
+        //    gold18 در لحظه شروع بررسی فقط ۵ ثانیه تا انقضای ۲ ساعته فاصله دارد؛ حین استعلام شبکه برای dollar
+        //    ساعت ۲۰ ثانیه جلو می‌رود؛ بنابراین هنگام ارزیابی واقعی gold18 منقضی شده و Trigger نمی‌شود،
+        //    اما dollar با نرخ تازه Trigger می‌شود.
+        alertDao.getAllAlertsList().forEach { alertDao.deleteAlert(it) }
+        PriceAlertManager.resetTelemetryForTest()
+        simulatedClock = baseTime
+        PriceAlertManager.clockMsProvider = { simulatedClock }
+
+        val goldExpId = alertDao.insertAlert(
+            PriceAlertEntity(
+                symbolKey = "gold18",
+                symbolTitle = "طلای ۱۸ عیار",
+                targetPrice = 7_000_000.0,
+                conditionType = "ABOVE",
+                isEnabled = true,
+                isTriggered = false,
+                createdAt = simulatedClock
+            )
+        )
+        val dollarFreshId = alertDao.insertAlert(
+            PriceAlertEntity(
+                symbolKey = "dollar",
+                symbolTitle = "دلار",
+                targetPrice = 70_000.0,
+                conditionType = "ABOVE",
+                isEnabled = true,
+                isTriggered = false,
+                createdAt = simulatedClock
+            )
+        )
+        val goldBoundaryTs = simulatedClock - (GoldCalculatorViewModel.FRESHNESS_LIMIT_MS - 5_000L)
+        localServer.totalRequests.set(0)
+        localServer.requestsBySymbol.clear()
+        localServer.handler = {
+            simulatedClock += 20_000L
+            LocalLoopbackServer.ResponseSpec(200, buildChartJson("dollar", 85_000.0, simulatedClock - 1_000L))
+        }
+        val remEvalTime = PriceAlertManager.checkAlertsInternal(
+            context = app,
+            knownPrices = mapOf("gold18" to 9_800_000.0),
+            knownPriceTimestamps = mapOf("gold18" to goldBoundaryTs),
+            allowNetworkFetchForMissingSymbols = true
+        )
+        assertEquals("gold18 expired before eval time so 1 active alert must remain", 1, remEvalTime)
+        val finalAlerts = alertDao.getAllAlertsList().associateBy { it.id }
+        assertFalse("gold18 aged past 2h before evaluation time must NOT trigger", finalAlerts[goldExpId]!!.isTriggered)
+        assertTrue("gold18 must remain active", finalAlerts[goldExpId]!!.isEnabled)
+        assertTrue("dollar with fresh timestamp at evaluation time MUST trigger", finalAlerts[dollarFreshId]!!.isTriggered)
+
+        // هـ) در ViewModel: پس از دریافت قیمت معتبر، اگر اینترنت قطع شود، addPriceAlert و togglePriceAlert نباید با قیمت قبلی هشدار بدهند
+        alertDao.getAllAlertsList().forEach { alertDao.deleteAlert(it) }
+        PriceAlertManager.resetTelemetryForTest()
+        localServer.handler = { exchange ->
+            val q = exchange.requestURI.rawQuery.orEmpty()
+            val sym = q.split("&").firstOrNull { it.startsWith("symbol=") }?.substringAfter("symbol=").orEmpty()
+            LocalLoopbackServer.ResponseSpec(200, buildChartJson(sym, 15_000_000.0, System.currentTimeMillis() - 10_000L))
+        }
+        val vm = createTrackedViewModel()
+        awaitViewModelReady(vm)
+        vm.onAppForegroundChanged(false)
+        withTimeout(8_000L) {
+            while (vm.getLastSuccessfulMarketFetchEpochMs() == 0L || vm.uiState.value.isMarketUpdating) delay(20L)
+        }
+        assertTrue(vm.fetchLivePricesFromServer())
+        assertEquals(
+            PriceStatus.VALID,
+            vm.uiState.value.marketItems.first { it.symbolKey == "gold18" || it.id == "gold18" }.status
+        )
+
+        setNetworkOnline(false)
+        localServer.resetCounts()
+        vm.addPriceAlert(
+            symbolKey = "gold18",
+            symbolTitle = "طلای ۱۸ عیار",
+            targetPrice = 7_000_000.0,
+            conditionType = "ABOVE",
+            validityDurationHours = 24,
+            note = ""
+        )
+        withTimeout(5_000L) {
+            while (db.priceAlertDao().getActiveAlerts().isEmpty()) delay(20L)
+        }
+        delay(200L)
+        assertEquals("Offline addPriceAlert must make 0 HTTP calls", 0, localServer.totalRequests.get())
+        assertEquals("Offline addPriceAlert must NOT trigger on cached UI price", 0, PriceAlertManager.getTriggeredNotificationsCount())
+        val addedOffline = db.priceAlertDao().getActiveAlerts()
+        assertEquals("Added offline alert must remain active", 1, addedOffline.size)
+        assertFalse(addedOffline.first().isTriggered)
+
+        vm.togglePriceAlert(addedOffline.first().id, true)
+        delay(200L)
+        assertEquals("Offline togglePriceAlert must make 0 HTTP calls", 0, localServer.totalRequests.get())
+        assertEquals("Offline togglePriceAlert must NOT trigger on cached UI price", 0, PriceAlertManager.getTriggeredNotificationsCount())
+        assertEquals(1, db.priceAlertDao().getActiveAlerts().size)
+    }
+
+    // =========================================================================
+    // 12. اندازه‌گیری و گزارش هزینه PRAGMA quick_check(1) در Startup دیتابیس سنگین
+    // =========================================================================
+    @Test
+    fun test12_measurePragmaQuickCheckCost_onHeavyDatabaseStartup() = runBlocking {
+        resetAppDatabaseSingleton()
+        deleteDatabaseFiles()
+
+        // ساخت دیتابیس سنگین مطابق پروفایل HEAVY (۱۰هزار کالا، ۵۰هزار فاکتور، ۵هزار مشتری، ۱۰هزار اعتبار، ۵هزار چک، ۲هزار تاریخچه)
+        val db = AppDatabase.getInstance(app)
+        val sqlite = db.openHelper.writableDatabase
+        val baseTs = 1_745_000_000_000L
+        sqlite.beginTransaction()
+        try {
+            val invStmt = sqlite.compileStatement(
+                "INSERT INTO inventory (id, parentId, barcode, title, goldType, weight, carat, stoneWeight, netWeight, wagePercent, wageAmount, purchasePricePerGram, status, createdAt, soldTimestamp, soldInvoiceNumber, notes, imageUri, profitPercent, quantity, accessories, location, meltingFee, burnedExpense, assayNumber, isActive, serialBarcodes, soldSerialBarcodes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            )
+            for (i in 1..10_000) {
+                invStmt.clearBindings()
+                invStmt.bindLong(1, i.toLong())
+                invStmt.bindLong(2, 0L)
+                invStmt.bindString(3, "ZN-QC-$i")
+                invStmt.bindString(4, "مدل طلا $i")
+                invStmt.bindString(5, "طلای ۱۸ عیار")
+                invStmt.bindDouble(6, 4.5)
+                invStmt.bindLong(7, 750L)
+                invStmt.bindDouble(8, 0.0)
+                invStmt.bindDouble(9, 4.5)
+                invStmt.bindDouble(10, 12.0)
+                invStmt.bindLong(11, 0L)
+                invStmt.bindLong(12, 6_000_000L)
+                invStmt.bindString(13, GoldItemEntity.STATUS_AVAILABLE)
+                invStmt.bindLong(14, baseTs + i)
+                invStmt.bindLong(15, 0L)
+                invStmt.bindString(16, "")
+                invStmt.bindString(17, "")
+                invStmt.bindString(18, "")
+                invStmt.bindDouble(19, 7.0)
+                invStmt.bindLong(20, 1L)
+                invStmt.bindString(21, "")
+                invStmt.bindString(22, GoldItemEntity.LOCATION_SHOWCASE)
+                invStmt.bindLong(23, 0L)
+                invStmt.bindLong(24, 0L)
+                invStmt.bindString(25, "")
+                invStmt.bindLong(26, 1L)
+                invStmt.bindString(27, "")
+                invStmt.bindString(28, "")
+                invStmt.executeInsert()
+            }
+
+            val custStmt = sqlite.compileStatement(
+                "INSERT INTO customers (id, name, phone, createdAt, totalPurchasesCount, totalPurchasesAmount, bankAccountsJson) VALUES (?,?,?,?,?,?,?)"
+            )
+            for (i in 1..5_000) {
+                custStmt.clearBindings()
+                custStmt.bindLong(1, i.toLong())
+                custStmt.bindString(2, "مشتری $i")
+                custStmt.bindString(3, String.format(java.util.Locale.US, "0912%07d", i))
+                custStmt.bindLong(4, baseTs + i)
+                custStmt.bindLong(5, 0L)
+                custStmt.bindLong(6, 0L)
+                custStmt.bindString(7, "")
+                custStmt.executeInsert()
+            }
+
+            val invcStmt = sqlite.compileStatement(
+                "INSERT INTO sales_invoices (id, invoiceNumber, dateShamsi, timestamp, customerId, customerName, customerPhone, itemTitle, goldType, carat, grossWeight, stoneDeductionWeight, netGoldWeight, pricePerGram, mesghalPrice, wagePercent, wageAmount, profitPercent, profitAmount, taxPercent, taxAmount, accessoriesPrice, discountAmount, finalPrice, notes, paymentMethod, installmentPrepaymentMethod, paidAmount, remainingAmount, isSettled, dueDateShamsi, dueTimestamp, hasDueReminder, bankAccountInfo, itemsJson, installmentsJson, invoiceType, isVoided, voidReason, voidTimestamp, returnedItemsJson, refundReceiptJson, appliedCreditId, appliedCreditAmount, appliedCreditDetailsJson, creditRefundToCustomerAmount, creditRefundToCustomerMethod, creditRefundToCustomerInfo, replacedByInvoiceNumber, replacesInvoiceNumber) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            )
+            for (i in 1..50_000) {
+                invcStmt.clearBindings()
+                invcStmt.bindLong(1, i.toLong())
+                invcStmt.bindString(2, "INV-$i")
+                invcStmt.bindString(3, "1404/02/15")
+                invcStmt.bindLong(4, baseTs + i)
+                invcStmt.bindLong(5, ((i - 1) % 5_000 + 1).toLong())
+                invcStmt.bindString(6, "مشتری")
+                invcStmt.bindString(7, "09120000000")
+                invcStmt.bindString(8, "انگشتر")
+                invcStmt.bindString(9, "طلای ۱۸ عیار")
+                invcStmt.bindLong(10, 750L)
+                invcStmt.bindDouble(11, 4.0)
+                invcStmt.bindDouble(12, 0.0)
+                invcStmt.bindDouble(13, 4.0)
+                invcStmt.bindLong(14, 6_500_000L)
+                invcStmt.bindLong(15, 0L)
+                invcStmt.bindDouble(16, 10.0)
+                invcStmt.bindLong(17, 2_600_000L)
+                invcStmt.bindDouble(18, 7.0)
+                invcStmt.bindLong(19, 2_000_000L)
+                invcStmt.bindDouble(20, 0.0)
+                invcStmt.bindLong(21, 0L)
+                invcStmt.bindLong(22, 0L)
+                invcStmt.bindLong(23, 0L)
+                invcStmt.bindLong(24, 30_000_000L)
+                invcStmt.bindString(25, "")
+                invcStmt.bindString(26, "CASH")
+                invcStmt.bindString(27, "POS")
+                invcStmt.bindLong(28, 30_000_000L)
+                invcStmt.bindLong(29, 0L)
+                invcStmt.bindLong(30, 1L)
+                invcStmt.bindString(31, "")
+                invcStmt.bindLong(32, 0L)
+                invcStmt.bindLong(33, 0L)
+                invcStmt.bindString(34, "")
+                invcStmt.bindString(35, "")
+                invcStmt.bindString(36, "")
+                invcStmt.bindString(37, "SELL")
+                invcStmt.bindLong(38, 0L)
+                invcStmt.bindString(39, "")
+                invcStmt.bindLong(40, 0L)
+                invcStmt.bindString(41, "")
+                invcStmt.bindString(42, "")
+                invcStmt.bindLong(43, 0L)
+                invcStmt.bindLong(44, 0L)
+                invcStmt.bindString(45, "")
+                invcStmt.bindLong(46, 0L)
+                invcStmt.bindString(47, "")
+                invcStmt.bindString(48, "")
+                invcStmt.bindString(49, "")
+                invcStmt.bindString(50, "")
+                invcStmt.executeInsert()
+            }
+
+            val credStmt = sqlite.compileStatement(
+                "INSERT INTO customer_credits (id, customerId, customerName, customerPhone, sourceInvoiceId, sourceInvoiceNumber, sourceDateShamsi, sourceTimestamp, returnedItemsJson, originalAmount, usedAmount, originalNetWeight, originalPricePerGram, notes, status, consumedInvoiceId, consumedInvoiceNumber, consumedTimestamp, consumedDateShamsi, todayGoldPrice18kUsed, revaluedCreditAmount, newInvoiceFinalPrice, settlementDirection, netDifferenceAmount, refundToCustomerMethod, refundToCustomerInfo, creditKind, originType, manualPaymentMethod, createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            )
+            for (i in 1..10_000) {
+                credStmt.clearBindings()
+                credStmt.bindLong(1, i.toLong())
+                credStmt.bindLong(2, ((i - 1) % 5_000 + 1).toLong())
+                credStmt.bindString(3, "مشتری")
+                credStmt.bindString(4, "09120000000")
+                credStmt.bindLong(5, 0L)
+                credStmt.bindString(6, "")
+                credStmt.bindString(7, "")
+                credStmt.bindLong(8, 0L)
+                credStmt.bindString(9, "")
+                credStmt.bindLong(10, 1_000_000L)
+                credStmt.bindLong(11, 0L)
+                credStmt.bindDouble(12, 0.0)
+                credStmt.bindLong(13, 0L)
+                credStmt.bindString(14, "")
+                credStmt.bindString(15, "ACTIVE")
+                credStmt.bindLong(16, 0L)
+                credStmt.bindString(17, "")
+                credStmt.bindLong(18, 0L)
+                credStmt.bindString(19, "")
+                credStmt.bindLong(20, 0L)
+                credStmt.bindLong(21, 0L)
+                credStmt.bindLong(22, 0L)
+                credStmt.bindString(23, "")
+                credStmt.bindLong(24, 0L)
+                credStmt.bindString(25, "")
+                credStmt.bindString(26, "")
+                credStmt.bindString(27, "FIXED_TOMAN")
+                credStmt.bindString(28, "MANUAL_DEPOSIT")
+                credStmt.bindString(29, "CASH")
+                credStmt.bindLong(30, baseTs + i)
+                credStmt.executeInsert()
+            }
+
+            val chqStmt = sqlite.compileStatement(
+                "INSERT INTO cheques (id, type, chequeNumber, bankName, accountHolder, amount, issueDateShamsi, dueDateShamsi, dueTimestamp, status, hasAlarm, alarmDaysBefore, description, registeredDateShamsi, createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            )
+            for (i in 1..5_000) {
+                chqStmt.clearBindings()
+                chqStmt.bindLong(1, i.toLong())
+                chqStmt.bindString(2, ChequeEntity.TYPE_RECEIVABLE)
+                chqStmt.bindString(3, "CHQ-$i")
+                chqStmt.bindString(4, "ملت")
+                chqStmt.bindString(5, "صاحب $i")
+                chqStmt.bindLong(6, 5_000_000L)
+                chqStmt.bindString(7, "1404/02/01")
+                chqStmt.bindString(8, "1404/03/10")
+                chqStmt.bindLong(9, baseTs + 86_400_000L)
+                chqStmt.bindString(10, ChequeEntity.STATUS_PASSED)
+                chqStmt.bindLong(11, 0L)
+                chqStmt.bindLong(12, 1L)
+                chqStmt.bindString(13, "")
+                chqStmt.bindString(14, "1404/02/01")
+                chqStmt.bindLong(15, baseTs + i)
+                chqStmt.executeInsert()
+            }
+
+            val histStmt = sqlite.compileStatement(
+                "INSERT INTO calculation_history (id, goldType, goldPricePerGram, weight, carat, wagePercent, profitPercent, taxPercent, finalSellPrice, finalBuyPrice, profitAmount, wageAmount, rawGoldValue, taxAmount, timestamp, note, wageFixed, goldTypeKey, coinTypeKey) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            )
+            for (i in 1..2_000) {
+                histStmt.clearBindings()
+                histStmt.bindLong(1, i.toLong())
+                histStmt.bindString(2, "طلای ۱۸ عیار")
+                histStmt.bindLong(3, 6_500_000L)
+                histStmt.bindDouble(4, 5.0)
+                histStmt.bindLong(5, 750L)
+                histStmt.bindDouble(6, 10.0)
+                histStmt.bindDouble(7, 7.0)
+                histStmt.bindDouble(8, 0.0)
+                histStmt.bindLong(9, 45_000_000L)
+                histStmt.bindLong(10, 32_500_000L)
+                histStmt.bindLong(11, 2_500_000L)
+                histStmt.bindLong(12, 3_500_000L)
+                histStmt.bindLong(13, 32_500_000L)
+                histStmt.bindLong(14, 0L)
+                histStmt.bindLong(15, baseTs + i)
+                histStmt.bindString(16, "H-$i")
+                histStmt.bindLong(17, 0L)
+                histStmt.bindString(18, "GOLD_18K")
+                histStmt.bindString(19, "EMAMI")
+                histStmt.executeInsert()
+            }
+            sqlite.setTransactionSuccessful()
+        } finally {
+            sqlite.endTransaction()
+        }
+        sqlite.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+        resetAppDatabaseSingleton()
+
+        val dbFile = app.getDatabasePath(AppDatabase.DATABASE_NAME)
+        val dbSizeMb = dbFile.length() / (1024.0 * 1024.0)
+        val noOpHandler = android.database.DatabaseErrorHandler { }
+
+        val openUserVerColdNs = System.nanoTime()
+        val coldUserVer = SQLiteDatabase.openDatabase(
+            dbFile.absolutePath,
+            null,
+            SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+            noOpHandler
+        ).use { s -> s.rawQuery("PRAGMA user_version", null).use { c -> if (c.moveToFirst()) c.getInt(0) else -1 } }
+        val openUserVerColdMs = (System.nanoTime() - openUserVerColdNs) / 1_000_000.0
+
+        val openQuickCheckColdNs = System.nanoTime()
+        val quickCheckColdRes = SQLiteDatabase.openDatabase(
+            dbFile.absolutePath,
+            null,
+            SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+            noOpHandler
+        ).use { s -> s.rawQuery("PRAGMA quick_check(1)", null).use { c -> if (c.moveToFirst()) c.getString(0) else "" } }
+        val openQuickCheckColdMs = (System.nanoTime() - openQuickCheckColdNs) / 1_000_000.0
+
+        val fullCompatColdNs = System.nanoTime()
+        val compatCold = AppDatabase.checkVersionCompatibility(app)
+        val fullCompatColdMs = (System.nanoTime() - fullCompatColdNs) / 1_000_000.0
+
+        val quickCheckWarmSamples = DoubleArray(3)
+        val compatWarmSamples = DoubleArray(3)
+        SQLiteDatabase.openDatabase(
+            dbFile.absolutePath,
+            null,
+            SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+            noOpHandler
+        ).use { s ->
+            for (i in 0 until 3) {
+                val t0 = System.nanoTime()
+                val res = s.rawQuery("PRAGMA quick_check(1)", null).use { c -> if (c.moveToFirst()) c.getString(0) else "" }
+                quickCheckWarmSamples[i] = (System.nanoTime() - t0) / 1_000_000.0
+                assertEquals("ok", res)
+            }
+        }
+        for (i in 0 until 3) {
+            val t0 = System.nanoTime()
+            val cRes = AppDatabase.checkVersionCompatibility(app)
+            compatWarmSamples[i] = (System.nanoTime() - t0) / 1_000_000.0
+            assertTrue(cRes is AppDatabase.DatabaseCompatibility.Compatible.ExistingValid)
+        }
+
+        assertEquals(AppDatabase.DATABASE_VERSION, coldUserVer)
+        assertEquals("ok", quickCheckColdRes)
+        assertTrue(compatCold is AppDatabase.DatabaseCompatibility.Compatible.ExistingValid)
+
+        println(
+            String.format(
+                java.util.Locale.US,
+                "HEAVY_DB_QUICK_CHECK_BENCH | dbSize=%.2fMB (10k_inv+50k_invoices+5k_cust+10k_cred+5k_chq+2k_hist) | userVersionCold=%.2fms | quickCheckCold=%.2fms | fullCompatCold=%.2fms | quickCheckWarmAvg=%.2fms | fullCompatWarmAvg=%.2fms",
+                dbSizeMb,
+                openUserVerColdMs,
+                openQuickCheckColdMs,
+                fullCompatColdMs,
+                quickCheckWarmSamples.average(),
+                compatWarmSamples.average()
+            )
+        )
+    }
 }
+

@@ -940,7 +940,12 @@ class ZarNegarPhase6NetworkAndBackgroundTest {
         // --- D) knownPrices shortcut: 0 HTTP requests & 0 WakeLocks ---
         localServer.resetCounters()
         val wlBeforeKnown = PriceAlertManager.getWakeLockAcquireCount()
-        PriceAlertManager.checkAlertsInternal(app, knownPrices = mapOf("gold18" to 6_500_000.0, "dollar" to 80_000.0))
+        val knownFreshTs = System.currentTimeMillis() - 10_000L
+        PriceAlertManager.checkAlertsInternal(
+            app,
+            knownPrices = mapOf("gold18" to 6_500_000.0, "dollar" to 80_000.0),
+            knownPriceTimestamps = mapOf("gold18" to knownFreshTs, "dollar" to knownFreshTs)
+        )
         assertEquals("knownPrices covering all symbols must make 0 HTTP calls", 0, localServer.totalRequests.get())
         assertEquals("knownPrices shortcut must acquire 0 WakeLocks", wlBeforeKnown, PriceAlertManager.getWakeLockAcquireCount())
 
