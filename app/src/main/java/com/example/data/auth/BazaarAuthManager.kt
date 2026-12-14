@@ -211,16 +211,16 @@ object BazaarAuthManager {
         )
     }
 
+    @Volatile
+    internal var tokenUrlOverride: String? = null
+
     /**
      * تبادل اختیاری کد OAuth با سرور بازار برای دریافت Access Token و شناسه‌های تکمیلی
      */
     suspend fun exchangeOAuthCodeForToken(code: String): Pair<String?, String?> = withContext(Dispatchers.IO) {
         if (code.isBlank()) return@withContext Pair(null, null)
         try {
-            val client = OkHttpClient.Builder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(10, TimeUnit.SECONDS)
-                .build()
+            val client = com.example.data.api.NetworkClientProvider.bazaarAuthClient
 
             val form = FormBody.Builder()
                 .add("grant_type", "authorization_code")
@@ -231,18 +231,24 @@ object BazaarAuthManager {
                 .build()
 
             val request = Request.Builder()
-                .url("https://pardakht.cafebazaar.ir/auth/token/")
+                .url(tokenUrlOverride ?: "https://pardakht.cafebazaar.ir/auth/token/")
                 .post(form)
                 .build()
 
-            val response = client.newCall(request).execute()
-            val body = response.body?.string()
-            if (response.isSuccessful && !body.isNullOrBlank()) {
-                val json = JSONObject(body)
-                val userId = json.optString("user_id").ifBlank { json.optString("account_id") }
-                val token = json.optString("access_token")
-                return@withContext Pair(if (userId.isNotBlank()) userId else null, if (token.isNotBlank()) token else null)
+            val pair = com.example.data.api.NetworkClientProvider.executeCancellable(client, request) { response ->
+                val body = response.body?.string()
+                if (response.isSuccessful && !body.isNullOrBlank()) {
+                    val json = JSONObject(body)
+                    val userId = json.optString("user_id").ifBlank { json.optString("account_id") }
+                    val token = json.optString("access_token")
+                    Pair(if (userId.isNotBlank()) userId else null, if (token.isNotBlank()) token else null)
+                } else {
+                    Pair(null, null)
+                }
             }
+            return@withContext pair
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // offline or endpoint not reachable
         }

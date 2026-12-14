@@ -133,6 +133,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -3900,17 +3902,20 @@ private fun MarketDashboardSection(
                 }
             }
             var isUserTouching by remember { mutableStateOf(false) }
-            var lastTouchLiftTime by remember { mutableLongStateOf(0L) }
+            var lastTouchLiftNanos by remember { mutableLongStateOf(0L) }
+            var isTickerVisibleInViewport by remember { mutableStateOf(true) }
 
-            // Lifecycle-Aware: Pause auto-scrolling when app is in background or screen is off
+            // Lifecycle-Aware: Pause auto-scrolling when app is in background or screen is off (PERF-17)
             val lifecycleOwner = LocalLifecycleOwner.current
-            var isAppInForeground by remember { mutableStateOf(true) }
+            var isAppInForeground by remember(lifecycleOwner) {
+                mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            }
 
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
-                        Lifecycle.Event.ON_RESUME -> isAppInForeground = true
-                        Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isAppInForeground = false
+                        Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> isAppInForeground = true
+                        Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_DESTROY -> isAppInForeground = false
                         else -> {}
                     }
                 }
@@ -3920,14 +3925,17 @@ private fun MarketDashboardSection(
                 }
             }
 
-            // Auto-scroll loop: smooth continuous crawl synchronized with display VSync
-            LaunchedEffect(isLooping, filteredItems.size, uiState.isAnyBottomSheetOpen, isPaused, isAppInForeground) {
-                if (!isLooping || uiState.isAnyBottomSheetOpen || isPaused || !isAppInForeground) return@LaunchedEffect
+            // Auto-scroll loop: smooth continuous crawl synchronized with display VSync,
+            // strictly paused when stopped/backgrounded, obscured by a sheet, or scrolled off-screen.
+            val canRunTicker = isLooping && !uiState.isAnyBottomSheetOpen && !isPaused && isAppInForeground && isTickerVisibleInViewport
+            LaunchedEffect(canRunTicker, filteredItems.size) {
+                if (!canRunTicker) return@LaunchedEffect
                 delay(800L)
 
                 while (isActive) {
-                    val now = System.currentTimeMillis()
-                    if (uiState.isAnyBottomSheetOpen || isPaused || isScrollingState?.value == true || !isAppInForeground || isUserTouching || (now - lastTouchLiftTime < 3000L)) {
+                    val nowNanos = System.nanoTime()
+                    val touchCooldownActive = lastTouchLiftNanos > 0L && (nowNanos - lastTouchLiftNanos < 3_000_000_000L)
+                    if (isScrollingState?.value == true || isUserTouching || touchCooldownActive) {
                         delay(200L)
                         continue
                     }
@@ -3936,8 +3944,7 @@ private fun MarketDashboardSection(
                         listState.scroll(MutatePriority.Default) {
                             var lastFrameNanos = 0L
                             while (isActive) {
-                                val canScroll = !uiState.isAnyBottomSheetOpen && !isPaused && isScrollingState?.value != true && isAppInForeground && !isUserTouching && (System.currentTimeMillis() - lastTouchLiftTime >= 3000L)
-                                if (!canScroll) break
+                                if (isScrollingState?.value == true || isUserTouching) break
 
                                 withFrameNanos { currentFrameNanos ->
                                     if (lastFrameNanos == 0L) {
@@ -3953,10 +3960,12 @@ private fun MarketDashboardSection(
                                 }
                             }
                         }
-                    } catch (_: CancellationException) {
-                        lastTouchLiftTime = System.currentTimeMillis()
+                    } catch (e: CancellationException) {
+                        if (!isActive) throw e
+                        lastTouchLiftNanos = System.nanoTime()
                         delay(400L)
                     } catch (_: Exception) {
+                        if (!isActive) break
                         delay(400L)
                     }
                 }
@@ -3966,6 +3975,13 @@ private fun MarketDashboardSection(
                 state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onGloballyPositioned { coords ->
+                        val bounds = coords.boundsInWindow()
+                        val visible = coords.isAttached && bounds.height > 1f && bounds.width > 1f
+                        if (isTickerVisibleInViewport != visible) {
+                            isTickerVisibleInViewport = visible
+                        }
+                    }
                     .graphicsLayer {
                         clip = false
                     }
@@ -3993,7 +4009,7 @@ private fun MarketDashboardSection(
                                 } else {
                                     if (isUserTouching) {
                                         isUserTouching = false
-                                        lastTouchLiftTime = System.currentTimeMillis()
+                                        lastTouchLiftNanos = System.nanoTime()
                                     }
                                 }
                             }

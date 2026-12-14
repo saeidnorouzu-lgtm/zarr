@@ -14,23 +14,22 @@ import java.util.concurrent.TimeUnit
 
 object AdvertiseApiClient {
     private const val TAG = "AdvertiseApiClient"
-    private const val ADVERTISE_API_URL = "https://ntrading.ir/gold/ap/advertise_api.php"
+    private const val DEFAULT_ADVERTISE_API_URL = "https://ntrading.ir/gold/ap/advertise_api.php"
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
-    }
+    @Volatile
+    internal var baseUrlOverride: String? = null
+
+    private fun resolvedUrl(): String = baseUrlOverride ?: DEFAULT_ADVERTISE_API_URL
+
+    private val httpClient: OkHttpClient
+        get() = NetworkClientProvider.shortTimeoutClient
 
     /**
      * استعلام تبلیغ فعال از سرور
      */
     suspend fun fetchAdvertise(): AdvertiseItem? = withContext(Dispatchers.IO) {
         try {
-            val url = "$ADVERTISE_API_URL?action=get_advertise"
+            val url = "${resolvedUrl()}?action=get_advertise"
             val request = Request.Builder()
                 .url(url)
                 .get()
@@ -39,13 +38,14 @@ object AdvertiseApiClient {
                 .header("Cache-Control", "no-cache")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            val body = response.body?.string() ?: return@withContext null
-
-            if (!response.isSuccessful) {
-                Log.w(TAG, "fetchAdvertise response not successful: ${response.code}")
-                return@withContext null
-            }
+            val body = NetworkClientProvider.executeCancellable(httpClient, request) { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "fetchAdvertise response not successful: ${response.code}")
+                    null
+                } else {
+                    response.body?.string()
+                }
+            } ?: return@withContext null
 
             val rootJson = JSONObject(body)
             val success = rootJson.optBoolean("success", false)
@@ -105,14 +105,15 @@ object AdvertiseApiClient {
             val requestBody = jsonPayload.toString().toRequestBody(mediaType)
 
             val request = Request.Builder()
-                .url(ADVERTISE_API_URL)
+                .url(resolvedUrl())
                 .post(requestBody)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android) GoldApp/1.0")
                 .header("Accept", "application/json")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            val body = response.body?.string() ?: return@withContext false
+            val body = NetworkClientProvider.executeCancellable(httpClient, request) { response ->
+                response.body?.string()
+            } ?: return@withContext false
 
             val rootJson = JSONObject(body)
             val success = rootJson.optBoolean("success", false)

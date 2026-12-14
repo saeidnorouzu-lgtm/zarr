@@ -5,12 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.example.widget.WidgetDataSyncHelper
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 class BootReceiver : BroadcastReceiver() {
@@ -20,10 +16,15 @@ class BootReceiver : BroadcastReceiver() {
             val appContext = context.applicationContext
             val pendingResult = goAsync()
 
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            WidgetDataSyncHelper.launchBackground {
                 try {
                     NewsAlertManager.schedulePeriodicCheck(appContext)
-                    WidgetDataSyncHelper.schedulePeriodicSync(appContext)
+                    val hasActiveWidgets = WidgetDataSyncHelper.hasAnyActiveWidgets(appContext)
+                    if (hasActiveWidgets) {
+                        WidgetDataSyncHelper.schedulePeriodicSync(appContext)
+                    } else {
+                        WidgetDataSyncHelper.cancelAllSync(appContext)
+                    }
 
                     withTimeoutOrNull(9_000L) {
                         val priceAlertsJob = async {
@@ -42,14 +43,16 @@ class BootReceiver : BroadcastReceiver() {
                             InvoiceReminderNotificationHelper.rescheduleAllDueAlarmsSuspend(appContext)
                         }
                         val widgetJob = async {
-                            WidgetDataSyncHelper.renderAllWidgetsDirect(appContext)
+                            if (hasActiveWidgets) {
+                                WidgetDataSyncHelper.renderAllWidgetsDirect(appContext)
+                            }
                         }
                         awaitAll(priceAlertsJob, chequeJob, invoiceJob, widgetJob)
                     }
                 } catch (e: Exception) {
                     Log.e("BootReceiver", "Error rescheduling alarms on boot: ${e.message}", e)
                 } finally {
-                    pendingResult.finish()
+                    pendingResult?.finish()
                 }
             }
         }

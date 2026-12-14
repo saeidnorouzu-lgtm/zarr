@@ -1138,7 +1138,8 @@ fun GoldInputField(
     var isFocused by remember { mutableStateOf(false) }
     var labelWidthPx by remember { mutableIntStateOf(0) }
 
-    val iconTransition = if (animateIconPulse) {
+    val isLifecycleStarted = rememberIsLifecycleStarted()
+    val iconTransition = if (animateIconPulse && isLifecycleStarted) {
         rememberInfiniteTransition(label = "goldIconPulseAndScale")
     } else null
 

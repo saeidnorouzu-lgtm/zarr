@@ -21,20 +21,25 @@ import java.util.concurrent.TimeUnit
 object NewsApiClient {
 
     private const val TAG = "NewsApiClient"
-    private const val BASE_URL = "https://ntrading.ir/gold/adm/news_api.php"
+    private const val DEFAULT_BASE_URL = "https://ntrading.ir/gold/adm/news_api.php"
+    private const val RATE_LIMIT_BUCKET = "news_api"
+
+    @Volatile
+    internal var baseUrlOverride: String? = null
+
+    private fun resolvedBaseUrl(): String = baseUrlOverride ?: DEFAULT_BASE_URL
 
     // Cache to provide seamless offline/fallback news if network drops or times out
     private val responseCache = ConcurrentHashMap<String, NewsApiResponse>()
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            // Force HTTP/1.1 to avoid LiteSpeed server HTTP/2 stream multiplexing timeouts (Http2Stream$StreamTimeout)
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+    private val newsSingleFlight = SingleFlightGroup<String, NewsApiResponse>()
+
+    private val client: OkHttpClient
+        get() = NetworkClientProvider.newsClient
+
+    internal fun clearCacheForTest() {
+        responseCache.clear()
+        newsSingleFlight.resetMetrics()
     }
 
     suspend fun fetchNews(
@@ -63,98 +68,106 @@ object NewsApiClient {
             queryParams.add("x_account=" + URLEncoder.encode(xAccount.trim(), "UTF-8"))
         }
 
+        val base = resolvedBaseUrl()
         val fullUrl = if (queryParams.isNotEmpty()) {
-            "$BASE_URL?${queryParams.joinToString("&")}"
+            "$base?${queryParams.joinToString("&")}"
         } else {
-            BASE_URL
+            base
         }
 
         val cacheKey = fullUrl
+        newsSingleFlight.execute(cacheKey) {
+            fetchNewsNetwork(
+                fullUrl = fullUrl,
+                cacheKey = cacheKey,
+                category = category,
+                search = search,
+                page = page,
+                limit = limit
+            )
+        }
+    }
 
+    private suspend fun fetchNewsNetwork(
+        fullUrl: String,
+        cacheKey: String,
+        category: String?,
+        search: String?,
+        page: Int,
+        limit: Int
+    ): NewsApiResponse {
         var lastException: Exception? = null
-        val maxAttempts = 2
+        try {
+            val res = NetworkClientProvider.executeConditionalGet(
+                client = client,
+                url = fullUrl,
+                bucketKey = RATE_LIMIT_BUCKET,
+                headers = mapOf(
+                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GoldCalculatorApp/1.0",
+                    "Accept" to "application/json"
+                ),
+                respectCooldown = true,
+                maxRetriesOn5xx = 1
+            )
 
-        for (attempt in 1..maxAttempts) {
-            try {
-                val request = Request.Builder()
-                    .url(fullUrl)
-                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GoldCalculatorApp/1.0")
-                    .addHeader("Accept", "application/json")
-                    .addHeader("Connection", "close")
-                    .build()
-
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        val code = response.code
-                        Log.w(TAG, "News API response error (attempt $attempt): $code")
-                        if (attempt < maxAttempts && code >= 500) {
-                            kotlinx.coroutines.delay(600L)
-                            return@use
-                        }
-                        // Check cache on server error
-                        val cached = responseCache[cacheKey]
-                        if (cached != null) {
-                            Log.i(TAG, "Serving cached news response after HTTP error $code")
-                            return@withContext cached
-                        }
-                        return@withContext NewsApiResponse(
-                            status = "error",
-                            totalItems = 0,
-                            page = page,
-                            limit = limit,
-                            totalPages = 0,
-                            data = emptyList(),
-                            errorMessage = "خطا در دریافت اخبار از سرور (کد $code)"
-                        )
-                    }
-
-                    val bodyStr = response.body?.string()?.trim() ?: ""
-                    if (bodyStr.isEmpty()) {
-                        if (attempt < maxAttempts) {
-                            kotlinx.coroutines.delay(500L)
-                            return@use
-                        }
-                        val cached = responseCache[cacheKey]
-                        if (cached != null) return@withContext cached
-                        return@withContext NewsApiResponse(
-                            status = "error",
-                            totalItems = 0,
-                            page = page,
-                            limit = limit,
-                            totalPages = 0,
-                            data = emptyList(),
-                            errorMessage = "پاسخ خالی از سرور دریافت شد"
-                        )
-                    }
-
-                    val parsed = parseNewsResponse(bodyStr, page, limit)
-                    if (parsed.status == "success" && parsed.data.isNotEmpty()) {
-                        responseCache[cacheKey] = parsed
-                        // Also cache as latest default if page 1 and no search
-                        if (page == 1 && search.isNullOrBlank() && (category == null || category == "all")) {
-                            responseCache["default_feed"] = parsed
-                        }
-                    }
-                    return@withContext parsed
+            if (!res.isSuccess) {
+                val code = res.statusCode
+                Log.w(TAG, "News API response error: $code")
+                val cached = responseCache[cacheKey]
+                if (cached != null) {
+                    Log.i(TAG, "Serving cached news response after HTTP error $code")
+                    return cached
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastException = e
-                Log.w(TAG, "Attempt $attempt failed for news fetch: ${e.javaClass.simpleName}")
-                if (attempt < maxAttempts) {
-                    kotlinx.coroutines.delay(700L)
+                return NewsApiResponse(
+                    status = "error",
+                    totalItems = 0,
+                    page = page,
+                    limit = limit,
+                    totalPages = 0,
+                    data = emptyList(),
+                    errorMessage = if (code == 429) {
+                        "محدودیت نرخ درخواست اخبار از سرور (کد 429)"
+                    } else {
+                        "خطا در دریافت اخبار از سرور (کد $code)"
+                    }
+                )
+            }
+
+            val bodyStr = res.body?.trim() ?: ""
+            if (bodyStr.isEmpty()) {
+                val cached = responseCache[cacheKey]
+                if (cached != null) return cached
+                return NewsApiResponse(
+                    status = "error",
+                    totalItems = 0,
+                    page = page,
+                    limit = limit,
+                    totalPages = 0,
+                    data = emptyList(),
+                    errorMessage = "پاسخ خالی از سرور دریافت شد"
+                )
+            }
+
+            val parsed = parseNewsResponse(bodyStr, page, limit)
+            if (parsed.status == "success" && parsed.data.isNotEmpty()) {
+                responseCache[cacheKey] = parsed
+                if (page == 1 && search.isNullOrBlank() && (category == null || category == "all")) {
+                    responseCache["default_feed"] = parsed
                 }
             }
+            return parsed
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            lastException = e
+            Log.w(TAG, "News fetch failed: ${e.javaClass.simpleName}")
         }
-
-        Log.e(TAG, "All attempts failed to fetch news from $fullUrl", lastException)
 
         // Fallback to cache if available
         val cached = responseCache[cacheKey] ?: responseCache["default_feed"]
         if (cached != null && cached.data.isNotEmpty()) {
             Log.i(TAG, "Returning cached news fallback after network failure")
-            return@withContext cached
+            return cached
         }
 
         val e = lastException
@@ -170,7 +183,7 @@ object NewsApiClient {
                     .replace("ntrading.ir", "Zarafzar", ignoreCase = true)
         }
 
-        NewsApiResponse(
+        return NewsApiResponse(
             status = "error",
             totalItems = 0,
             page = page,

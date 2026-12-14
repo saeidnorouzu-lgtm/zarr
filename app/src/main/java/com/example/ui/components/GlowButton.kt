@@ -78,7 +78,9 @@ fun GlowCalculateButton(
     animate: Boolean = true,
     isScrollingState: State<Boolean>? = null
 ) {
-    val infiniteTransition = if (animate) rememberInfiniteTransition(label = "calculateButtonAnim") else null
+    val isLifecycleStarted = rememberIsLifecycleStarted()
+    val effectiveAnimate = animate && isLifecycleStarted
+    val infiniteTransition = if (effectiveAnimate) rememberInfiniteTransition(label = "calculateButtonAnim") else null
 
     // انیمیشن درخشش کلی و حاشیه دکمه (نگهداری به‌صورت State برای جلوگیری از Recomposition در هر فریم)
     val glowAlphaState: State<Float> = infiniteTransition?.animateFloat(
@@ -392,7 +394,8 @@ fun LuxuryGoldAddToInvoiceButton(
     enabled: Boolean = true,
     isScrollingState: State<Boolean>? = null
 ) {
-    val effectiveAnimate = animate && enabled
+    val isLifecycleStarted = rememberIsLifecycleStarted()
+    val effectiveAnimate = animate && enabled && isLifecycleStarted
     val infiniteTransition = if (effectiveAnimate) rememberInfiniteTransition(label = "luxuryGoldButtonAnim") else null
 
     // ۱. انیمیشن حرکت نرم و باوقار پرتوهای الماس‌گونه در امتداد کادر دکمه

@@ -16,16 +16,18 @@ import java.util.concurrent.TimeUnit
 object TradingViewApiClient {
 
     private const val TAG = "TradingViewApiClient"
-    private const val BASE_GET_URL = "https://ntrading.ir/gold/ap/tradingview/tradingview_get.php"
-    private const val BASE_DETAIL_URL = "https://ntrading.ir/gold/ap/tradingview/tradingview_detail.php"
+    private const val DEFAULT_GET_URL = "https://ntrading.ir/gold/ap/tradingview/tradingview_get.php"
+    private const val DEFAULT_DETAIL_URL = "https://ntrading.ir/gold/ap/tradingview/tradingview_detail.php"
+    private const val RATE_LIMIT_BUCKET = "tradingview"
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    @Volatile
+    internal var getUrlOverride: String? = null
+
+    @Volatile
+    internal var detailUrlOverride: String? = null
+
+    private val client: OkHttpClient
+        get() = NetworkClientProvider.standardClient
 
     /**
      * تبدیل لینک‌های اسنپ‌شات یا صفحات TradingView به لینک مستقیم فایل تصویری PNG
@@ -65,7 +67,7 @@ object TradingViewApiClient {
         perPage: Int = 20
     ): Result<LearningIdeasResponse> = withContext(Dispatchers.IO) {
         try {
-            val urlBuilder = BASE_GET_URL.toHttpUrlOrNull()?.newBuilder()
+            val urlBuilder = (getUrlOverride ?: DEFAULT_GET_URL).toHttpUrlOrNull()?.newBuilder()
                 ?: return@withContext Result.failure(Exception("آدرس API نامعتبر است"))
 
             urlBuilder.addQueryParameter("filter_date", filterDate)
@@ -77,19 +79,22 @@ object TradingViewApiClient {
             urlBuilder.addQueryParameter("page", page.toString())
             urlBuilder.addQueryParameter("per_page", perPage.toString())
 
-            val request = Request.Builder()
-                .url(urlBuilder.build())
-                .header("Accept", "application/json")
-                .header("User-Agent", "Mozilla/5.0 (compatible; GoldApp/1.0)")
-                .get()
-                .build()
-
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(Exception("خطای سرور: کد ${response.code}"))
+            val res = NetworkClientProvider.executeConditionalGet(
+                client = client,
+                url = urlBuilder.build().toString(),
+                bucketKey = RATE_LIMIT_BUCKET,
+                headers = mapOf(
+                    "Accept" to "application/json",
+                    "User-Agent" to "Mozilla/5.0 (compatible; GoldApp/1.0)"
+                ),
+                respectCooldown = true,
+                maxRetriesOn5xx = 1
+            )
+            if (!res.isSuccess) {
+                return@withContext Result.failure(Exception("خطای سرور: کد ${res.statusCode}"))
             }
 
-            val body = response.body?.string() ?: ""
+            val body = res.body ?: ""
             if (body.isBlank()) {
                 return@withContext Result.failure(Exception("پاسخ سرور خالی است"))
             }
@@ -162,24 +167,27 @@ object TradingViewApiClient {
                 return@withContext Result.failure(Exception("آدرس ایده نمی‌تواند خالی باشد"))
             }
 
-            val urlBuilder = BASE_DETAIL_URL.toHttpUrlOrNull()?.newBuilder()
+            val urlBuilder = (detailUrlOverride ?: DEFAULT_DETAIL_URL).toHttpUrlOrNull()?.newBuilder()
                 ?: return@withContext Result.failure(Exception("آدرس API نامعتبر است"))
 
             urlBuilder.addQueryParameter("url", ideaUrl.trim())
 
-            val request = Request.Builder()
-                .url(urlBuilder.build())
-                .header("Accept", "application/json")
-                .header("User-Agent", "Mozilla/5.0 (compatible; GoldApp/1.0)")
-                .get()
-                .build()
-
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(Exception("خطا در بارگذاری جزئیات: کد ${response.code}"))
+            val res = NetworkClientProvider.executeConditionalGet(
+                client = client,
+                url = urlBuilder.build().toString(),
+                bucketKey = RATE_LIMIT_BUCKET,
+                headers = mapOf(
+                    "Accept" to "application/json",
+                    "User-Agent" to "Mozilla/5.0 (compatible; GoldApp/1.0)"
+                ),
+                respectCooldown = true,
+                maxRetriesOn5xx = 1
+            )
+            if (!res.isSuccess) {
+                return@withContext Result.failure(Exception("خطا در بارگذاری جزئیات: کد ${res.statusCode}"))
             }
 
-            val body = response.body?.string() ?: ""
+            val body = res.body ?: ""
             if (body.isBlank()) {
                 return@withContext Result.failure(Exception("پاسخ سرور خالی است"))
             }

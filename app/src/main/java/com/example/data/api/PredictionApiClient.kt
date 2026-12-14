@@ -239,13 +239,8 @@ object PredictionApiClient {
     private const val RESULT_URL = "https://ntrading.ir/gold/ap/prediction_result.php"
     private const val HISTORY_URL = "https://ntrading.ir/gold/ap/prediction_history.php"
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    private val client: OkHttpClient
+        get() = NetworkClientProvider.standardClient
 
     /**
      * بررسی و رمزگشایی بدنه پاسخ سرور در صورت رمزنگاری بودن (encrypted payload)

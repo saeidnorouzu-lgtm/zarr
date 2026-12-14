@@ -26,9 +26,9 @@ class InvoiceDueAlarmReceiver : BroadcastReceiver() {
             if (invoiceId > 0) {
                 val appContext = context.applicationContext
                 val pendingResult = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
+                com.example.widget.WidgetDataSyncHelper.launchBackground {
                     try {
-                        val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@launch
+                        val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@launchBackground
                         val invoice = db.salesInvoiceDao().getInvoiceById(invoiceId)
                         if (invoice != null && !invoice.isVoided && !invoice.isSettled && invoice.hasDueReminder) {
                             val actualDays = PersianFormatters.calculateDaysRemainingToShamsiDate(invoice.dueDateShamsi)
@@ -43,7 +43,7 @@ class InvoiceDueAlarmReceiver : BroadcastReceiver() {
                     } catch (e: Exception) {
                         Log.e(TAG, "Error handling invoice due alarm: ${e.message}", e)
                     } finally {
-                        pendingResult.finish()
+                        pendingResult?.finish()
                     }
                 }
             }

@@ -2,11 +2,13 @@ package com.example.data.alert
 
 import android.content.Context
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.WorkRequest
 import com.example.data.api.NewsApiClient
 import com.example.data.model.NewsItem
 import kotlinx.coroutines.CancellationException
@@ -14,6 +16,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
@@ -40,6 +44,7 @@ object NewsAlertManager {
     const val DEFAULT_CHECK_INTERVAL_MINUTES = 30L
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val checkMutex = Mutex()
 
     fun getSubscribedPersonalities(context: Context): Set<String> {
         val userPrefs = context.getSharedPreferences(PREFS_SUBSCRIBED_PERSONALITIES, Context.MODE_PRIVATE)
@@ -105,9 +110,14 @@ object NewsAlertManager {
                 flexMinutes, TimeUnit.MINUTES
             )
                 .setConstraints(constraints)
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    WorkRequest.MIN_BACKOFF_MILLIS,
+                    TimeUnit.MILLISECONDS
+                )
                 .build()
 
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
                 NewsAlertWorker.WORK_NAME_PERIODIC,
                 ExistingPeriodicWorkPolicy.UPDATE,
                 periodicWork
@@ -166,11 +176,17 @@ object NewsAlertManager {
      * در این روش، مقدار lastSuccessfulCheck فقط و فقط در صورت اتمام موفقیت‌آمیز تمام صفحات و عملیات به‌روز می‌شود.
      */
     suspend fun checkNewsInternal(context: Context): NewsCheckResult = withContext(Dispatchers.IO) {
+        checkMutex.withLock {
+            checkNewsInternalLocked(context)
+        }
+    }
+
+    private suspend fun checkNewsInternalLocked(context: Context): NewsCheckResult {
         val subscribedPersonalities = getSubscribedPersonalities(context)
         if (subscribedPersonalities.isEmpty()) {
             Log.d(TAG, "No personalities subscribed for alerts. Skipping check.")
             cancelAllChecks(context)
-            return@withContext NewsCheckResult.NO_SUBSCRIPTIONS
+            return NewsCheckResult.NO_SUBSCRIPTIONS
         }
 
         val alertPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -219,12 +235,12 @@ object NewsAlertManager {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Network exception fetching news page $page: ${e::class.java.simpleName}. previousCheckTime preserved.")
-                return@withContext NewsCheckResult.RETRY
+                return NewsCheckResult.RETRY
             }
 
             if (response.status != "success") {
                 Log.w(TAG, "News API error on page $page: ${response.errorMessage}. previousCheckTime ($previousCheckTime) preserved.")
-                return@withContext NewsCheckResult.RETRY
+                return NewsCheckResult.RETRY
             }
 
             if (response.data.isEmpty()) {
@@ -271,7 +287,7 @@ object NewsAlertManager {
             if (freshSubs.isEmpty()) {
                 Log.d(TAG, "All subscriptions toggled off during check. Aborting.")
                 cancelPeriodicCheck(context)
-                return@withContext NewsCheckResult.NO_SUBSCRIPTIONS
+                return NewsCheckResult.NO_SUBSCRIPTIONS
             }
 
             val matchedPersonality = matchItemToSubscribedPersonality(item, freshSubs)
@@ -317,7 +333,7 @@ object NewsAlertManager {
         )
 
         Log.d(TAG, "News check completed successfully. Dispatched: $dispatchedCount notifications. Cursor updated to now.")
-        return@withContext NewsCheckResult.SUCCESS
+        return NewsCheckResult.SUCCESS
     }
 
     /**

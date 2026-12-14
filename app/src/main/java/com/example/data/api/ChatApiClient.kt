@@ -173,17 +173,16 @@ data class ResolvedAuthInfo(
 
 object ChatApiClient {
     private const val TAG = "ChatApiClient"
-    private const val API_URL = "https://ntrading.ir/gold/ap/chat_api.php"
+    private const val DEFAULT_API_URL = "https://ntrading.ir/gold/ap/chat_api.php"
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    @Volatile
+    internal var apiUrlOverride: String? = null
+
+    private val API_URL: String
+        get() = apiUrlOverride ?: DEFAULT_API_URL
+
+    private val client: OkHttpClient
+        get() = NetworkClientProvider.chatIsolatedClient
 
     fun normalizeMobileOnly(raw: String): String? {
         val persianDigits = charArrayOf('۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹')

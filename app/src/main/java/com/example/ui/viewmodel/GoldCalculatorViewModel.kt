@@ -61,20 +61,24 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -710,134 +714,163 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    private val marketFetchMutex = Mutex()
+    private val isAppForegroundFlow = MutableStateFlow(true)
+    private val lastMarketFetchEpochMs = AtomicLong(0L)
+
+    @Volatile
+    internal var marketPollingIntervalMs: Long = 30_000L
+
+    @Volatile
+    internal var updateCheckUrlOverride: String? = null
+
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        isAppForegroundFlow.value = inForeground
+    }
+
+    internal fun isMarketPollingForegroundActive(): Boolean = isAppForegroundFlow.value
+
     /**
      * استعلام قیمت‌های زنده از سرور و ذخیره در دیتابیس
+     * - با قفل هم‌زمانی (marketFetchMutex) جهت جلوگیری از اجرای موازی پولینگ و بروزرسانی دستی
+     * - با سقف هم‌زمانی کنترل‌شده (Semaphore=4) و ادغام Single-Flight در GoldChartApiClient
      */
     suspend fun fetchLivePricesFromServer(): Boolean = withContext(Dispatchers.IO) {
-        val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
-        if (!isOnline) {
-            evaluatePricesFreshness()
-            _uiState.update { it.copy(isMarketUpdating = false, isNetworkConnected = false, isMarketLive = false) }
-            return@withContext false
-        }
+        marketFetchMutex.withLock {
+            val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+            if (!isOnline) {
+                evaluatePricesFreshness()
+                _uiState.update { it.copy(isMarketUpdating = false, isNetworkConnected = false, isMarketLive = false) }
+                return@withLock false
+            }
 
-        try {
-            _uiState.update { it.copy(isMarketUpdating = true, isNetworkConnected = true) }
-            val currentItems = _uiState.value.marketItems
-            val updatedItems = mutableListOf<MarketItem>()
-            val changedEntitiesToSave = mutableListOf<MarketPriceEntity>()
-            var successCount = 0
-            val nowMs = System.currentTimeMillis()
+            try {
+                _uiState.update { it.copy(isMarketUpdating = true, isNetworkConnected = true) }
+                val currentItems = _uiState.value.marketItems
+                val nowMs = System.currentTimeMillis()
+                val fetchLimiter = Semaphore(4)
 
-            for (item in currentItems) {
-                val symKey = item.symbolKey.ifEmpty { item.id }
-                val resp = GoldChartApiClient.fetchChartData(
-                    symbol = symKey,
-                    period = "24h",
-                    fallbackBasePrice = item.price
-                )
+                val fetchResults = coroutineScope {
+                    currentItems.map { item ->
+                        async(Dispatchers.IO) {
+                            fetchLimiter.withPermit {
+                                val symKey = item.symbolKey.ifEmpty { item.id }
+                                val resp = GoldChartApiClient.fetchChartData(
+                                    symbol = symKey,
+                                    period = "24h",
+                                    fallbackBasePrice = item.price
+                                )
+                                Pair(item, resp)
+                            }
+                        }
+                    }.awaitAll()
+                }
 
-                if (resp.isSuccess && resp.latestPrice > 0) {
-                    successCount++
-                    // زمان نقل‌قول منبع (اگر از سرور نیامده باشد، صفر ثبت می‌شود و زمان حال فرض نمی‌شود)
-                    val sourceTs = resp.latestQuoteTimestamp ?: 0L
-                    val isFresh = isPriceFresh(sourceTs, nowMs)
-                    val resolvedStatus = if (isFresh) PriceStatus.VALID else PriceStatus.STALE
+                val updatedItems = mutableListOf<MarketItem>()
+                val changedEntitiesToSave = mutableListOf<MarketPriceEntity>()
+                var successCount = 0
 
-                    val calcChangeAmount = if (resp.openPrice > 0) {
-                        resp.latestPrice - resp.openPrice
-                    } else if (resp.changePercent != 0.0) {
-                        resp.latestPrice - (resp.latestPrice / (1.0 + (resp.changePercent / 100.0)))
-                    } else 0.0
+                for ((item, resp) in fetchResults) {
+                    val symKey = item.symbolKey.ifEmpty { item.id }
+                    if (resp.isSuccess && resp.latestPrice > 0) {
+                        successCount++
+                        // زمان نقل‌قول منبع (اگر از سرور نیامده باشد، صفر ثبت می‌شود و زمان حال فرض نمی‌شود)
+                        val sourceTs = resp.latestQuoteTimestamp ?: 0L
+                        val isFresh = isPriceFresh(sourceTs, nowMs)
+                        val resolvedStatus = if (isFresh) PriceStatus.VALID else PriceStatus.STALE
 
-                    val updatedItem = item.copy(
-                        price = resp.latestPrice,
-                        priceFormatted = PersianFormatters.formatCurrency(resp.latestPrice),
-                        changePercent = resp.changePercent,
-                        changeAmount = calcChangeAmount,
-                        sparklinePoints = if (resp.points.isNotEmpty()) resp.points else item.sparklinePoints,
-                        status = resolvedStatus,
-                        sourceTimestamp = sourceTs,
-                        fetchTimestamp = nowMs
-                    )
-                    updatedItems.add(updatedItem)
+                        val calcChangeAmount = if (resp.openPrice > 0) {
+                            resp.latestPrice - resp.openPrice
+                        } else if (resp.changePercent != 0.0) {
+                            resp.latestPrice - (resp.latestPrice / (1.0 + (resp.changePercent / 100.0)))
+                        } else 0.0
 
-                    // ذخیره در دیتابیس لوکال مستقل از تغییر عدد قیمت
-                    changedEntitiesToSave.add(
-                        MarketPriceEntity(
-                            symbolKey = symKey,
-                            title = updatedItem.title,
-                            price = updatedItem.price,
-                            priceFormatted = updatedItem.priceFormatted,
-                            changePercent = updatedItem.changePercent,
-                            sparklinePoints = updatedItem.sparklinePoints.joinToString(","),
-                            currency = updatedItem.currency,
-                            lastUpdatedTimestamp = sourceTs,
+                        val updatedItem = item.copy(
+                            price = resp.latestPrice,
+                            priceFormatted = PersianFormatters.formatCurrency(resp.latestPrice),
+                            changePercent = resp.changePercent,
+                            changeAmount = calcChangeAmount,
+                            sparklinePoints = if (resp.points.isNotEmpty()) resp.points else item.sparklinePoints,
+                            status = resolvedStatus,
                             sourceTimestamp = sourceTs,
                             fetchTimestamp = nowMs
                         )
-                    )
+                        updatedItems.add(updatedItem)
+
+                        changedEntitiesToSave.add(
+                            MarketPriceEntity(
+                                symbolKey = symKey,
+                                title = updatedItem.title,
+                                price = updatedItem.price,
+                                priceFormatted = updatedItem.priceFormatted,
+                                changePercent = updatedItem.changePercent,
+                                sparklinePoints = updatedItem.sparklinePoints.joinToString(","),
+                                currency = updatedItem.currency,
+                                lastUpdatedTimestamp = sourceTs,
+                                sourceTimestamp = sourceTs,
+                                fetchTimestamp = nowMs
+                            )
+                        )
+                    } else {
+                        // در صورت خطای سرور برای یک نماد خاص، اگر قبلاً زنده بود به کش STALE تنزل می‌یابد
+                        val fallbackStatus = if (item.status == PriceStatus.VALID) PriceStatus.STALE else item.status
+                        updatedItems.add(item.copy(status = fallbackStatus))
+                    }
+                }
+
+                if (successCount > 0) {
+                    lastMarketFetchEpochMs.set(nowMs)
+                    if (changedEntitiesToSave.isNotEmpty()) {
+                        marketPriceDao.insertOrUpdatePrices(changedEntitiesToSave)
+                    }
+
+                    val nowFormatted = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                    val todayDateLbl = PersianFormatters.getTodayShamsiDayAndMonth()
+                    val anyTrulyLive = updatedItems.any { it.status == PriceStatus.VALID }
+                    _uiState.update {
+                        it.copy(
+                            marketItems = updatedItems,
+                            isMarketUpdating = false,
+                            isNetworkConnected = true,
+                            isMarketLive = anyTrulyLive,
+                            lastMarketUpdateTime = PersianFormatters.toPersianDigits(nowFormatted),
+                            lastMarketUpdateDateLabel = todayDateLbl,
+                            hasCachedMarketPrices = true
+                        )
+                    }
+
+                    // بررسی هشدارهای قیمت با قیمت‌های تازه واکشی‌شده (بدون نیاز به استعلام مجدد شبکه)
+                    val priceMap = updatedItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
+                    PriceAlertManager.checkAlertsNow(getApplication(), priceMap)
+
+                    // بروزرسانی خودکار تمام ویجت‌های صفحه اصلی (تنها در صورت وجود ویجت فعال)
+                    try {
+                        WidgetDataSyncHelper.refreshAllWidgetProviders(getApplication())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w("GoldCalculatorViewModel", "Widget refresh failed after market fetch: ${e::class.java.simpleName}")
+                    }
+
+                    true
                 } else {
-                    // در صورت خطای سرور برای یک نماد خاص، اگر قبلاً زنده بود به کش STALE تنزل می‌یابد
-                    val fallbackStatus = if (item.status == PriceStatus.VALID) PriceStatus.STALE else item.status
-                    updatedItems.add(item.copy(status = fallbackStatus))
+                    _uiState.update {
+                        it.copy(
+                            marketItems = if (updatedItems.isNotEmpty()) updatedItems else it.marketItems,
+                            isMarketUpdating = false,
+                            isMarketLive = false
+                        )
+                    }
+                    false
                 }
-            }
-
-            if (successCount > 0) {
-                // ذخیره در دیتابیس لوکال برای مواردی که با موفقیت دریافت شدند
-                if (changedEntitiesToSave.isNotEmpty()) {
-                    marketPriceDao.insertOrUpdatePrices(changedEntitiesToSave)
-                }
-
-                val nowFormatted = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-                val todayDateLbl = PersianFormatters.getTodayShamsiDayAndMonth()
-                _uiState.update {
-                    it.copy(
-                        marketItems = updatedItems,
-                        isMarketUpdating = false,
-                        isNetworkConnected = true,
-                        isMarketLive = true,
-                        lastMarketUpdateTime = PersianFormatters.toPersianDigits(nowFormatted),
-                        lastMarketUpdateDateLabel = todayDateLbl,
-                        hasCachedMarketPrices = true
-                    )
-                }
-
-                // بررسی هشدارهای قیمت با قیمت‌های تازه واکشی‌شده
-                val priceMap = updatedItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
-                PriceAlertManager.checkAlertsNow(getApplication(), priceMap)
-
-                // بروزرسانی خودکار تمام ویجت‌های صفحه اصلی با قیمت‌های جدید و دقیق
-                try {
-                    WidgetDataSyncHelper.refreshAllWidgetProviders(getApplication())
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w("GoldCalculatorViewModel", "Widget refresh failed after market fetch: ${e::class.java.simpleName}")
-                }
-
-                true
-            } else {
-                // اگر استعلام همه نمادها با خطا مواجه شد، وضعیت نمادهای قبلی طبق updatedItems به STALE تنزل می‌یابد
-                // و وضعیت کلی بازار از حالت LIVE خارج می‌شود
-                _uiState.update {
-                    it.copy(
-                        marketItems = if (updatedItems.isNotEmpty()) updatedItems else it.marketItems,
-                        isMarketUpdating = false,
-                        isMarketLive = false
-                    )
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("GoldCalculatorViewModel", "Failed fetching live market prices: ${e::class.java.simpleName}")
+                evaluatePricesFreshness()
+                _uiState.update { it.copy(isMarketUpdating = false, isMarketLive = false) }
                 false
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // در صورت پرتاب استثنای غیرمنتظره، ارزیابی تازگی اجرا شده و وضعیت زنده غیرفعال می‌گردد
-            Log.w("GoldCalculatorViewModel", "Failed fetching live market prices: ${e::class.java.simpleName}")
-            evaluatePricesFreshness()
-            _uiState.update { it.copy(isMarketUpdating = false, isMarketLive = false) }
-            false
         }
     }
 
@@ -863,21 +896,45 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     }
 
     /**
-     * پولینگ دوره‌ای قیمت‌ها هر ۳۰ ثانیه؛ ابتدا بررسی اتصال اینترنت انجام شده و در صورت آنلاین بودن قیمت‌ها از سرور گرفته و بر اساس onchange در دیتابیس ذخیره می‌شوند.
+     * پولینگ دوره‌ای قیمت‌ها هر ۳۰ ثانیه (Lifecycle-Aware):
+     * - هنگامی که برنامه در پس‌زمینه (ON_STOP) باشد، حلقه به‌طور کامل متوقف شده و هیچ بیدارباش یا درخواست شبکه اجرا نمی‌شود.
+     * - با بازگشت به پیش‌زمینه (ON_START)، در صورت گذشت حداقل ۳۰ ثانیه از آخرین دریافت، فوراً به‌روزرسانی شده و چرخه ۳۰ ثانیه‌ای ادامه می‌یابد.
      */
     private fun startMarket30SecondPolling() {
         viewModelScope.launch(Dispatchers.IO) {
             if (!ensureDbCompatible()) return@launch
-            while (isActive) {
-                delay(30_000L)
-                try {
-                    val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
-                    _uiState.update { it.copy(isNetworkConnected = isOnline) }
-                    fetchLivePricesFromServer()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w("GoldCalculatorViewModel", "Market polling cycle error: ${e::class.java.simpleName}")
+            isAppForegroundFlow.collectLatest { inForeground ->
+                if (!inForeground) return@collectLatest
+                while (isActive && isAppForegroundFlow.value) {
+                    val lastFetch = lastMarketFetchEpochMs.get()
+                    val now = System.currentTimeMillis()
+                    val waitMs = if (lastFetch == 0L) {
+                        marketPollingIntervalMs
+                    } else {
+                        (marketPollingIntervalMs - (now - lastFetch)).coerceAtLeast(0L)
+                    }
+                    if (waitMs > 0L) {
+                        delay(waitMs)
+                    }
+                    if (!isActive || !isAppForegroundFlow.value) break
+                    val cycleStart = System.currentTimeMillis()
+                    try {
+                        val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+                        _uiState.update { it.copy(isNetworkConnected = isOnline) }
+                        if (isOnline) {
+                            fetchLivePricesFromServer()
+                        } else {
+                            evaluatePricesFreshness()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w("GoldCalculatorViewModel", "Market polling cycle error: ${e::class.java.simpleName}")
+                    }
+                    // اگر به دلیل آفلاین بودن یا خطا lastMarketFetchEpochMs به‌روز نشد، بازه کامل ۳۰ ثانیه صبر شود
+                    if (lastMarketFetchEpochMs.get() < cycleStart) {
+                        delay(marketPollingIntervalMs)
+                    }
                 }
             }
         }
@@ -8235,17 +8292,17 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     private fun checkForAppUpdate() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val url = URL("http://ntrading.ir/gold/update.txt")
-                val connection = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    requestMethod = "GET"
-                    useCaches = false
-                }
-                val responseCode = connection.responseCode
-                if (responseCode in 200..299) {
-                    val rawText = connection.inputStream.bufferedReader().use { it.readText() }.trim()
-                    // Extract clean numeric string (including decimal point)
+                val url = updateCheckUrlOverride ?: "http://ntrading.ir/gold/update.txt"
+                val result = com.example.data.api.NetworkClientProvider.executeConditionalGet(
+                    client = com.example.data.api.NetworkClientProvider.shortTimeoutClient,
+                    url = url,
+                    bucketKey = "app_update_check",
+                    headers = mapOf("Accept" to "text/plain"),
+                    respectCooldown = true,
+                    maxRetriesOn5xx = 0
+                )
+                if (result.isSuccess) {
+                    val rawText = result.body?.trim().orEmpty()
                     val cleanText = rawText.replace(Regex("[^0-9.]"), "")
                     val remoteVersionDouble = cleanText.toDoubleOrNull()
                     if (remoteVersionDouble != null && remoteVersionDouble > currentVersionDouble) {
@@ -8257,7 +8314,6 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         }
                     }
                 }
-                connection.disconnect()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

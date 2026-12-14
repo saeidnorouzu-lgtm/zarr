@@ -430,17 +430,22 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
         WidgetDataSyncHelper.refreshAllWidgetProviders(context)
     }
 
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        WidgetDataSyncHelper.cancelSyncIfNoActiveWidgets(context)
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
+        if (appWidgetIds.isEmpty()) return
         val pendingResult = goAsync()
-        val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "GoldMarketOnUpdate")
 
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        WidgetDataSyncHelper.launchBackground {
             try {
-                val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
+                val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launchBackground
                 val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                 withContext(Dispatchers.Main) {
                     for (appWidgetId in appWidgetIds) {
@@ -452,8 +457,7 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                 WidgetDataSyncHelper.enqueueImmediateSync(context)
             } catch (_: Exception) {
             } finally {
-                WidgetDataSyncHelper.releaseWakeLock(wakeLock)
-                pendingResult.finish()
+                pendingResult?.finish()
             }
         }
     }
@@ -488,11 +492,11 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
             Intent.ACTION_SCREEN_ON,
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                if (providerWidgetIds.isEmpty()) return
                 val pendingResult = goAsync()
-                val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "GoldMarketUserPresent")
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                WidgetDataSyncHelper.launchBackground {
                     try {
-                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launchBackground
                         val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                         if (prices.isNotEmpty()) {
                             lastCachedPrices = prices
@@ -505,8 +509,7 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                         }
                     } catch (_: Exception) {
                     } finally {
-                        WidgetDataSyncHelper.releaseWakeLock(wakeLock)
-                        pendingResult.finish()
+                        pendingResult?.finish()
                     }
                 }
             }
@@ -519,7 +522,6 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                     HapticFeedbackHelper.triggerClickHaptic(context)
                 } catch (_: Exception) {}
 
-                // Save selected category immediately and update UI with current cache
                 if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
                     setSelectedCategory(context, widgetId, targetCategory)
                     if (lastCachedPrices.isNotEmpty()) {
@@ -540,14 +542,10 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                     }
                 }
 
-                // Enqueue immediate WorkManager task to fetch fresh data for the newly selected category
-                WidgetDataSyncHelper.enqueueImmediateSync(context)
-
                 val pendingResult = goAsync()
-                val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "GoldMarketCategorySelect")
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                WidgetDataSyncHelper.launchBackground {
                     try {
-                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launchBackground
                         val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                         lastCachedPrices = prices
                         withContext(Dispatchers.Main) {
@@ -563,10 +561,14 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                                 }
                             }
                         }
+                        val neededSymbols = WidgetDataSyncHelper.getSymbolsForCategory(targetCategory)
+                        val missingAny = neededSymbols.any { (sym, _, _) -> prices[sym] == null }
+                        if (missingAny) {
+                            WidgetDataSyncHelper.enqueueImmediateSync(context)
+                        }
                     } catch (_: Exception) {
                     } finally {
-                        WidgetDataSyncHelper.releaseWakeLock(wakeLock)
-                        pendingResult.finish()
+                        pendingResult?.finish()
                     }
                 }
             }
@@ -583,7 +585,6 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                     HapticFeedbackHelper.triggerClickHaptic(context)
                 } catch (_: Exception) {}
 
-                // 1. بازخورد فوق‌العاده سریع و آنی روی ترد اصلی دقیقاً در لحظه لمس دکمه (نمایش در حال بروزرسانی...)
                 val targetIds = if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
                     intArrayOf(widgetId)
                 } else if (appWidgetIds.isNotEmpty()) {
@@ -600,16 +601,16 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                     } catch (_: Exception) {}
                 }
 
-                // 2. اجرای مطمئن WorkManager در پس‌زمینه (حتی در صورت بسته بودن اپلیکیشن یا خاموش شدن صفحه)
-                WidgetDataSyncHelper.enqueueImmediateSync(context)
-
-                // 3. همگام‌سازی فوری مستقیم با اسکوپ محلی تازه و مستقل
+                // همگام‌سازی مستقیم بدون ایجاد صف تکراری WorkManager در همان لحظه
                 val pendingResult = goAsync()
-                val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "GoldMarketRefresh")
+                val isOnline = com.example.data.util.NetworkUtils.isNetworkAvailable(context)
+                val wakeLock = if (isOnline) {
+                    WidgetDataSyncHelper.acquireWakeLock(context, "GoldMarketRefresh", 10_000L)
+                } else null
 
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                WidgetDataSyncHelper.launchBackground {
                     try {
-                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launchBackground
                         if (lastCachedPrices.isEmpty()) {
                             val initPrices = try {
                                 db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
@@ -621,7 +622,6 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                             }
                         }
 
-                        // تب فعال را مشخص کن تا ابتدا نمادهای حیاتی همین تب فوراً استعلام شوند
                         val activeCategory = if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
                             getSelectedCategory(context, widgetId)
                         } else if (targetIds.isNotEmpty()) {
@@ -631,11 +631,15 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                         }
 
                         val prioritySymbols = WidgetDataSyncHelper.getSymbolsForCategory(activeCategory)
+                        val synced = if (isOnline) {
+                            WidgetDataSyncHelper.syncSymbolsFromNetwork(context, prioritySymbols, timeoutMs = 8000L)
+                        } else {
+                            false
+                        }
+                        if (!synced && isOnline) {
+                            WidgetDataSyncHelper.enqueueImmediateSync(context)
+                        }
 
-                        // استعلام سریع نمادهای تب فعال با اولویت بالا
-                        WidgetDataSyncHelper.syncSymbolsFromNetwork(context, prioritySymbols, timeoutMs = 8000L)
-
-                        // خواندن داده‌های به‌روز دیتابیس
                         val updatedPrices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                         if (updatedPrices.isNotEmpty()) {
                             lastCachedPrices = updatedPrices
@@ -654,7 +658,7 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                     } catch (_: Exception) {
                     } finally {
                         WidgetDataSyncHelper.releaseWakeLock(wakeLock)
-                        pendingResult.finish()
+                        pendingResult?.finish()
                     }
                 }
             }

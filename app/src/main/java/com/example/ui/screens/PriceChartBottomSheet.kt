@@ -569,9 +569,10 @@ fun PriceChartBottomSheet(
     val isPositive = changePct >= 0
     val trendColor = if (isPositive) (if (colors.isDark) EmeraldGlow else Color(0xFF059669)) else Color(0xFFEF4444)
 
-    // Pulse animation for live sync indicator
-    val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-    val pulseAlpha by infiniteTransition.animateFloat(
+    // Pulse animation for live sync indicator (paused cleanly on ON_STOP)
+    val isLifecycleStarted = com.example.ui.components.rememberIsLifecycleStarted()
+    val infiniteTransition = if (isLifecycleStarted) rememberInfiniteTransition(label = "pulse") else null
+    val pulseAlpha by (infiniteTransition?.animateFloat(
         initialValue = 0.3f,
         targetValue = 1.0f,
         animationSpec = infiniteRepeatable(
@@ -579,7 +580,7 @@ fun PriceChartBottomSheet(
             repeatMode = RepeatMode.Reverse
         ),
         label = "pulseAlpha"
-    )
+    ) ?: remember { mutableFloatStateOf(1.0f) })
 
     val chartExportController = com.example.data.util.rememberDocumentExportController()
 

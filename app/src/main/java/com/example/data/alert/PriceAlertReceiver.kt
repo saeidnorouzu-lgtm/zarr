@@ -10,7 +10,7 @@ class PriceAlertReceiver : BroadcastReceiver() {
         Log.d("PriceAlertReceiver", "Received 5-minute background check alarm")
         val pendingResult = goAsync()
         PriceAlertManager.checkAlertsNow(context) {
-            pendingResult.finish()
+            pendingResult?.finish()
         }
     }
 }

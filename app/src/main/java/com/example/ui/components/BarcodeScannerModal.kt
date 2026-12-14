@@ -452,8 +452,9 @@ fun BarcodeScannerModal(
                             RoundedCornerShape(18.dp)
                         )
                 ) {
-                    val transition = rememberInfiniteTransition(label = "laser")
-                    val laserOffset by transition.animateFloat(
+                    val isLifecycleStarted = rememberIsLifecycleStarted()
+                    val transition = if (lastScannedSuccess == null && isLifecycleStarted) rememberInfiniteTransition(label = "laser") else null
+                    val laserOffset by (transition?.animateFloat(
                         initialValue = 0f,
                         targetValue = 200f,
                         animationSpec = infiniteRepeatable(
@@ -461,7 +462,7 @@ fun BarcodeScannerModal(
                             repeatMode = RepeatMode.Reverse
                         ),
                         label = "laser_y"
-                    )
+                    ) ?: remember { androidx.compose.runtime.mutableFloatStateOf(100f) })
 
                     // خط لیزر متحرک اسکن
                     Box(

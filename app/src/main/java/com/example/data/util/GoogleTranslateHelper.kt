@@ -14,13 +14,8 @@ object GoogleTranslateHelper {
 
     private const val TAG = "GoogleTranslateHelper"
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    private val client: OkHttpClient
+        get() = com.example.data.api.NetworkClientProvider.standardClient
 
     /**
      * بررسی می‌کند که آیا متن عمدتاً انگلیسی است یا خیر

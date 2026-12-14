@@ -27,9 +27,9 @@ class ChequeDueAlarmReceiver : BroadcastReceiver() {
             if (chequeId > 0) {
                 val appContext = context.applicationContext
                 val pendingResult = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
+                com.example.widget.WidgetDataSyncHelper.launchBackground {
                     try {
-                        val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@launch
+                        val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@launchBackground
                         val cheque = db.chequeDao().getChequeById(chequeId)
                         if (cheque != null && cheque.status == ChequeEntity.STATUS_IN_PROGRESS && cheque.hasAlarm) {
                             val actualDays = PersianFormatters.calculateDaysRemainingToShamsiDate(cheque.dueDateShamsi)
@@ -42,7 +42,7 @@ class ChequeDueAlarmReceiver : BroadcastReceiver() {
                     } catch (e: Exception) {
                         Log.e(TAG, "Error handling cheque due alarm: ${e.message}", e)
                     } finally {
-                        pendingResult.finish()
+                        pendingResult?.finish()
                     }
                 }
             }

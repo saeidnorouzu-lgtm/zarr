@@ -50,26 +50,21 @@ data class HistoricalPriceResult(
 object GoldChartApiClient {
 
     private const val TAG = "GoldChartApiClient"
-    private const val BASE_URL = "https://ntrading.ir/gold/chart/ap.php"
+    private const val DEFAULT_BASE_URL = "https://ntrading.ir/gold/chart/ap.php"
+    private const val RATE_LIMIT_BUCKET = "gold_chart"
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    @Volatile
+    internal var baseUrlOverride: String? = null
 
-    private val fastClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .connectTimeout(6000, TimeUnit.MILLISECONDS)
-            .readTimeout(6000, TimeUnit.MILLISECONDS)
-            .callTimeout(7500, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    private fun resolvedBaseUrl(): String = baseUrlOverride ?: DEFAULT_BASE_URL
+
+    private val client: OkHttpClient
+        get() = NetworkClientProvider.http1MarketClient
+
+    private val fastClient: OkHttpClient
+        get() = NetworkClientProvider.fastHttp1MarketClient
+
+    internal val chartSingleFlight = SingleFlightGroup<String, ChartResponseData>()
 
     suspend fun fetchChartData(
         symbol: String,
@@ -77,47 +72,123 @@ object GoldChartApiClient {
         fallbackBasePrice: Double = 0.0,
         fast: Boolean = false
     ): ChartResponseData = withContext(Dispatchers.IO) {
-        val url = "$BASE_URL?symbol=$symbol&period=$period"
-        val activeClient = if (fast) fastClient else client
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                .addHeader("Accept", "application/json, text/plain, */*")
-                .build()
+        val normalizedSymbol = symbol.trim()
+        val normalizedPeriod = period.trim()
+        val flightKey = "$normalizedSymbol|$normalizedPeriod"
 
-            activeClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Log.w(TAG, "HTTP response error: ${response.code} for $url")
-                    return@withContext createFallbackData(symbol, period, fallbackBasePrice, "خطا در برقراری ارتباط: کد ${response.code}")
+        val result = chartSingleFlight.execute(flightKey) {
+            fetchChartDataNetwork(
+                symbol = normalizedSymbol,
+                period = normalizedPeriod,
+                fallbackBasePrice = fallbackBasePrice,
+                fast = fast
+            )
+        }
+        if (!result.isSuccess && fallbackBasePrice > 0.0 && result.latestPrice != fallbackBasePrice) {
+            createFallbackData(normalizedSymbol, normalizedPeriod, fallbackBasePrice, result.errorMessage ?: "خطای دریافت داده")
+        } else {
+            result
+        }
+    }
+
+    private suspend fun fetchChartDataNetwork(
+        symbol: String,
+        period: String,
+        fallbackBasePrice: Double,
+        fast: Boolean
+    ): ChartResponseData {
+        val remainingCooldownMs = NetworkClientProvider.getRemainingCooldownMs(RATE_LIMIT_BUCKET)
+        if (remainingCooldownMs > 0L) {
+            Log.w(TAG, "Skipping chart request for $symbol due to active cooldown (${remainingCooldownMs}ms)")
+            return createFallbackData(
+                symbol,
+                period,
+                fallbackBasePrice,
+                "محدودیت نرخ درخواست سرور فعال است؛ لطفاً چند لحظه صبر کنید"
+            )
+        }
+
+        val url = "${resolvedBaseUrl()}?symbol=$symbol&period=$period"
+        val activeClient = if (fast) fastClient else client
+        val maxAttempts = if (fast) 1 else 2
+
+        for (attempt in 1..maxAttempts) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                    .addHeader("Accept", "application/json, text/plain, */*")
+                    .build()
+
+                val outcome = NetworkClientProvider.executeCancellable(activeClient, request) { response ->
+                    val code = response.code
+                    when {
+                        code == 429 -> {
+                            NetworkClientProvider.recordRateLimited(RATE_LIMIT_BUCKET, response.header("Retry-After"))
+                            Pair(code, null as String?)
+                        }
+                        code in 500..599 -> {
+                            NetworkClientProvider.recordServerError(RATE_LIMIT_BUCKET)
+                            Pair(code, null as String?)
+                        }
+                        !response.isSuccessful -> {
+                            Pair(code, null as String?)
+                        }
+                        else -> {
+                            NetworkClientProvider.recordSuccess(RATE_LIMIT_BUCKET)
+                            Pair(code, response.body?.string()?.trim() ?: "")
+                        }
+                    }
                 }
 
-                val bodyStr = response.body?.string()?.trim() ?: ""
+                val code = outcome.first
+                val bodyStr = outcome.second
+
+                if (code == 429) {
+                    Log.w(TAG, "HTTP 429 rate limited for $symbol ($period)")
+                    return createFallbackData(symbol, period, fallbackBasePrice, "محدودیت نرخ درخواست سرور (کد 429)")
+                }
+
+                if (code in 500..599) {
+                    Log.w(TAG, "HTTP $code server error (attempt $attempt/$maxAttempts) for $symbol ($period)")
+                    if (attempt < maxAttempts) {
+                        kotlinx.coroutines.delay(250L * attempt)
+                        continue
+                    }
+                    return createFallbackData(symbol, period, fallbackBasePrice, "خطا در برقراری ارتباط: کد $code")
+                }
+
+                if (bodyStr == null) {
+                    Log.w(TAG, "HTTP response error: $code for $url")
+                    return createFallbackData(symbol, period, fallbackBasePrice, "خطا در برقراری ارتباط: کد $code")
+                }
+
                 if (bodyStr.isEmpty()) {
-                    return@withContext createFallbackData(symbol, period, fallbackBasePrice, "پاسخ خالی از سرور")
+                    return createFallbackData(symbol, period, fallbackBasePrice, "پاسخ خالی از سرور")
                 }
 
                 val parsed = parseApiResponse(bodyStr, symbol, period, fallbackBasePrice)
                 if (parsed != null) {
-                    return@withContext parsed
+                    return parsed
                 } else {
-                    return@withContext createFallbackData(symbol, period, fallbackBasePrice, "فرمت داده نامعتبر است")
+                    return createFallbackData(symbol, period, fallbackBasePrice, "فرمت داده نامعتبر است")
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: java.net.UnknownHostException) {
+                Log.d(TAG, "Host unreachable for $symbol ($period): ${e.message}")
+                return createFallbackData(symbol, period, fallbackBasePrice, "دسترسی به اینترنت برقرار نیست (حالت آفلاین)")
+            } catch (e: java.io.IOException) {
+                Log.d(TAG, "Network IO issue for $symbol ($period): ${e.message}")
+                return createFallbackData(symbol, period, fallbackBasePrice, "خطا در اتصال به سرور (حالت آفلاین)")
+            } catch (e: Exception) {
+                Log.w(TAG, "Fetch chart issue for $symbol ($period): ${e::class.java.simpleName}")
+                val rawError = e.localizedMessage ?: e.message ?: "خطای دریافت داده"
+                val sanitizedError = rawError.replace("ntrading.ir", "Zarafzar", ignoreCase = true)
+                return createFallbackData(symbol, period, fallbackBasePrice, sanitizedError)
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: java.net.UnknownHostException) {
-            Log.d(TAG, "Host unreachable for $symbol ($period): ${e.message}")
-            return@withContext createFallbackData(symbol, period, fallbackBasePrice, "دسترسی به اینترنت برقرار نیست (حالت آفلاین)")
-        } catch (e: java.io.IOException) {
-            Log.d(TAG, "Network IO issue for $symbol ($period): ${e.message}")
-            return@withContext createFallbackData(symbol, period, fallbackBasePrice, "خطا در اتصال به سرور (حالت آفلاین)")
-        } catch (e: Exception) {
-            Log.w(TAG, "Fetch chart issue for $symbol ($period): ${e::class.java.simpleName}")
-            val rawError = e.localizedMessage ?: e.message ?: "خطای دریافت داده"
-            val sanitizedError = rawError.replace("ntrading.ir", "Zarafzar", ignoreCase = true)
-            return@withContext createFallbackData(symbol, period, fallbackBasePrice, sanitizedError)
         }
+        return createFallbackData(symbol, period, fallbackBasePrice, "خطای دریافت داده")
     }
 
     private fun parseApiResponse(
@@ -402,7 +473,7 @@ object GoldChartApiClient {
      */
     suspend fun fetchHistoricalPrice(symbol: String, date: String): HistoricalPriceResult = withContext(Dispatchers.IO) {
         val cleanDate = date.replace("/", "").replace("-", "").trim()
-        val url = "$BASE_URL?symbol=$symbol&date=$cleanDate"
+        val url = "${resolvedBaseUrl()}?symbol=$symbol&date=$cleanDate"
         try {
             val request = Request.Builder()
                 .url(url)

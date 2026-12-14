@@ -187,17 +187,22 @@ class DollarWidgetProvider : AppWidgetProvider() {
         WidgetDataSyncHelper.refreshAllWidgetProviders(context)
     }
 
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        WidgetDataSyncHelper.cancelSyncIfNoActiveWidgets(context)
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
+        if (appWidgetIds.isEmpty()) return
         val pendingResult = goAsync()
-        val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "DollarOnUpdate")
 
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        WidgetDataSyncHelper.launchBackground {
             try {
-                val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
+                val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launchBackground
                 val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                 withContext(Dispatchers.Main) {
                     for (appWidgetId in appWidgetIds) {
@@ -208,8 +213,7 @@ class DollarWidgetProvider : AppWidgetProvider() {
                 WidgetDataSyncHelper.enqueueImmediateSync(context)
             } catch (_: Exception) {
             } finally {
-                WidgetDataSyncHelper.releaseWakeLock(wakeLock)
-                pendingResult.finish()
+                pendingResult?.finish()
             }
         }
     }
@@ -242,11 +246,11 @@ class DollarWidgetProvider : AppWidgetProvider() {
             Intent.ACTION_SCREEN_ON,
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                if (providerWidgetIds.isEmpty()) return
                 val pendingResult = goAsync()
-                val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "DollarUserPresent")
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                WidgetDataSyncHelper.launchBackground {
                     try {
-                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launchBackground
                         val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                         if (prices.isNotEmpty()) {
                             lastCachedPrices = prices
@@ -258,8 +262,7 @@ class DollarWidgetProvider : AppWidgetProvider() {
                         }
                     } catch (_: Exception) {
                     } finally {
-                        WidgetDataSyncHelper.releaseWakeLock(wakeLock)
-                        pendingResult.finish()
+                        pendingResult?.finish()
                     }
                 }
             }
@@ -284,7 +287,6 @@ class DollarWidgetProvider : AppWidgetProvider() {
                     providerWidgetIds
                 }
 
-                // 1. بازخورد سریع به کاربر روی ترد اصلی
                 for (id in targetIds) {
                     try {
                         val views = buildRemoteViews(context, id, lastCachedPrices, isRefreshing = true)
@@ -292,26 +294,31 @@ class DollarWidgetProvider : AppWidgetProvider() {
                     } catch (_: Exception) {}
                 }
 
-                // 2. زمان‌بندی اجرای مطمئن در پس‌زمینه
-                WidgetDataSyncHelper.enqueueImmediateSync(context)
-
-                // 3. همگام‌سازی فوری با اسکوپ محلی
                 val pendingResult = goAsync()
-                val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "DollarRefresh")
+                val isOnline = com.example.data.util.NetworkUtils.isNetworkAvailable(context)
+                val wakeLock = if (isOnline) {
+                    WidgetDataSyncHelper.acquireWakeLock(context, "DollarRefresh", 10_000L)
+                } else null
 
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                WidgetDataSyncHelper.launchBackground {
                     try {
-                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launchBackground
 
-                        // استعلام سریع نمادهای دلار و تتر
-                        WidgetDataSyncHelper.syncSymbolsFromNetwork(
-                            context,
-                            listOf(
-                                Triple("dollar", "دلار آزاد", "تومان"),
-                                Triple("tether", "تتر (USDT)", "تومان")
-                            ),
-                            timeoutMs = 8000L
-                        )
+                        val synced = if (isOnline) {
+                            WidgetDataSyncHelper.syncSymbolsFromNetwork(
+                                context,
+                                listOf(
+                                    Triple("dollar", "دلار آزاد", "تومان"),
+                                    Triple("tether", "تتر (USDT)", "تومان")
+                                ),
+                                timeoutMs = 8000L
+                            )
+                        } else {
+                            false
+                        }
+                        if (!synced && isOnline) {
+                            WidgetDataSyncHelper.enqueueImmediateSync(context)
+                        }
 
                         val updatedPrices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                         if (updatedPrices.isNotEmpty()) {
@@ -330,7 +337,7 @@ class DollarWidgetProvider : AppWidgetProvider() {
                     } catch (_: Exception) {
                     } finally {
                         WidgetDataSyncHelper.releaseWakeLock(wakeLock)
-                        pendingResult.finish()
+                        pendingResult?.finish()
                     }
                 }
             }

@@ -3,6 +3,7 @@ package com.example.widget
 import android.content.Context
 import android.os.PowerManager
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -11,21 +12,28 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.WorkRequest
 import com.example.data.api.GoldChartApiClient
 import com.example.data.db.AppDatabase
 import com.example.data.db.MarketPriceEntity
 import com.example.data.model.MarketSymbols
+import com.example.data.util.NetworkUtils
 import com.example.ui.components.PersianFormatters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * مدیریت هماهنگ‌سازی، فراخوانی موازی قیمت‌ها از سرور، زمان‌بندی WorkManager و بیدارباش مطمئن
@@ -34,6 +42,35 @@ import java.util.concurrent.TimeUnit
 object WidgetDataSyncHelper {
 
     private const val TAG = "WidgetDataSyncHelper"
+    private const val MAX_CONCURRENT_SYMBOL_FETCHES = 4
+
+    /**
+     * اسکوپ پس‌زمینه متمرکز و تحت مالکیت برای عملیات BroadcastReceiver و ویجت‌ها
+     * (جلوگیری از ساخت CoroutineScopeهای بدون مالک و پراکنده در هر رویداد)
+     */
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val wakeLockAcquireCount = AtomicInteger(0)
+    private val wakeLockReleaseCount = AtomicInteger(0)
+    private val wakeLockHeldDurationMs = AtomicLong(0L)
+    private val wakeLockAcquiredAtMap = java.util.Collections.synchronizedMap(
+        java.util.IdentityHashMap<PowerManager.WakeLock, Long>()
+    )
+
+    internal fun getWakeLockAcquireCount(): Int = wakeLockAcquireCount.get()
+    internal fun getWakeLockReleaseCount(): Int = wakeLockReleaseCount.get()
+    internal fun getWakeLockHeldDurationMs(): Long = wakeLockHeldDurationMs.get()
+
+    internal fun resetTelemetryForTest() {
+        wakeLockAcquireCount.set(0)
+        wakeLockReleaseCount.set(0)
+        wakeLockHeldDurationMs.set(0L)
+        wakeLockAcquiredAtMap.clear()
+    }
+
+    fun launchBackground(block: suspend CoroutineScope.() -> Unit): Job {
+        return backgroundScope.launch(block = block)
+    }
 
     val ALL_MARKET_SYMBOLS = listOf(
         // طلا و سکه
@@ -67,6 +104,10 @@ object WidgetDataSyncHelper {
             val wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Zarafzar:Widget:$tag")
             wakeLock?.setReferenceCounted(false)
             wakeLock?.acquire(timeoutMs)
+            if (wakeLock != null) {
+                wakeLockAcquireCount.incrementAndGet()
+                wakeLockAcquiredAtMap[wakeLock] = System.currentTimeMillis()
+            }
             wakeLock
         } catch (e: Exception) {
             Log.w(TAG, "WakeLock acquire failed: ${e.message}")
@@ -75,9 +116,16 @@ object WidgetDataSyncHelper {
     }
 
     fun releaseWakeLock(wakeLock: PowerManager.WakeLock?) {
+        if (wakeLock == null) return
         try {
-            if (wakeLock != null && wakeLock.isHeld) {
+            val acquiredAt = wakeLockAcquiredAtMap.remove(wakeLock)
+            if (wakeLock.isHeld) {
                 wakeLock.release()
+            }
+            if (acquiredAt != null) {
+                wakeLockReleaseCount.incrementAndGet()
+                val elapsed = (System.currentTimeMillis() - acquiredAt).coerceAtLeast(0L)
+                wakeLockHeldDurationMs.addAndGet(elapsed)
             }
         } catch (e: Exception) {
             Log.w(TAG, "WakeLock release failed: ${e.message}")
@@ -85,10 +133,39 @@ object WidgetDataSyncHelper {
     }
 
     /**
+     * لغو کامل زمان‌بندی ویجت‌ها در نبود هیچ ویجت فعال
+     */
+    fun cancelAllSync(context: Context) {
+        try {
+            val wm = WorkManager.getInstance(context.applicationContext)
+            wm.cancelUniqueWork(WidgetSyncWorker.WORK_NAME_PERIODIC)
+            wm.cancelUniqueWork(WidgetSyncWorker.WORK_NAME_ONE_TIME)
+            Log.d(TAG, "Cancelled widget sync workers (no active widgets).")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to cancel widget sync: ${e.message}")
+        }
+    }
+
+    /**
+     * بررسی و لغو خودکار زمان‌بندی در صورتی که آخرین ویجت حذف شده باشد
+     */
+    fun cancelSyncIfNoActiveWidgets(context: Context) {
+        val appContext = context.applicationContext
+        if (!hasAnyActiveWidgets(appContext)) {
+            cancelAllSync(appContext)
+        }
+    }
+
+    /**
      * برنامه‌ریزی استعلام دوره‌ای قیمت‌ها در پس‌زمینه با استفاده از WorkManager رسمی گوگل
-     * حتی اگر صفحه گوشی ساعت‌ها خاموش باشد یا برنامه بسته باشد
+     * تنها در صورتی که حداقل یک ویجت پین‌شده فعال وجود داشته باشد.
      */
     fun schedulePeriodicSync(context: Context) {
+        val appContext = context.applicationContext
+        if (!hasAnyActiveWidgets(appContext)) {
+            cancelAllSync(appContext)
+            return
+        }
         try {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -96,9 +173,14 @@ object WidgetDataSyncHelper {
 
             val periodicWork = PeriodicWorkRequestBuilder<WidgetSyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(constraints)
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    WorkRequest.MIN_BACKOFF_MILLIS,
+                    TimeUnit.MILLISECONDS
+                )
                 .build()
 
-            WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
+            WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
                 WidgetSyncWorker.WORK_NAME_PERIODIC,
                 ExistingPeriodicWorkPolicy.KEEP,
                 periodicWork
@@ -111,9 +193,14 @@ object WidgetDataSyncHelper {
 
     /**
      * اجرای فوری همگام‌سازی شبکه با سهمیه اجرای سریع (Expedited Work)
-     * این تسک به طور مستقل از اکتیویتی حتی زمانی که برنامه بسته است اینترنت را فعال کرده و داده‌ها را ثبت می‌کند.
+     * با سیاست KEEP برای جلوگیری از لغو و تکرار مداوم درخواست‌های هم‌زمان
      */
     fun enqueueImmediateSync(context: Context) {
+        val appContext = context.applicationContext
+        if (!hasAnyActiveWidgets(appContext)) {
+            cancelAllSync(appContext)
+            return
+        }
         try {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -121,6 +208,11 @@ object WidgetDataSyncHelper {
 
             val oneTimeWorkBuilder = OneTimeWorkRequestBuilder<WidgetSyncWorker>()
                 .setConstraints(constraints)
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    WorkRequest.MIN_BACKOFF_MILLIS,
+                    TimeUnit.MILLISECONDS
+                )
 
             try {
                 oneTimeWorkBuilder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
@@ -130,9 +222,9 @@ object WidgetDataSyncHelper {
 
             val oneTimeWork = oneTimeWorkBuilder.build()
 
-            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+            WorkManager.getInstance(appContext).enqueueUniqueWork(
                 WidgetSyncWorker.WORK_NAME_ONE_TIME,
-                ExistingWorkPolicy.REPLACE,
+                ExistingWorkPolicy.KEEP,
                 oneTimeWork
             )
             Log.d(TAG, "Enqueued immediate expedited widget sync task")
@@ -174,7 +266,7 @@ object WidgetDataSyncHelper {
     }
 
     /**
-     * دریافت همزمان و موازی قیمت‌ها از سرور و ذخیره در دیتابیس لوکال
+     * دریافت همزمان و کنترل‌شده قیمت‌ها از سرور با سقف هم‌زمانی (Semaphore) و ذخیره در دیتابیس لوکال
      * کاملاً مستقل از حافظه اکتیویتی (استفاده مستقیم از ApplicationContext)
      */
     suspend fun syncSymbolsFromNetwork(
@@ -183,58 +275,64 @@ object WidgetDataSyncHelper {
         timeoutMs: Long = 10000L
     ): Boolean = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
+        if (!NetworkUtils.isNetworkAvailable(appContext)) {
+            Log.d(TAG, "Network unavailable; skipping widget syncSymbolsFromNetwork.")
+            return@withContext false
+        }
         val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withContext false
         val nowMs = System.currentTimeMillis()
-        var updatedCount = 0
+        val updatedCount = AtomicInteger(0)
+        val concurrencyLimiter = Semaphore(MAX_CONCURRENT_SYMBOL_FETCHES)
 
         try {
             withTimeoutOrNull(timeoutMs) {
-                symbols.map { (symKey, fallbackTitle, unit) ->
+                symbols.distinctBy { it.first }.map { (symKey, fallbackTitle, unit) ->
                     async(Dispatchers.IO) {
-                        try {
-                            val cached = db.marketPriceDao().getPriceBySymbol(symKey)
-                            val fallbackBase = cached?.price ?: MarketSymbols.getSymbolInfo(symKey).defaultPrice
+                        concurrencyLimiter.withPermit {
+                            try {
+                                val cached = db.marketPriceDao().getPriceBySymbol(symKey)
+                                val fallbackBase = cached?.price ?: MarketSymbols.getSymbolInfo(symKey).defaultPrice
 
-                            val resp = GoldChartApiClient.fetchChartData(
-                                symbol = symKey,
-                                period = "24h",
-                                fallbackBasePrice = fallbackBase,
-                                fast = true
-                            )
-
-                            if (resp.isSuccess && resp.latestPrice > 0) {
-                                val formattedPrice = PersianFormatters.formatCurrency(resp.latestPrice)
-                                val entity = MarketPriceEntity(
-                                    symbolKey = symKey,
-                                    title = fallbackTitle,
-                                    price = resp.latestPrice,
-                                    priceFormatted = formattedPrice,
-                                    changePercent = resp.changePercent,
-                                    sparklinePoints = if (resp.points.isNotEmpty()) resp.points.joinToString(",") else (cached?.sparklinePoints ?: ""),
-                                    currency = unit,
-                                    lastUpdatedTimestamp = resp.latestQuoteTimestamp ?: nowMs,
-                                    sourceTimestamp = resp.latestQuoteTimestamp ?: nowMs,
-                                    fetchTimestamp = nowMs
+                                val resp = GoldChartApiClient.fetchChartData(
+                                    symbol = symKey,
+                                    period = "24h",
+                                    fallbackBasePrice = fallbackBase,
+                                    fast = true
                                 )
-                                db.marketPriceDao().insertOrUpdatePrice(entity)
-                                synchronized(this@WidgetDataSyncHelper) {
-                                    updatedCount++
+
+                                if (resp.isSuccess && resp.latestPrice > 0) {
+                                    val formattedPrice = PersianFormatters.formatCurrency(resp.latestPrice)
+                                    val srcTs = resp.latestQuoteTimestamp ?: 0L
+                                    val entity = MarketPriceEntity(
+                                        symbolKey = symKey,
+                                        title = fallbackTitle,
+                                        price = resp.latestPrice,
+                                        priceFormatted = formattedPrice,
+                                        changePercent = resp.changePercent,
+                                        sparklinePoints = if (resp.points.isNotEmpty()) resp.points.joinToString(",") else (cached?.sparklinePoints ?: ""),
+                                        currency = unit,
+                                        lastUpdatedTimestamp = if (srcTs > 0L) srcTs else nowMs,
+                                        sourceTimestamp = srcTs,
+                                        fetchTimestamp = nowMs
+                                    )
+                                    db.marketPriceDao().insertOrUpdatePrice(entity)
+                                    updatedCount.incrementAndGet()
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Failed to fetch symbol $symKey: ${e::class.java.simpleName}")
                             }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Failed to fetch symbol $symKey: ${e::class.java.simpleName}")
                         }
                     }
                 }.awaitAll()
             }
-            updatedCount > 0
+            updatedCount.get() > 0
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error in syncSymbolsFromNetwork: ${e::class.java.simpleName}")
-            updatedCount > 0
+            updatedCount.get() > 0
         }
     }
 
@@ -246,6 +344,7 @@ object WidgetDataSyncHelper {
         cachedPrices: Map<String, MarketPriceEntity>? = null
     ) = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
+        if (!hasAnyActiveWidgets(appContext)) return@withContext
         val prices = cachedPrices ?: try {
             val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withContext
             db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
@@ -291,13 +390,13 @@ object WidgetDataSyncHelper {
     }
 
     /**
-     * به‌روزرسانی سریع رابط گرافیکی تمام ویجت‌ها در صفحه اصلی با اسکوپ محلی تازه
+     * به‌روزرسانی سریع رابط گرافیکی تمام ویجت‌ها در صفحه اصلی با اسکوپ متمرکز
      * (در نبود ویجت فعال، هیچ کوئری دیتابیس و رندر RemoteViews اجرا نمی‌شود)
      */
     fun refreshAllWidgetProviders(context: Context) {
         val appContext = context.applicationContext
         if (!hasAnyActiveWidgets(appContext)) return
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        backgroundScope.launch {
             renderAllWidgetsDirect(appContext)
         }
     }

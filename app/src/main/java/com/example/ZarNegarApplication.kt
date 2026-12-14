@@ -20,6 +20,7 @@ class ZarNegarApplication : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
+            .okHttpClient { com.example.data.api.NetworkClientProvider.imageClient }
             .memoryCache {
                 MemoryCache.Builder(this)
                     .maxSizePercent(0.18)

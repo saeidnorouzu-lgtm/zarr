@@ -75,8 +75,9 @@ fun ScanInvoiceBottomSheet(
 ) {
     var isScanned by remember { mutableStateOf(false) }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "scan")
-    val scanLineProgress by infiniteTransition.animateFloat(
+    val isLifecycleStarted = com.example.ui.components.rememberIsLifecycleStarted()
+    val infiniteTransition = if (!isScanned && isLifecycleStarted) rememberInfiniteTransition(label = "scan") else null
+    val scanLineProgress by (infiniteTransition?.animateFloat(
         initialValue = 0f,
         targetValue = 180f,
         animationSpec = infiniteRepeatable(
@@ -84,7 +85,7 @@ fun ScanInvoiceBottomSheet(
             repeatMode = RepeatMode.Reverse
         ),
         label = "scanLine"
-    )
+    ) ?: remember { androidx.compose.runtime.mutableFloatStateOf(0f) })
 
     Dialog(
         onDismissRequest = { /* فقط با دکمه ضربدر بسته شود */ },

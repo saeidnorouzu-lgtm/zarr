@@ -63,7 +63,13 @@ data class ZarAfzarRestoreResult(
 object ZarAfzarAssetsApiClient {
 
     private const val TAG = "ZarAfzarAssetsApi"
-    private const val API_URL = "https://ntrading.ir/gold/ap/assets_api.php"
+    private const val DEFAULT_API_URL = "https://ntrading.ir/gold/ap/assets_api.php"
+
+    @Volatile
+    internal var apiUrlOverride: String? = null
+
+    private val API_URL: String
+        get() = apiUrlOverride ?: DEFAULT_API_URL
 
     // Obfuscated key and IV material using XOR masking to prevent plain text extraction
     private val MASK = byteArrayOf(0x6D, 0xA5.toByte(), 0x3F, 0x92.toByte(), 0x1B, 0xE4.toByte(), 0x88.toByte(), 0x4C)
@@ -86,15 +92,8 @@ object ZarAfzarAssetsApiClient {
         return res
     }
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    private val httpClient: OkHttpClient
+        get() = NetworkClientProvider.assetsIsolatedClient
 
     private val secretKeySpec by lazy {
         SecretKeySpec(unmask(M_KEY, MASK), "AES")
@@ -166,16 +165,17 @@ object ZarAfzarAssetsApiClient {
                 .addHeader("User-Agent", "ZarAfzar-Android/2.0")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            val responseBodyString = response.body?.string()?.trim()
+            val (httpCode, responseBodyString) = NetworkClientProvider.executeCancellable(httpClient, request) { response ->
+                Pair(response.code, response.body?.string()?.trim())
+            }
 
             if (responseBodyString.isNullOrBlank()) {
-                Log.e(TAG, "API empty response, HTTP code: ${response.code}")
-                val friendlyError = when (response.code) {
-                    500, 502, 503 -> "سرور زرافزار در حال حاضر پاسخگو نیست (کد ${response.code})."
+                Log.e(TAG, "API empty response, HTTP code: $httpCode")
+                val friendlyError = when (httpCode) {
+                    500, 502, 503 -> "سرور زرافزار در حال حاضر پاسخگو نیست (کد $httpCode)."
                     401, 403 -> "دسترسی احراز هویت تایید نشد. لطفاً شماره موبایل خود را بررسی فرمایید."
                     404 -> "سرویس پشتیبان‌گیری سرور در دسترس نیست."
-                    else -> "خطای ارتباط با سرور زرافزار (کد ${response.code})."
+                    else -> "خطای ارتباط با سرور زرافزار (کد $httpCode)."
                 }
                 return@withContext ApiCallResult(false, null, friendlyError)
             }
@@ -209,7 +209,7 @@ object ZarAfzarAssetsApiClient {
                             errorMsg.contains("User identifier missing", ignoreCase = true) ->
                                 "شناسه کاربری (شماره موبایل یا شناسه بازار) ارسال نشده است."
                             errorMsg.isNotBlank() -> errorMsg
-                            else -> "سرور درخواست را پردازش نکرد (کد خطا: ${response.code})."
+                            else -> "سرور درخواست را پردازش نکرد (کد خطا: $httpCode)."
                         }
                         return@withContext ApiCallResult(
                             success = false,
@@ -223,15 +223,15 @@ object ZarAfzarAssetsApiClient {
             }
 
             // در صورتی که پاسخ رمزگشایی نشد
-            if (!response.isSuccessful) {
-                Log.e(TAG, "API HTTP error: code ${response.code}, raw body: $responseBodyString")
+            if (httpCode !in 200..299) {
+                Log.e(TAG, "API HTTP error: code $httpCode, raw body: $responseBodyString")
                 val friendlyError = when {
                     responseBodyString.contains("AES_CONFIG_ERROR") -> "خطای پیکربندی کلید رمزنگاری در سرور (aes_config.php)."
                     responseBodyString.contains("AES_KEY_ERROR") -> "طول یا فرمت کلید AES در سرور نامعتبر است."
                     responseBodyString.contains("AES_IV_ERROR") -> "طول یا فرمت IV در سرور نامعتبر است."
-                    response.code in listOf(500, 502, 503) -> "سرور زرافزار در حال به‌روزرسانی یا مواجه با خطای داخلی است (کد ${response.code})."
-                    response.code in listOf(401, 403) -> "احراز هویت انجام نشد. لطفاً شماره موبایل را کنترل فرمایید."
-                    else -> "خطای ارتباط با سرور زرافزار (کد ${response.code}): $responseBodyString"
+                    httpCode in listOf(500, 502, 503) -> "سرور زرافزار در حال به‌روزرسانی یا مواجه با خطای داخلی است (کد $httpCode)."
+                    httpCode in listOf(401, 403) -> "احراز هویت انجام نشد. لطفاً شماره موبایل را کنترل فرمایید."
+                    else -> "خطای ارتباط با سرور زرافزار (کد $httpCode): $responseBodyString"
                 }
                 return@withContext ApiCallResult(false, null, friendlyError)
             }

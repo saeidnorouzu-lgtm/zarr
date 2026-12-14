@@ -22,28 +22,24 @@ import java.util.concurrent.TimeUnit
 object EconomicCalendarApiClient {
 
     private const val TAG = "EconomicCalendarApi"
-    private const val BASE_URL = "https://ntrading.ir/gold/ap/calender/calender.php"
+    private const val DEFAULT_BASE_URL = "https://ntrading.ir/gold/ap/calender/calender.php"
     private const val CALENDAR_GET_URL = "https://ntrading.ir/gold/ap/calender/calender_get.php"
     private const val COUNTRIES = "25,32,6,37,72,22,17,39,14,10,35,43,36,110,11,26,12,4,5,56"
+    private const val RATE_LIMIT_BUCKET = "economic_calendar"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    @Volatile
+    internal var baseUrlOverride: String? = null
 
-    private val backgroundClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(75, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    private fun resolvedBaseUrl(): String = baseUrlOverride ?: DEFAULT_BASE_URL
+
+    private val calendarSingleFlight = SingleFlightGroup<String, Result<List<EconomicCalendarItem>>>()
+
+    private val client: OkHttpClient
+        get() = NetworkClientProvider.calendarClient
+
+    private val backgroundClient: OkHttpClient
+        get() = NetworkClientProvider.calendarBackgroundClient
 
     /**
      * فراخوانی در پس‌زمینه بدون نمایش به کاربر هنگام باز شدن صفحه اصلی
@@ -186,34 +182,45 @@ object EconomicCalendarApiClient {
         currency: String? = null,
         importance: String? = null
     ): Result<List<EconomicCalendarItem>> = withContext(Dispatchers.IO) {
+        val urlBuilder = StringBuilder(resolvedBaseUrl()).append("?period=").append(period)
+
+        if (!currency.isNullOrBlank() && currency != "ALL") {
+            urlBuilder.append("&currency=").append(currency)
+        }
+
+        if (!importance.isNullOrBlank() && importance != "ALL") {
+            urlBuilder.append("&importance=").append(importance)
+        }
+
+        val url = urlBuilder.toString()
+        calendarSingleFlight.execute(url) {
+            fetchCalendarNetwork(url)
+        }
+    }
+
+    private suspend fun fetchCalendarNetwork(url: String): Result<List<EconomicCalendarItem>> {
         try {
-            val urlBuilder = StringBuilder(BASE_URL).append("?period=").append(period)
-
-            if (!currency.isNullOrBlank() && currency != "ALL") {
-                urlBuilder.append("&currency=").append(currency)
+            val res = NetworkClientProvider.executeConditionalGet(
+                client = client,
+                url = url,
+                bucketKey = RATE_LIMIT_BUCKET,
+                headers = mapOf(
+                    "User-Agent" to "GoldCalculator-Android/1.0",
+                    "Accept" to "application/json"
+                ),
+                respectCooldown = true,
+                maxRetriesOn5xx = 1
+            )
+            if (!res.isSuccess) {
+                return Result.failure(Exception("HTTP error ${res.statusCode}"))
             }
 
-            if (!importance.isNullOrBlank() && importance != "ALL") {
-                urlBuilder.append("&importance=").append(importance)
+            val bodyStr = res.body ?: ""
+            if (bodyStr.isBlank()) {
+                return Result.success(emptyList())
             }
 
-            val request = Request.Builder()
-                .url(urlBuilder.toString())
-                .addHeader("User-Agent", "GoldCalculator-Android/1.0")
-                .addHeader("Accept", "application/json")
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(Exception("HTTP error ${response.code}"))
-                }
-
-                val bodyStr = response.body?.string() ?: ""
-                if (bodyStr.isBlank()) {
-                    return@withContext Result.success(emptyList())
-                }
-
-                val json = JSONObject(bodyStr)
+            val json = JSONObject(bodyStr)
                 val eventsArray = json.optJSONArray("events")
                 val occurrencesArray = json.optJSONArray("occurrences")
 
@@ -312,15 +319,14 @@ object EconomicCalendarApiClient {
 
                 // Sort occurrences chronologically
                 itemsList.sortBy { it.occurrenceTimeUtc }
-                Result.success(itemsList)
-            }
+                return Result.success(itemsList)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error fetching economic calendar: ${e::class.java.simpleName}")
             val rawMsg = e.localizedMessage ?: e.message ?: "خطا در اتصال به سرور"
             val sanitizedMsg = rawMsg.replace("ntrading.ir", "Zarafzar", ignoreCase = true)
-            Result.failure(Exception(sanitizedMsg, e))
+            return Result.failure(Exception(sanitizedMsg, e))
         }
     }
 

@@ -19,12 +19,21 @@ class WidgetSyncWorker(
     companion object {
         const val WORK_NAME_PERIODIC = "widget_sync_periodic_work"
         const val WORK_NAME_ONE_TIME = "widget_sync_one_time_work"
+        const val MAX_RETRY_ATTEMPTS = 3
         private const val TAG = "WidgetSyncWorker"
     }
 
     override suspend fun doWork(): Result {
         Log.d(TAG, "Starting background widget price sync via WorkManager...")
         if (isStopped) return Result.success()
+        if (!WidgetDataSyncHelper.hasAnyActiveWidgets(applicationContext)) {
+            WidgetDataSyncHelper.cancelAllSync(applicationContext)
+            return Result.success()
+        }
+        if (!com.example.data.util.NetworkUtils.isNetworkAvailable(applicationContext)) {
+            Log.d(TAG, "Network unavailable; skipping WidgetSyncWorker without acquiring WakeLock.")
+            return if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
+        }
         val wakeLock = WidgetDataSyncHelper.acquireWakeLock(applicationContext, "WidgetSyncWorker", 20000L)
         return try {
             val isSuccess = WidgetDataSyncHelper.syncSymbolsFromNetwork(applicationContext, timeoutMs = 15000L)
@@ -41,7 +50,7 @@ class WidgetSyncWorker(
                 Result.success()
             } else {
                 Log.e(TAG, "WidgetSyncWorker encountered an issue: ${e::class.java.simpleName}", e)
-                Result.retry()
+                if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
             }
         } finally {
             WidgetDataSyncHelper.releaseWakeLock(wakeLock)
