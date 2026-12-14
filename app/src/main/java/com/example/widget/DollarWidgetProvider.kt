@@ -197,7 +197,7 @@ class DollarWidgetProvider : AppWidgetProvider() {
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val db = AppDatabase.getInstance(context)
+                val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
                 val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                 withContext(Dispatchers.Main) {
                     for (appWidgetId in appWidgetIds) {
@@ -246,7 +246,7 @@ class DollarWidgetProvider : AppWidgetProvider() {
                 val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "DollarUserPresent")
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        val db = AppDatabase.getInstance(context)
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
                         val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                         if (prices.isNotEmpty()) {
                             lastCachedPrices = prices
@@ -301,7 +301,7 @@ class DollarWidgetProvider : AppWidgetProvider() {
 
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        val db = AppDatabase.getInstance(context)
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
 
                         // استعلام سریع نمادهای دلار و تتر
                         WidgetDataSyncHelper.syncSymbolsFromNetwork(

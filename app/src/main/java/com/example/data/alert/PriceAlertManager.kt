@@ -131,7 +131,8 @@ object PriceAlertManager {
     ): Boolean = withContext(Dispatchers.IO) {
         try {
             val appContext = context.applicationContext
-            val activeAlerts = AppDatabase.getInstance(appContext).priceAlertDao().getActiveAlerts()
+            val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withContext false
+            val activeAlerts = db.priceAlertDao().getActiveAlerts()
             if (activeAlerts.isEmpty()) {
                 cancelSchedule(appContext)
                 false
@@ -196,7 +197,7 @@ object PriceAlertManager {
      * تا قطعی سوکت و به خواب رفتن پردازنده در زمان بسته بودن برنامه مانع نشود.
      */
     suspend fun checkAlertsInternal(context: Context, knownPrices: Map<String, Double>? = null): Int = withContext(Dispatchers.IO) {
-        val db = AppDatabase.getInstance(context)
+        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@withContext 0
         val alertDao = db.priceAlertDao()
         val activeAlerts = alertDao.getActiveAlerts()
 

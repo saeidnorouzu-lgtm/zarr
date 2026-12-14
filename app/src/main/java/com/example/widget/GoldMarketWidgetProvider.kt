@@ -440,7 +440,7 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val db = AppDatabase.getInstance(context)
+                val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
                 val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                 withContext(Dispatchers.Main) {
                     for (appWidgetId in appWidgetIds) {
@@ -492,7 +492,7 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                 val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "GoldMarketUserPresent")
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        val db = AppDatabase.getInstance(context)
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
                         val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                         if (prices.isNotEmpty()) {
                             lastCachedPrices = prices
@@ -547,7 +547,7 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
                 val wakeLock = WidgetDataSyncHelper.acquireWakeLock(context, "GoldMarketCategorySelect")
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        val db = AppDatabase.getInstance(context)
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
                         val prices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
                         lastCachedPrices = prices
                         withContext(Dispatchers.Main) {
@@ -609,7 +609,7 @@ class GoldMarketWidgetProvider : AppWidgetProvider() {
 
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        val db = AppDatabase.getInstance(context)
+                        val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
                         if (lastCachedPrices.isEmpty()) {
                             val initPrices = try {
                                 db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }

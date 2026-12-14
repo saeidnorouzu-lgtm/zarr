@@ -62,6 +62,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -78,6 +80,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class InvoiceMode(val title: String, val roleLabel: String, val phoneLabel: String) {
     SELL("فروش طلا", "نام خریدار", "شماره همراه خریدار"),
@@ -232,30 +235,70 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     private val meltBatchDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.meltBatchDao() }
     private val customerCreditDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.customerCreditDao() }
 
-    val historyFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { calculationDao.getAllHistory() }
-    val bankSettingsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { bankCalculatorDao.getSettingsFlow() }
-    val priceAlertsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { priceAlertDao.getAllAlerts() }
-    val activeAlertExpirationsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { priceAlertDao.observeActiveAlertExpirations() }
-    val yieldSettingsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { yieldCalculatorDao.getSettingsFlow() }
-    val goldSpecsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { goldSpecsDao.getSettingsFlow() }
-    val customersFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { customerDao.getAllCustomers() }
-    val salesInvoicesFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { salesInvoiceDao.getAllInvoices() }
-    val invoiceTabCountsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { salesInvoiceDao.observeInvoiceTabCounts() }
+    private fun <T> guardedDbFlow(provider: () -> Flow<T>): Flow<T> = flow {
+        if (ensureDbCompatible()) {
+            emitAll(provider())
+        }
+    }
+
+    val historyFlow: Flow<List<CalculationEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { calculationDao.getAllHistory() }
+    }
+    val bankSettingsFlow: Flow<BankCalculatorEntity?> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { bankCalculatorDao.getSettingsFlow() }
+    }
+    val priceAlertsFlow: Flow<List<PriceAlertEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { priceAlertDao.getAllAlerts() }
+    }
+    val activeAlertExpirationsFlow: Flow<List<Long>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { priceAlertDao.observeActiveAlertExpirations() }
+    }
+    val yieldSettingsFlow: Flow<YieldCalculatorEntity?> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { yieldCalculatorDao.getSettingsFlow() }
+    }
+    val goldSpecsFlow: Flow<GoldSpecsEntity?> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { goldSpecsDao.getSettingsFlow() }
+    }
+    val customersFlow: Flow<List<com.example.data.db.CustomerEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { customerDao.getAllCustomers() }
+    }
+    val salesInvoicesFlow: Flow<List<com.example.data.db.SalesInvoiceEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { salesInvoiceDao.getAllInvoices() }
+    }
+    val invoiceTabCountsFlow: Flow<com.example.data.db.InvoiceTabCounts> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { salesInvoiceDao.observeInvoiceTabCounts() }
+    }
     // جریان نسل یکنواخت افزایشی برای تازه‌سازی قطعی لیست فاکتورها پس از هر تغییر در جدول sales_invoices
     // (جلوگیری از برابر شدن Set<String> متوالی در Compose و از دست رفتن آپدیت کارت‌ها)
-    private val salesInvoicesInvalidationCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val salesInvoicesInvalidationCounter = AtomicLong(0L)
     val salesInvoicesInvalidationFlow: Flow<Long> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        db.invalidationTracker
-            .createFlow("sales_invoices", emitInitialState = true)
-            .map { salesInvoicesInvalidationCounter.incrementAndGet() }
+        guardedDbFlow {
+            db.invalidationTracker
+                .createFlow("sales_invoices", emitInitialState = true)
+                .map { salesInvoicesInvalidationCounter.incrementAndGet() }
+        }
     }
-    val inventoryFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { inventoryDao.getAllInventoryFlow() }
-    val chequesFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { chequeDao.getAllChequesFlow() }
-    val meltBatchesFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { meltBatchDao.getAllMeltBatchesFlow() }
-    val customerCreditsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { customerCreditDao.getAllCreditsFlow() }
-    val activeCustomerCreditsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { customerCreditDao.getActiveCreditsFlow() }
-    val availableInventoryCountFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { inventoryDao.getAvailableCountFlow() }
-    val availableInventoryWeightFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { inventoryDao.getAvailableTotalWeightFlow() }
+    val inventoryFlow: Flow<List<com.example.data.db.GoldItemEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { inventoryDao.getAllInventoryFlow() }
+    }
+    val chequesFlow: Flow<List<ChequeEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { chequeDao.getAllChequesFlow() }
+    }
+    val meltBatchesFlow: Flow<List<com.example.data.db.MeltBatchEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { meltBatchDao.getAllMeltBatchesFlow() }
+    }
+    val customerCreditsFlow: Flow<List<com.example.data.db.CustomerCreditEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { customerCreditDao.getAllCreditsFlow() }
+    }
+    val activeCustomerCreditsFlow: Flow<List<com.example.data.db.CustomerCreditEntity>> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { customerCreditDao.getActiveCreditsFlow() }
+    }
+    val availableInventoryCountFlow: Flow<Int> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { inventoryDao.getAvailableCountFlow() }
+    }
+    val availableInventoryWeightFlow: Flow<Double> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        guardedDbFlow { inventoryDao.getAvailableTotalWeightFlow().map { it ?: 0.0 } }
+    }
 
     suspend fun loadSalesInvoicesPage(
         selectedFilterTab: Int,
@@ -384,34 +427,87 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     private val financialMutex = Mutex()
     private val isIssuingInvoiceInFlight = AtomicBoolean(false)
     private val backgroundServicesInitialized = AtomicBoolean(false)
+    private val goldSpecsUserEditGeneration = AtomicLong(0L)
+    private val goldSpecsInitialLoadCompleted = AtomicBoolean(false)
 
     private val startupCompatibilityDeferred: Deferred<Boolean>
+
+    @Volatile
+    private var postReadyRecoveryJob: kotlinx.coroutines.Job? = null
 
     init {
         startupCompatibilityDeferred = viewModelScope.async(Dispatchers.IO) {
             try {
                 val app = getApplication<Application>()
-                val compat = AppDatabase.checkVersionCompatibility(app)
-                if (compat is AppDatabase.DatabaseCompatibility.DowngradeDetected) {
-                    _startupState.value = StartupState.DowngradeBlocked(
-                        onDiskVersion = compat.onDiskVersion,
-                        appVersion = compat.appVersion
-                    )
-                    return@async false
+                when (val compat = AppDatabase.checkVersionCompatibility(app)) {
+                    is AppDatabase.DatabaseCompatibility.DowngradeDetected -> {
+                        _startupState.value = StartupState.DowngradeBlocked(
+                            onDiskVersion = compat.onDiskVersion,
+                            appVersion = compat.appVersion
+                        )
+                        return@async false
+                    }
+                    is AppDatabase.DatabaseCompatibility.UnreadableOrCorrupted -> {
+                        _startupState.value = StartupState.Error(
+                            "فایل دیتابیس برنامه موجود است اما نسخه یا ساختار آن قابل خواندن نیست (${compat.reason}). برای حفظ سلامت اطلاعات مالی، دیتابیس باز نشد."
+                        )
+                        return@async false
+                    }
+                    is AppDatabase.DatabaseCompatibility.Compatible -> Unit
                 }
 
+                // ۱. باز شدن واقعی Room، اعتبارسنجی Schema و تکمیل Migration پیش از اعلام Ready (خارج از Main Thread)
+                startupPhaseGateForTest?.invoke("BEFORE_DB_OPEN")
+                val openedDb = db
+                openedDb.openHelper.writableDatabase
+                ensureActive()
+                startupPhaseGateForTest?.invoke("AFTER_DB_OPEN")
+
+                // ۲. بارگذاری تنظیمات ظاهری ضروری روی IO
                 loadAppearanceSettingsIo(app)
                 ensureActive()
-                calculateNow()
-                _startupState.value = StartupState.Ready
 
+                // ۳. آماده‌سازی ایمن و تراکنشی انبار زیر financialMutex پیش از دسترسی مالی کاربر
+                startupPhaseGateForTest?.invoke("BEFORE_INVENTORY_PREP")
+                financialMutex.withLock {
+                    openedDb.withTransaction {
+                        inventoryDao.unlockAllInSaleItems()
+                        inventoryDao.normalizeLegacyZeroQuantityWeightedItems()
+                        inventoryDao.normalizeLegacyReturnedLocations()
+                    }
+                }
+                ensureActive()
+
+                // ۴. بارگذاری مشخصات ضروری ماشین‌حساب با محافظت نسل (Generation Guard) پیش از Ready
+                loadGoldSpecsBeforeReadyIo()
+                ensureActive()
+
+                calculateNow(autoSave = false)
+
+                // ۵. ثبت قطعی Job بازیابی تصاویر پیش از بازگشت true از startupCompatibilityDeferred و پیش از Ready
+                postReadyRecoveryJob = viewModelScope.launch(Dispatchers.IO) {
+                    if (!ensureDbCompatible()) return@launch
+                    try {
+                        com.example.data.util.ProductImageStorage.recoverInterruptedOperations(
+                            context = app,
+                            db = openedDb,
+                            dbLock = financialMutex
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w("GoldCalculatorViewModel", "Post-ready image recovery failed: ${e::class.java.simpleName}")
+                    }
+                }
+
+                _startupState.value = StartupState.Ready
                 launchPostReadyWork(app)
                 true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "Startup initialization failed: ${e::class.java.simpleName}")
-                _startupState.value = StartupState.Error(e.message ?: "خطا در راه‌اندازی برنامه")
+                _startupState.value = StartupState.Error(e.message ?: "خطا در راه‌اندازی دیتابیس برنامه")
                 false
             }
         }
@@ -419,24 +515,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     suspend fun ensureDbCompatible(): Boolean = startupCompatibilityDeferred.await()
 
-    @Volatile
-    private var postReadyRecoveryJob: kotlinx.coroutines.Job? = null
-
     private fun launchPostReadyWork(app: Application) {
-        postReadyRecoveryJob = viewModelScope.launch(Dispatchers.IO) {
-            if (!ensureDbCompatible()) return@launch
-            try {
-                inventoryDao.unlockAllInSaleItems()
-                inventoryDao.normalizeLegacyZeroQuantityWeightedItems()
-                inventoryDao.normalizeLegacyReturnedLocations()
-                com.example.data.util.ProductImageStorage.recoverInterruptedOperations(app, db, dbLock = financialMutex)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w("GoldCalculatorViewModel", "Initial inventory normalization failed: ${e::class.java.simpleName}")
-            }
-        }
-        loadGoldSpecsFromDb()
         loadCachedPricesFromDb()
         startMarket30SecondPolling()
         checkRatingPrompt()
@@ -588,6 +667,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     companion object {
         const val FRESHNESS_LIMIT_MS = 2 * 3600 * 1000L // بازه تازگی دو ساعت ثابت برنامه
+
+        @Volatile
+        @androidx.annotation.VisibleForTesting
+        internal var startupPhaseGateForTest: (suspend (phase: String) -> Unit)? = null
 
         /**
          * بررسی دقیق تازگی نرخ منبع بر اساس استاندارد زمانی:
@@ -826,34 +909,39 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     private var saveGoldSpecsJob: kotlinx.coroutines.Job? = null
 
     /**
-     * بازیابی انتخاب‌ها و مقادیر تکست‌ها از دیتابیس لوکال (Room) در شروع اجرای برنامه
+     * بازیابی انتخاب‌ها و مقادیر تکست‌ها از دیتابیس لوکال (Room) پیش از اعلام Ready
+     * همراه با کنترل نسل (Generation Guard) جهت جلوگیری از بازنویسی ورودی جدید کاربر.
      */
-    private fun loadGoldSpecsFromDb() {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (!ensureDbCompatible()) return@launch
-            try {
-                val saved = goldSpecsDao.getSettings()
-                if (saved != null) {
-                    val restoredGoldType = try {
-                        GoldType.valueOf(saved.goldType)
-                    } catch (e: Exception) {
-                        GoldType.GOLD_18K
-                    }
-                    val restoredCoinType = try {
-                        CoinType.valueOf(saved.selectedCoinType)
-                    } catch (e: Exception) {
-                        CoinType.EMAMI
-                    }
-                    withContext(Dispatchers.Main) {
-                        val cleanSavedPrice = saved.goldPriceInput.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { "23100000" }
-                        val cleanSavedWeight = PersianFormatters.sanitizeDecimalInput(saved.weightInput).ifEmpty { "13" }
-                        val cleanSavedWage = PersianFormatters.sanitizeDecimalInput(saved.wagePercentInput).ifEmpty { "8" }
-                        val cleanSavedProfit = PersianFormatters.sanitizeDecimalInput(saved.profitPercentInput).ifEmpty { "7" }
-                        val cleanSavedTax = PersianFormatters.sanitizeDecimalInput(saved.taxPercentInput).ifEmpty { "0" }
-                        val cleanSavedWageFixed = PersianFormatters.sanitizeDecimalInput(saved.wageFixedInput).ifEmpty { "0" }
-                        val cleanSavedCaratInput = PersianFormatters.sanitizeDecimalInput(saved.caratInput).ifEmpty { "750" }
+    private suspend fun loadGoldSpecsBeforeReadyIo() {
+        val generationBeforeRead = goldSpecsUserEditGeneration.get()
+        try {
+            startupPhaseGateForTest?.invoke("BEFORE_GOLD_SPECS_LOAD")
+            val saved = goldSpecsDao.getSettings()
+            if (saved != null) {
+                val restoredGoldType = try {
+                    GoldType.valueOf(saved.goldType)
+                } catch (_: Exception) {
+                    GoldType.GOLD_18K
+                }
+                val restoredCoinType = try {
+                    CoinType.valueOf(saved.selectedCoinType)
+                } catch (_: Exception) {
+                    CoinType.EMAMI
+                }
+                // تنها در صورتی که کاربر حین خواندن، ورودی را تغییر نداده باشد، تنظیمات ذخیره‌شده اعمال می‌شوند
+                if (goldSpecsUserEditGeneration.get() == generationBeforeRead) {
+                    val cleanSavedPrice = saved.goldPriceInput.replace(",", "").replace("،", "").filter { it.isDigit() }.ifEmpty { "23100000" }
+                    val cleanSavedWeight = PersianFormatters.sanitizeDecimalInput(saved.weightInput).ifEmpty { "13" }
+                    val cleanSavedWage = PersianFormatters.sanitizeDecimalInput(saved.wagePercentInput).ifEmpty { "8" }
+                    val cleanSavedProfit = PersianFormatters.sanitizeDecimalInput(saved.profitPercentInput).ifEmpty { "7" }
+                    val cleanSavedTax = PersianFormatters.sanitizeDecimalInput(saved.taxPercentInput).ifEmpty { "0" }
+                    val cleanSavedWageFixed = PersianFormatters.sanitizeDecimalInput(saved.wageFixedInput).ifEmpty { "0" }
+                    val cleanSavedCaratInput = PersianFormatters.sanitizeDecimalInput(saved.caratInput).ifEmpty { "750" }
 
-                        _uiState.update {
+                    _uiState.update {
+                        if (goldSpecsUserEditGeneration.get() != generationBeforeRead) {
+                            it
+                        } else {
                             it.copy(
                                 goldType = restoredGoldType,
                                 selectedCoinType = restoredCoinType,
@@ -868,29 +956,54 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 wageFixedInput = cleanSavedWageFixed
                             )
                         }
-                        calculateNow()
                     }
-                } else {
-                    saveGoldSpecsToDb(immediate = true)
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // حفظ مقادیر پیش‌فرض در صورت وقوع خطا
-                Log.w("GoldCalculatorViewModel", "Failed loading saved gold specs: ${e::class.java.simpleName}")
+            } else if (goldSpecsUserEditGeneration.get() == generationBeforeRead) {
+                val state = _uiState.value
+                goldSpecsDao.saveSettings(
+                    GoldSpecsEntity(
+                        id = 1,
+                        goldType = state.goldType.name,
+                        selectedCoinType = state.selectedCoinType.name,
+                        goldPriceInput = state.goldPriceInput,
+                        weightInput = state.weightInput,
+                        carat = state.carat,
+                        caratInput = state.caratInput,
+                        wagePercentInput = state.wagePercentInput,
+                        profitPercentInput = state.profitPercentInput,
+                        taxPercentInput = state.taxPercentInput,
+                        wageFixedInput = state.wageFixedInput,
+                        lastUpdated = System.currentTimeMillis()
+                    )
+                )
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("GoldCalculatorViewModel", "Failed loading saved gold specs: ${e::class.java.simpleName}")
+        } finally {
+            goldSpecsInitialLoadCompleted.set(true)
         }
     }
 
     /**
-     * ذخیره پایدار آخرین انتخاب‌ها و مقدار تکست‌های بخش مشخصات و قیمت طلا در پایگاه‌داده Room
+     * ذخیره پایدار آخرین انتخاب‌ها و مقدار تکست‌های بخش مشخصات و قیمت طلا در پایگاه‌داده Room.
+     * - برای ویرایش‌های کاربر، نسل ورودی بلافاصله افزایش می‌یابد تا بارگذاری دیررس تنظیمات آن را بازنویسی نکند.
+     * - ذخیره خودکار غیرکاربری (مانند calculateNow) پیش از تکمیل بارگذاری اولیه مسدود است تا تنظیمات ذخیره‌شده با پیش‌فرض بازنویسی نشوند.
      */
-    fun saveGoldSpecsToDb(immediate: Boolean = false) {
+    fun saveGoldSpecsToDb(immediate: Boolean = false, isUserEdit: Boolean = true) {
+        if (isUserEdit) {
+            goldSpecsUserEditGeneration.incrementAndGet()
+        } else if (!goldSpecsInitialLoadCompleted.get()) {
+            return
+        }
         saveGoldSpecsJob?.cancel()
         saveGoldSpecsJob = viewModelScope.launch(Dispatchers.IO) {
             if (!immediate) {
                 delay(250)
             }
+            if (!ensureDbCompatible()) return@launch
+            if (!isUserEdit && !goldSpecsInitialLoadCompleted.get()) return@launch
             val state = _uiState.value
             val entity = GoldSpecsEntity(
                 id = 1,
@@ -1764,6 +1877,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         } else null
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val toastMessage = financialMutex.withLock {
                     val count = quantity.coerceAtLeast(1)
                     val familyBatches = if (parentId > 0L) {
@@ -1935,6 +2049,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun deleteInventoryItem(id: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 var deletedImageCandidate: String? = null
                 val blockedReason = financialMutex.withLock {
                     db.withTransaction {
@@ -4525,6 +4640,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) {
+                    val errMsg = "دیتابیس برنامه آماده یا سازگار نیست؛ صدور فاکتور متوقف شد."
+                    _toastEvents.emit("⛔ $errMsg")
+                    withContext(Dispatchers.Main) { onError?.invoke(errMsg) }
+                    return@launch
+                }
                 val savedInvoice = financialMutex.withLock {
                     db.withTransaction {
                         // اعتبارسنجی لحظه‌ای موجودی دیتابیس برای تمام اقلام دارای بارکد پیش از ثبت قطعی فاکتور فروش
@@ -6398,6 +6519,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun updateCustomer(customer: com.example.data.db.CustomerEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone).trim()
                 if (cleanPhone.isBlank() || cleanPhone.none { it.isDigit() }) {
                     _toastEvents.emit("⛔ شماره موبایل مشتری نمی‌تواند خالی باشد.")
@@ -7821,6 +7943,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             return
         }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             val inserted = try {
                 financialMutex.withLock {
                     db.withTransaction {
@@ -8185,6 +8308,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         note: String
     ) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             val now = System.currentTimeMillis()
             val expiresAt = if (validityDurationHours > 0) now + (validityDurationHours * 3600 * 1000L) else 0L
             val alert = PriceAlertEntity(
@@ -8240,7 +8364,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     /**
      * فرمول دقیق و رسمی بازار طلا
      */
-    fun calculateNow() {
+    fun calculateNow(autoSave: Boolean = true) {
         // موقع محاسبه ابتدا , تبدیل به . شود و فقط عدد و . مجاز باشد
         val cleanWeight = PersianFormatters.sanitizeDecimalInput(_uiState.value.weightInput)
         val cleanWage = PersianFormatters.sanitizeDecimalInput(_uiState.value.wagePercentInput)
@@ -8343,11 +8467,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         )
 
         _uiState.update { it.copy(result = calcResult) }
-        saveGoldSpecsToDb(immediate = false)
+        if (autoSave) {
+            saveGoldSpecsToDb(immediate = false, isUserEdit = false)
+        }
     }
 
     fun saveCurrentCalculationToHistory(forceSave: Boolean = false) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             val res = _uiState.value.result ?: return@launch
             val price = PersianFormatters.parseToman(_uiState.value.goldPriceInput)
             val weightOrCount = PersianFormatters.parseAmount(_uiState.value.weightInput)

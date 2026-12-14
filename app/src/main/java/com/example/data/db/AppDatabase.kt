@@ -40,10 +40,23 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun customerCreditDao(): CustomerCreditDao
 
     sealed interface DatabaseCompatibility {
-        data object Compatible : DatabaseCompatibility
+        sealed interface Compatible : DatabaseCompatibility {
+            /** دیتابیس هنوز روی دیسک ایجاد نشده است (نصب جدید یا حذف‌شده). */
+            data object NotCreatedYet : Compatible
+
+            /** دیتابیس روی دیسک موجود، قابل خواندن و از نظر نسخه سازگار با برنامه است. */
+            data class ExistingValid(val onDiskVersion: Int) : Compatible
+        }
+
         data class DowngradeDetected(
             val onDiskVersion: Int,
             val appVersion: Int
+        ) : DatabaseCompatibility
+
+        /** فایل دیتابیس روی دیسک وجود دارد اما نسخه آن به‌علت خرابی، ناقص بودن یا خطای دسترسی قابل تشخیص نیست. */
+        data class UnreadableOrCorrupted(
+            val reason: String,
+            val causeClass: String? = null
         ) : DatabaseCompatibility
     }
 
@@ -1078,33 +1091,95 @@ abstract class AppDatabase : RoomDatabase() {
         )
 
         fun readOnDiskDatabaseVersion(context: Context): Int? {
+            return when (val compat = checkVersionCompatibility(context)) {
+                is DatabaseCompatibility.Compatible.ExistingValid -> compat.onDiskVersion
+                is DatabaseCompatibility.DowngradeDetected -> compat.onDiskVersion
+                is DatabaseCompatibility.Compatible.NotCreatedYet,
+                is DatabaseCompatibility.UnreadableOrCorrupted -> null
+            }
+        }
+
+        fun checkVersionCompatibility(context: Context): DatabaseCompatibility {
             val dbFile = context.getDatabasePath(DATABASE_NAME)
-            if (!dbFile.exists() || dbFile.length() < 100L) return null
+            if (!dbFile.exists()) {
+                return DatabaseCompatibility.Compatible.NotCreatedYet
+            }
+            if (!dbFile.isFile) {
+                return DatabaseCompatibility.UnreadableOrCorrupted(
+                    reason = "مسیر دیتابیس فایل معتبر نیست."
+                )
+            }
+            if (!dbFile.canRead()) {
+                return DatabaseCompatibility.UnreadableOrCorrupted(
+                    reason = "دسترسی خواندن فایل دیتابیس وجود ندارد."
+                )
+            }
+            if (dbFile.length() < 100L) {
+                return DatabaseCompatibility.UnreadableOrCorrupted(
+                    reason = "فایل دیتابیس موجود ناقص یا آسیب‌دیده است (حجم: ${dbFile.length()} بایت)."
+                )
+            }
+            val expectedMagic = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+            val headerOk = try {
+                java.io.FileInputStream(dbFile).use { fis ->
+                    val header = ByteArray(16)
+                    val read = fis.read(header)
+                    read == 16 && header.contentEquals(expectedMagic)
+                }
+            } catch (e: Exception) {
+                return DatabaseCompatibility.UnreadableOrCorrupted(
+                    reason = e.message ?: "خطا در خواندن سرآیند فایل دیتابیس",
+                    causeClass = e::class.java.simpleName
+                )
+            }
+            if (!headerOk) {
+                return DatabaseCompatibility.UnreadableOrCorrupted(
+                    reason = "سرآیند فایل دیتابیس معتبر نیست (فایل غیرSQLite یا آسیب‌دیده)."
+                )
+            }
             return try {
-                android.database.sqlite.SQLiteDatabase.openDatabase(
+                // خواندن نسخه از طریق SQLiteDatabase تا وضعیت WAL به‌درستی لحاظ شود.
+                // از DatabaseErrorHandler بدون عملیات استفاده می‌شود تا SQLite هرگز فایل خراب را حذف نکند.
+                val noOpErrorHandler = android.database.DatabaseErrorHandler { /* حفظ فایل آسیب‌دیده برای بازیابی */ }
+                val onDiskVersion = android.database.sqlite.SQLiteDatabase.openDatabase(
                     dbFile.absolutePath,
                     null,
                     android.database.sqlite.SQLiteDatabase.OPEN_READONLY or
-                        android.database.sqlite.SQLiteDatabase.NO_LOCALIZED_COLLATORS
+                        android.database.sqlite.SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+                    noOpErrorHandler
                 ).use { sqliteDb ->
                     sqliteDb.rawQuery("PRAGMA user_version", null).use { cursor ->
                         if (cursor.moveToFirst()) cursor.getInt(0) else null
                     }
                 }
-            } catch (_: Exception) {
-                null
+                when {
+                    onDiskVersion == null || onDiskVersion < 0 -> DatabaseCompatibility.UnreadableOrCorrupted(
+                        reason = "خواندن PRAGMA user_version نتیجه‌ای برنگرداند."
+                    )
+                    onDiskVersion > DATABASE_VERSION -> DatabaseCompatibility.DowngradeDetected(
+                        onDiskVersion = onDiskVersion,
+                        appVersion = DATABASE_VERSION
+                    )
+                    else -> DatabaseCompatibility.Compatible.ExistingValid(onDiskVersion)
+                }
+            } catch (e: Exception) {
+                DatabaseCompatibility.UnreadableOrCorrupted(
+                    reason = e.message ?: "خطا در باز کردن یا خواندن نسخه فایل دیتابیس",
+                    causeClass = e::class.java.simpleName
+                )
             }
         }
 
-        fun checkVersionCompatibility(context: Context): DatabaseCompatibility {
-            val onDiskVersion = readOnDiskDatabaseVersion(context) ?: return DatabaseCompatibility.Compatible
-            return if (onDiskVersion > DATABASE_VERSION) {
-                DatabaseCompatibility.DowngradeDetected(
-                    onDiskVersion = onDiskVersion,
-                    appVersion = DATABASE_VERSION
-                )
-            } else {
-                DatabaseCompatibility.Compatible
+        /**
+         * بازگرداندن نمونه دیتابیس تنها در صورت تأیید سازگاری (مناسب سرویس‌های پس‌زمینه، گیرنده‌ها و ویجت‌ها).
+         * در صورت تشخیص Downgrade یا خرابی/عدم امکان خواندن فایل موجود، بدون باز کردن Room مقدار null برمی‌گرداند.
+         */
+        fun getInstanceIfCompatible(context: Context): AppDatabase? {
+            INSTANCE?.let { return it }
+            return when (checkVersionCompatibility(context)) {
+                is DatabaseCompatibility.Compatible -> getInstance(context)
+                is DatabaseCompatibility.DowngradeDetected,
+                is DatabaseCompatibility.UnreadableOrCorrupted -> null
             }
         }
 

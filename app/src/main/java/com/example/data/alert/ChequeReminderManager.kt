@@ -282,7 +282,7 @@ object ChequeReminderManager {
     suspend fun rescheduleAllChequeAlarmsSuspend(context: Context) = withContext(Dispatchers.IO) {
         try {
             val appContext = context.applicationContext
-            val db = AppDatabase.getInstance(appContext)
+            val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withContext
             val activeCheques = db.chequeDao().getActiveAlarmsCheques()
             for (cheque in activeCheques) {
                 scheduleChequeAlarms(appContext, cheque)

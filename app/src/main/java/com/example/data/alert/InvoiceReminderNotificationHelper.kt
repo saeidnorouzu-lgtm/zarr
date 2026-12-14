@@ -297,7 +297,7 @@ object InvoiceReminderNotificationHelper {
     suspend fun rescheduleAllDueAlarmsSuspend(context: Context) = withContext(Dispatchers.IO) {
         try {
             val appContext = context.applicationContext
-            val db = AppDatabase.getInstance(appContext)
+            val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withContext
             val unsettled = db.salesInvoiceDao().getAllUnsettledInvoicesSync()
             for (inv in unsettled) {
                 if (!inv.isVoided && !inv.isSettled && inv.hasDueReminder && inv.dueDateShamsi.isNotBlank()) {
@@ -321,7 +321,7 @@ object InvoiceReminderNotificationHelper {
     fun checkAndNotifyDueInvoices(context: Context) {
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val db = AppDatabase.getInstance(context)
+                val db = AppDatabase.getInstanceIfCompatible(context) ?: return@launch
                 val unsettled = db.salesInvoiceDao().getAllUnsettledInvoicesSync()
                 for (inv in unsettled) {
                     if (!inv.isVoided && !inv.isSettled && inv.hasDueReminder && inv.dueDateShamsi.isNotBlank()) {

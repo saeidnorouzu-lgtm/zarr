@@ -29,7 +29,7 @@ class ChequeDueAlarmReceiver : BroadcastReceiver() {
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        val db = AppDatabase.getInstance(appContext)
+                        val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@launch
                         val cheque = db.chequeDao().getChequeById(chequeId)
                         if (cheque != null && cheque.status == ChequeEntity.STATUS_IN_PROGRESS && cheque.hasAlarm) {
                             val actualDays = PersianFormatters.calculateDaysRemainingToShamsiDate(cheque.dueDateShamsi)

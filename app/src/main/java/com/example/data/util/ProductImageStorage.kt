@@ -89,6 +89,7 @@ object ProductImageStorage {
     private val displayModelCache = LruCache<String, ResolvedImageModel>(MAX_DISPLAY_CACHE_ENTRIES)
     private val inFlightThumbGenerations = ConcurrentHashMap<String, CompletableFuture<File?>>()
     private val activeThumbTempPaths = ConcurrentHashMap.newKeySet<String>()
+    private val activeImageTempPaths = ConcurrentHashMap.newKeySet<String>()
     private val activeBackupTempFileNames = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
@@ -103,6 +104,12 @@ object ProductImageStorage {
 
     @VisibleForTesting
     internal var atomicMoveOverrideForTest: ((File, File) -> Boolean)? = null
+
+    @VisibleForTesting
+    internal var onThumbTempWrittenBeforeMoveForTest: ((File) -> Unit)? = null
+
+    @VisibleForTesting
+    internal var onImageTempWrittenBeforeMoveForTest: ((File) -> Unit)? = null
 
     private fun ensureContextScope(context: Context) {
         val filesAbs = context.filesDir.absolutePath
@@ -530,6 +537,7 @@ object ProductImageStorage {
                             out.flush()
                             runCatching { out.fd.sync() }
                         }
+                        onThumbTempWrittenBeforeMoveForTest?.invoke(tempFile)
                         synchronized(fileMutationLock) {
                             // بررسی اتمی بقای فایل اصلی زیر قفل fileMutationLock پیش از انتقال تامبنیل (جلوگیری از تامبنیل یتیم)
                             if (!originalFile.exists() || !originalFile.isFile || originalFile.length() <= 0L) {
@@ -616,12 +624,15 @@ object ProductImageStorage {
 
             if (!alreadyValid) {
                 val tmp = File(dir, "$fileName.${System.nanoTime()}.tmp")
+                val canonicalTmp = runCatching { tmp.canonicalPath }.getOrElse { tmp.absolutePath }
+                activeImageTempPaths.add(canonicalTmp)
                 try {
                     FileOutputStream(tmp).use { fos ->
                         fos.write(webpBytes)
                         fos.flush()
                         runCatching { fos.fd.sync() }
                     }
+                    onImageTempWrittenBeforeMoveForTest?.invoke(tmp)
                     atomicMoveToDestination(
                         tempFile = tmp,
                         destFile = destFile,
@@ -631,6 +642,8 @@ object ProductImageStorage {
                 } catch (e: Exception) {
                     tmp.delete()
                     throw e
+                } finally {
+                    activeImageTempPaths.remove(canonicalTmp)
                 }
             }
         }
@@ -682,6 +695,8 @@ object ProductImageStorage {
             }
 
             val tmp = File(dir, "$fileName.${System.nanoTime()}.tmp")
+            val canonicalTmp = runCatching { tmp.canonicalPath }.getOrElse { tmp.absolutePath }
+            activeImageTempPaths.add(canonicalTmp)
             try {
                 val digest = MessageDigest.getInstance("SHA-256")
                 val buf = ByteArray(16 * 1024)
@@ -712,6 +727,8 @@ object ProductImageStorage {
             } catch (e: Exception) {
                 tmp.delete()
                 throw e
+            } finally {
+                activeImageTempPaths.remove(canonicalTmp)
             }
             invalidateCacheForRef(canonicalRef)
             return Pair(canonicalRef, true)
@@ -1293,7 +1310,10 @@ object ProductImageStorage {
                 imagesDir.listFiles()?.forEach { f ->
                     if (f.isFile) {
                         if (f.name.endsWith(".tmp")) {
-                            f.delete()
+                            val canonical = runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+                            if (canonical !in activeImageTempPaths) {
+                                f.delete()
+                            }
                         } else if (isSafeFileName(f.name)) {
                             val ref = "$IMAGES_DIR_NAME/${f.name}"
                             if (ref !in allProtected) {
@@ -1379,6 +1399,7 @@ object ProductImageStorage {
         val root = getStagingRootDir(context)
         val journalFile = File(root, RESTORE_JOURNAL_FILE)
         val tmp = File(root, "$RESTORE_JOURNAL_FILE.${System.nanoTime()}.tmp")
+        activeStagingDirNames.add(tmp.name)
         val json = JSONObject().apply {
             put("operationId", operationId)
             put("state", state)
@@ -1402,6 +1423,8 @@ object ProductImageStorage {
         } catch (e: Exception) {
             tmp.delete()
             throw e
+        } finally {
+            activeStagingDirNames.remove(tmp.name)
         }
     }
 
@@ -1504,12 +1527,18 @@ object ProductImageStorage {
                 synchronized(fileMutationLock) {
                     getImagesDir(context).listFiles()?.forEach { f ->
                         if (f.isFile && f.name.endsWith(".tmp")) {
-                            f.delete()
+                            val canonical = runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+                            if (canonical !in activeImageTempPaths) {
+                                f.delete()
+                            }
                         }
                     }
                     getThumbsDir(context).listFiles()?.forEach { tf ->
                         if (tf.isFile && tf.name.endsWith(".tmp")) {
-                            tf.delete()
+                            val canonical = runCatching { tf.canonicalPath }.getOrElse { tf.absolutePath }
+                            if (canonical !in activeThumbTempPaths) {
+                                tf.delete()
+                            }
                         }
                     }
                 }

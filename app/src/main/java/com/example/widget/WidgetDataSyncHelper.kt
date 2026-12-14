@@ -183,7 +183,7 @@ object WidgetDataSyncHelper {
         timeoutMs: Long = 10000L
     ): Boolean = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
-        val db = AppDatabase.getInstance(appContext)
+        val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withContext false
         val nowMs = System.currentTimeMillis()
         var updatedCount = 0
 
@@ -247,7 +247,7 @@ object WidgetDataSyncHelper {
     ) = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val prices = cachedPrices ?: try {
-            val db = AppDatabase.getInstance(appContext)
+            val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withContext
             db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
         } catch (e: CancellationException) {
             throw e

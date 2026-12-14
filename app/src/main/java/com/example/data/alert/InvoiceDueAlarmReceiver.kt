@@ -28,7 +28,7 @@ class InvoiceDueAlarmReceiver : BroadcastReceiver() {
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        val db = AppDatabase.getInstance(appContext)
+                        val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@launch
                         val invoice = db.salesInvoiceDao().getInvoiceById(invoiceId)
                         if (invoice != null && !invoice.isVoided && !invoice.isSettled && invoice.hasDueReminder) {
                             val actualDays = PersianFormatters.calculateDaysRemainingToShamsiDate(invoice.dueDateShamsi)
