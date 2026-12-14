@@ -1141,20 +1141,27 @@ abstract class AppDatabase : RoomDatabase() {
                 // خواندن نسخه از طریق SQLiteDatabase تا وضعیت WAL به‌درستی لحاظ شود.
                 // از DatabaseErrorHandler بدون عملیات استفاده می‌شود تا SQLite هرگز فایل خراب را حذف نکند.
                 val noOpErrorHandler = android.database.DatabaseErrorHandler { /* حفظ فایل آسیب‌دیده برای بازیابی */ }
-                val onDiskVersion = android.database.sqlite.SQLiteDatabase.openDatabase(
+                val (onDiskVersion, quickCheckResult) = android.database.sqlite.SQLiteDatabase.openDatabase(
                     dbFile.absolutePath,
                     null,
                     android.database.sqlite.SQLiteDatabase.OPEN_READONLY or
                         android.database.sqlite.SQLiteDatabase.NO_LOCALIZED_COLLATORS,
                     noOpErrorHandler
                 ).use { sqliteDb ->
-                    sqliteDb.rawQuery("PRAGMA user_version", null).use { cursor ->
+                    val ver = sqliteDb.rawQuery("PRAGMA user_version", null).use { cursor ->
                         if (cursor.moveToFirst()) cursor.getInt(0) else null
                     }
+                    val qc = sqliteDb.rawQuery("PRAGMA quick_check(1)", null).use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
+                    }
+                    Pair(ver, qc)
                 }
                 when {
                     onDiskVersion == null || onDiskVersion < 0 -> DatabaseCompatibility.UnreadableOrCorrupted(
                         reason = "خواندن PRAGMA user_version نتیجه‌ای برنگرداند."
+                    )
+                    !quickCheckResult.equals("ok", ignoreCase = true) -> DatabaseCompatibility.UnreadableOrCorrupted(
+                        reason = "بررسی سلامت ساختار SQLite (quick_check) خطا گزارش داد: ${quickCheckResult ?: "نامشخص"}"
                     )
                     onDiskVersion > DATABASE_VERSION -> DatabaseCompatibility.DowngradeDetected(
                         onDiskVersion = onDiskVersion,
@@ -1170,29 +1177,106 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        @Volatile
+        private var isVerifiedOpen: Boolean = false
+
+        internal fun markInstanceVerifiedOpen(db: AppDatabase) {
+            synchronized(this) {
+                if (INSTANCE === db) {
+                    isVerifiedOpen = true
+                }
+            }
+        }
+
+        internal fun invalidateFailedInstance(failed: AppDatabase?) {
+            synchronized(this) {
+                if (failed == null || INSTANCE === failed) {
+                    INSTANCE = null
+                    isVerifiedOpen = false
+                }
+            }
+            if (failed != null) {
+                try {
+                    failed.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         /**
-         * بازگرداندن نمونه دیتابیس تنها در صورت تأیید سازگاری (مناسب سرویس‌های پس‌زمینه، گیرنده‌ها و ویجت‌ها).
-         * در صورت تشخیص Downgrade یا خرابی/عدم امکان خواندن فایل موجود، بدون باز کردن Room مقدار null برمی‌گرداند.
+         * بازگرداندن نمونه دیتابیس تنها در صورت تأیید سازگاری و باز شدن واقعی و موفق Room
+         * (مناسب سرویس‌های پس‌زمینه، گیرنده‌ها، ویجت‌ها و راه‌اندازی ایمن).
+         * - در صورت تشخیص Downgrade یا خرابی فایل (چه در هدر/نسخه و چه هنگام باز شدن واقعی Room)،
+         *   هرگز Singleton ناموفق کش نمی‌شود، فایل خراب حذف نمی‌گردد و مقدار null برگردانده می‌شود.
          */
         fun getInstanceIfCompatible(context: Context): AppDatabase? {
-            INSTANCE?.let { return it }
-            return when (checkVersionCompatibility(context)) {
-                is DatabaseCompatibility.Compatible -> getInstance(context)
-                is DatabaseCompatibility.DowngradeDetected,
-                is DatabaseCompatibility.UnreadableOrCorrupted -> null
+            val existing = INSTANCE
+            if (existing != null && isVerifiedOpen && existing.isOpen) {
+                return existing
+            }
+            val appContext = context.applicationContext
+            return synchronized(this) {
+                val cached = INSTANCE
+                if (cached != null && isVerifiedOpen && cached.isOpen) {
+                    return@synchronized cached
+                }
+                when (checkVersionCompatibility(appContext)) {
+                    is DatabaseCompatibility.Compatible -> {
+                        val candidate = if (cached != null) {
+                            cached
+                        } else {
+                            Room.databaseBuilder(
+                                appContext,
+                                AppDatabase::class.java,
+                                DATABASE_NAME
+                            ).addMigrations(*ALL_MIGRATIONS)
+                                .build()
+                        }
+                        try {
+                            // باز کردن واقعی Room و اجرای Migrationها پیش از انتشار Singleton
+                            candidate.openHelper.writableDatabase
+                            INSTANCE = candidate
+                            isVerifiedOpen = true
+                            candidate
+                        } catch (e: Exception) {
+                            if (INSTANCE === candidate) {
+                                INSTANCE = null
+                            }
+                            isVerifiedOpen = false
+                            try {
+                                candidate.close()
+                            } catch (_: Exception) {
+                            }
+                            null
+                        }
+                    }
+                    is DatabaseCompatibility.DowngradeDetected,
+                    is DatabaseCompatibility.UnreadableOrCorrupted -> {
+                        if (cached != null && !isVerifiedOpen) {
+                            INSTANCE = null
+                            try {
+                                cached.close()
+                            } catch (_: Exception) {
+                            }
+                        }
+                        null
+                    }
+                }
             }
         }
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                val instance = Room.databaseBuilder(
+                INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     DATABASE_NAME
                 ).addMigrations(*ALL_MIGRATIONS)
                     .build()
-                INSTANCE = instance
-                instance
+                    .also {
+                        isVerifiedOpen = false
+                        INSTANCE = it
+                    }
             }
         }
     }

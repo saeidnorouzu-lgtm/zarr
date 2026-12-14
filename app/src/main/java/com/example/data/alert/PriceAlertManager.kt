@@ -42,19 +42,32 @@ object PriceAlertManager {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val checkMutex = Mutex()
+    private val backgroundCheckSingleFlight = com.example.data.api.SingleFlightGroup<String, Int>()
+
+    @Volatile
+    internal var receiverCheckTimeoutMs: Long = 25_000L
+
+    @Volatile
+    internal var clockMsProvider: () -> Long = { System.currentTimeMillis() }
 
     private val wakeLockAcquireCount = AtomicInteger(0)
     private val wakeLockReleaseCount = AtomicInteger(0)
     private val wakeLockHeldDurationMs = AtomicLong(0L)
+    private val triggeredNotificationsCount = AtomicInteger(0)
 
     internal fun getWakeLockAcquireCount(): Int = wakeLockAcquireCount.get()
     internal fun getWakeLockReleaseCount(): Int = wakeLockReleaseCount.get()
     internal fun getWakeLockHeldDurationMs(): Long = wakeLockHeldDurationMs.get()
+    internal fun getTriggeredNotificationsCount(): Int = triggeredNotificationsCount.get()
 
     internal fun resetTelemetryForTest() {
         wakeLockAcquireCount.set(0)
         wakeLockReleaseCount.set(0)
         wakeLockHeldDurationMs.set(0L)
+        triggeredNotificationsCount.set(0)
+        receiverCheckTimeoutMs = 25_000L
+        clockMsProvider = { System.currentTimeMillis() }
+        backgroundCheckSingleFlight.resetMetrics()
     }
 
     /**
@@ -221,206 +234,298 @@ object PriceAlertManager {
         }
     }
 
-    fun checkAlertsNow(context: Context, knownPrices: Map<String, Double>? = null, onComplete: (() -> Unit)? = null) {
+    fun checkAlertsNow(
+        context: Context,
+        knownPrices: Map<String, Double>? = null,
+        knownPriceTimestamps: Map<String, Long>? = null,
+        allowNetworkFetchForMissingSymbols: Boolean = true,
+        timeoutMs: Long = 0L,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val appContext = context.applicationContext
         scope.launch {
             try {
-                checkAlertsInternal(context, knownPrices)
+                if (timeoutMs > 0L) {
+                    val completed = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                        checkAlertsInternal(
+                            context = appContext,
+                            knownPrices = knownPrices,
+                            knownPriceTimestamps = knownPriceTimestamps,
+                            allowNetworkFetchForMissingSymbols = allowNetworkFetchForMissingSymbols
+                        )
+                    }
+                    if (completed == null) {
+                        Log.w(TAG, "Price alert check exceeded timeout (${timeoutMs}ms); keeping next alarm scheduled.")
+                        rescheduleIfStillActive(appContext)
+                    }
+                } else {
+                    checkAlertsInternal(
+                        context = appContext,
+                        knownPrices = knownPrices,
+                        knownPriceTimestamps = knownPriceTimestamps,
+                        allowNetworkFetchForMissingSymbols = allowNetworkFetchForMissingSymbols
+                    )
+                }
+            } catch (e: CancellationException) {
+                rescheduleIfStillActive(appContext)
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "checkAlertsNow failed: ${e::class.java.simpleName}")
+                rescheduleIfStillActive(appContext)
             } finally {
-                onComplete?.invoke()
+                try {
+                    onComplete?.invoke()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private suspend fun rescheduleIfStillActive(appContext: Context) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            try {
+                val safeDb = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withContext
+                val stillHasActive = safeDb.priceAlertDao().getActiveAlerts().isNotEmpty()
+                if (stillHasActive) {
+                    scheduleAlarmManager(appContext, CHECK_INTERVAL_MS)
+                }
+            } catch (_: Exception) {
             }
         }
     }
 
     /**
      * منطق اصلی بررسی قیمت‌ها در پس‌زمینه با:
-     * - قفل هم‌زمانی (checkMutex) جهت جلوگیری از اجرای موازی AlarmManager و WorkManager و جلوگیری از اعلان تکراری
-     * - دریافت شرطی WakeLock فقط زمانی که واقعاً نیاز به استعلام شبکه در حالت آنلاین وجود داشته باشد
-     * - آزادسازی قطعی WakeLock در finally حتی در خطا و Cancellation
+     * - ادغام هم‌زمانی (Coalescing) برای فراخوانی‌های موازی AlarmManager و WorkManager حتی در صورت Trigger نشدن هشدارها
+     * - بررسی سخت‌گیرانه تازگی نرخ منبع (GoldCalculatorViewModel.isPriceFresh): قیمت STALE، SAMPLE، کش آفلاین یا HTTP 200 بدون Timestamp معتبر هرگز باعث فعال شدن هشدار نمی‌شود
+     * - دریافت شرطی WakeLock فقط زمانی که واقعاً نیاز به استعلام شبکه در حالت آنلاین وجود داشته باشد و آزادسازی قطعی در finally
      */
-    suspend fun checkAlertsInternal(context: Context, knownPrices: Map<String, Double>? = null): Int =
-        withContext(Dispatchers.IO) {
-            checkMutex.withLock {
-                val appContext = context.applicationContext
-                val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withLock 0
-                val alertDao = db.priceAlertDao()
-                val activeAlerts = alertDao.getActiveAlerts()
+    suspend fun checkAlertsInternal(
+        context: Context,
+        knownPrices: Map<String, Double>? = null,
+        knownPriceTimestamps: Map<String, Long>? = null,
+        allowNetworkFetchForMissingSymbols: Boolean = true
+    ): Int = withContext(Dispatchers.IO) {
+        val isBackgroundNetworkCheck = knownPrices == null && allowNetworkFetchForMissingSymbols
+        if (isBackgroundNetworkCheck) {
+            backgroundCheckSingleFlight.execute("bg_price_alert_check") {
+                checkAlertsInternalLocked(
+                    context = context,
+                    knownPrices = null,
+                    knownPriceTimestamps = null,
+                    allowNetworkFetchForMissingSymbols = true
+                )
+            }
+        } else {
+            checkAlertsInternalLocked(
+                context = context,
+                knownPrices = knownPrices,
+                knownPriceTimestamps = knownPriceTimestamps,
+                allowNetworkFetchForMissingSymbols = allowNetworkFetchForMissingSymbols
+            )
+        }
+    }
 
-                if (activeAlerts.isEmpty()) {
-                    cancelSchedule(appContext)
-                    return@withLock 0
-                }
+    private suspend fun checkAlertsInternalLocked(
+        context: Context,
+        knownPrices: Map<String, Double>?,
+        knownPriceTimestamps: Map<String, Long>?,
+        allowNetworkFetchForMissingSymbols: Boolean
+    ): Int = checkMutex.withLock {
+        val appContext = context.applicationContext
+        val db = AppDatabase.getInstanceIfCompatible(appContext) ?: return@withLock 0
+        val alertDao = db.priceAlertDao()
+        val activeAlerts = alertDao.getActiveAlerts()
 
-                val distinctSymbols = activeAlerts.map { it.symbolKey }.distinct()
-                val latestPrices = mutableMapOf<String, Double>()
-                if (knownPrices != null) {
-                    for ((sym, p) in knownPrices) {
-                        if (p > 0.0) {
-                            latestPrices[sym] = p
-                        }
-                    }
-                }
+        if (activeAlerts.isEmpty()) {
+            cancelSchedule(appContext)
+            return@withLock 0
+        }
 
-                val symbolsNeedingNetwork = distinctSymbols.filter { sym ->
-                    val existing = latestPrices[sym]
-                    existing == null || existing <= 0.0
-                }
-                val isOnline = if (symbolsNeedingNetwork.isNotEmpty()) {
-                    NetworkUtils.isNetworkAvailable(appContext)
-                } else {
-                    false
-                }
+        val now = clockMsProvider()
+        val distinctSymbols = activeAlerts.map { it.symbolKey }.distinct()
+        val latestVerifiedFreshPrices = mutableMapOf<String, Double>()
 
-                // تنها در صورت نیاز واقعی به استعلام شبکه و آنلاین بودن دستگاه، WakeLock گرفته می‌شود
-                var wakeLock: PowerManager.WakeLock? = null
-                var wakeLockAcquiredAt = 0L
-                if (symbolsNeedingNetwork.isNotEmpty() && isOnline) {
-                    try {
-                        val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                        wakeLock = powerManager?.newWakeLock(
-                            PowerManager.PARTIAL_WAKE_LOCK,
-                            "Zarafzar:PriceAlertCheckWakeLock"
-                        )
-                        wakeLock?.setReferenceCounted(false)
-                        wakeLock?.acquire(45_000L)
-                        if (wakeLock != null) {
-                            wakeLockAcquiredAt = System.currentTimeMillis()
-                            wakeLockAcquireCount.incrementAndGet()
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "WakeLock acquire skipped: ${e.message}")
-                        wakeLock = null
-                    }
-                }
-
-                var remainingActiveCount = 0
-                try {
-                    Log.d(TAG, "Checking ${activeAlerts.size} active alerts (symbolsNeedingNetwork=${symbolsNeedingNetwork.size}, online=$isOnline)...")
-                    val now = System.currentTimeMillis()
-
-                    val dbPrices = db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
-
-                    for (symbolKey in symbolsNeedingNetwork) {
-                        val cachedDbEntity = dbPrices[symbolKey]
-                        val cachedDbPrice = cachedDbEntity?.price?.takeIf { it > 0.0 }
-
-                        if (!isOnline) {
-                            if (cachedDbPrice != null && cachedDbPrice > 0.0) {
-                                latestPrices[symbolKey] = cachedDbPrice
-                            }
-                            continue
-                        }
-
-                        val fallbackBase = cachedDbPrice ?: 0.0
-                        val chartData = try {
-                            GoldChartApiClient.fetchChartData(
-                                symbol = symbolKey,
-                                period = "24h",
-                                fallbackBasePrice = fallbackBase
-                            )
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            null
-                        }
-
-                        if (chartData != null && chartData.isSuccess && chartData.latestPrice > 0.0) {
-                            latestPrices[symbolKey] = chartData.latestPrice
-                            try {
-                                val fetchTs = System.currentTimeMillis()
-                                val srcTs = chartData.latestQuoteTimestamp ?: 0L
-                                val sparkStr = if (chartData.points.isNotEmpty()) {
-                                    chartData.points.joinToString(",")
-                                } else {
-                                    cachedDbEntity?.sparklinePoints.orEmpty()
-                                }
-                                db.marketPriceDao().insertOrUpdatePrice(
-                                    MarketPriceEntity(
-                                        symbolKey = symbolKey,
-                                        title = chartData.symbolTitle?.takeIf { it.isNotBlank() } ?: cachedDbEntity?.title ?: symbolKey,
-                                        price = chartData.latestPrice,
-                                        priceFormatted = PersianFormatters.formatCurrency(chartData.latestPrice),
-                                        changePercent = chartData.changePercent,
-                                        sparklinePoints = sparkStr,
-                                        currency = "تومان",
-                                        lastUpdatedTimestamp = if (srcTs > 0L) srcTs else fetchTs,
-                                        sourceTimestamp = srcTs,
-                                        fetchTimestamp = fetchTs
-                                    )
-                                )
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Failed updating DB with fresh verified price: ${e.message}")
-                            }
-                        } else if (cachedDbPrice != null && cachedDbPrice > 0.0) {
-                            latestPrices[symbolKey] = cachedDbPrice
-                            Log.d(TAG, "Network unavailable for $symbolKey; using verified DB price: $cachedDbPrice")
-                        } else {
-                            Log.w(TAG, "No verified price available for $symbolKey; skipping alert to prevent false notification.")
-                        }
-                    }
-
-                    for (alert in activeAlerts) {
-                        if (alert.expiresAt > 0L && now > alert.expiresAt) {
-                            alertDao.setAlertEnabled(alert.id, false)
-                            Log.d(TAG, "Alert ${alert.id} for ${alert.symbolTitle} expired.")
-                            continue
-                        }
-
-                        val currentPrice = latestPrices[alert.symbolKey]
-                        if (currentPrice == null || currentPrice <= 0) {
-                            remainingActiveCount++
-                            continue
-                        }
-
-                        val isConditionMet = when (alert.conditionType) {
-                            "ABOVE" -> currentPrice > alert.targetPrice
-                            "BELOW" -> currentPrice < alert.targetPrice
-                            "EXACT" -> abs(currentPrice - alert.targetPrice) < 1.0
-                            else -> currentPrice > alert.targetPrice
-                        }
-
-                        if (isConditionMet) {
-                            Log.i(TAG, "TRIGGERING ALERT ${alert.id} for ${alert.symbolTitle}: current=$currentPrice, target=${alert.targetPrice}")
-                            PriceAlertNotificationHelper.showPriceTriggeredNotification(appContext, alert, currentPrice)
-                            alertDao.markAlertTriggered(alert.id, now, currentPrice)
-                        } else {
-                            remainingActiveCount++
-                        }
-                    }
-
-                    if (remainingActiveCount > 0) {
-                        scheduleAlarmManager(appContext, CHECK_INTERVAL_MS)
+        if (knownPrices != null) {
+            for ((sym, p) in knownPrices) {
+                if (p > 0.0 && p.isFinite()) {
+                    val isFreshKnown = if (knownPriceTimestamps != null) {
+                        val ts = knownPriceTimestamps[sym] ?: 0L
+                        com.example.ui.viewmodel.GoldCalculatorViewModel.isPriceFresh(ts, now)
                     } else {
-                        cancelSchedule(appContext)
+                        true
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Notice checking price alerts: ${e::class.java.simpleName}")
-                    val safeDb = AppDatabase.getInstanceIfCompatible(appContext)
-                    val stillHasActive = try {
-                        safeDb?.priceAlertDao()?.getActiveAlerts()?.isNotEmpty() == true
-                    } catch (_: Exception) {
-                        false
-                    }
-                    if (stillHasActive) {
-                        scheduleAlarmManager(appContext, CHECK_INTERVAL_MS)
-                    }
-                } finally {
-                    if (wakeLock != null) {
-                        try {
-                            if (wakeLock.isHeld) {
-                                wakeLock.release()
-                            }
-                        } catch (_: Exception) {
-                        }
-                        if (wakeLockAcquiredAt > 0L) {
-                            wakeLockReleaseCount.incrementAndGet()
-                            wakeLockHeldDurationMs.addAndGet((System.currentTimeMillis() - wakeLockAcquiredAt).coerceAtLeast(0L))
-                        }
+                    if (isFreshKnown) {
+                        latestVerifiedFreshPrices[sym] = p
                     }
                 }
-                remainingActiveCount
             }
         }
+
+        val symbolsNeedingNetwork = if (allowNetworkFetchForMissingSymbols) {
+            distinctSymbols.filter { sym ->
+                val existing = latestVerifiedFreshPrices[sym]
+                existing == null || existing <= 0.0
+            }
+        } else {
+            emptyList()
+        }
+
+        val isOnline = if (symbolsNeedingNetwork.isNotEmpty()) {
+            NetworkUtils.isNetworkAvailable(appContext)
+        } else {
+            false
+        }
+
+        // تنها در صورت نیاز واقعی به استعلام شبکه و آنلاین بودن دستگاه، WakeLock گرفته می‌شود
+        var wakeLock: PowerManager.WakeLock? = null
+        var wakeLockAcquiredAt = 0L
+        if (symbolsNeedingNetwork.isNotEmpty() && isOnline) {
+            try {
+                val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = powerManager?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "Zarafzar:PriceAlertCheckWakeLock"
+                )
+                wakeLock?.setReferenceCounted(false)
+                wakeLock?.acquire(45_000L)
+                if (wakeLock != null) {
+                    wakeLockAcquiredAt = System.currentTimeMillis()
+                    wakeLockAcquireCount.incrementAndGet()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "WakeLock acquire skipped: ${e.message}")
+                wakeLock = null
+            }
+        }
+
+        var remainingActiveCount = 0
+        try {
+            Log.d(TAG, "Checking ${activeAlerts.size} active alerts (symbolsNeedingNetwork=${symbolsNeedingNetwork.size}, online=$isOnline)...")
+
+            val dbPrices = if (symbolsNeedingNetwork.isNotEmpty() && isOnline) {
+                db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
+            } else {
+                emptyMap()
+            }
+
+            if (symbolsNeedingNetwork.isNotEmpty() && isOnline) {
+                for (symbolKey in symbolsNeedingNetwork) {
+                    val cachedDbEntity = dbPrices[symbolKey]
+                    val chartData = try {
+                        GoldChartApiClient.fetchChartData(
+                            symbol = symbolKey,
+                            period = "24h",
+                            fallbackBasePrice = 0.0
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+
+                    if (chartData != null && chartData.isSuccess && chartData.latestPrice > 0.0 && chartData.latestPrice.isFinite()) {
+                        val fetchTs = clockMsProvider()
+                        val srcTs = chartData.latestQuoteTimestamp ?: 0L
+                        val isFreshQuote = com.example.ui.viewmodel.GoldCalculatorViewModel.isPriceFresh(srcTs, fetchTs)
+
+                        if (isFreshQuote) {
+                            latestVerifiedFreshPrices[symbolKey] = chartData.latestPrice
+                        } else {
+                            Log.w(
+                                TAG,
+                                "Ignoring non-fresh/unverified quote for $symbolKey (srcTs=$srcTs, now=$fetchTs) for alert triggering."
+                            )
+                        }
+
+                        // ذخیره در دیتابیس با Timestamp صادقانه جهت نمایش آفلاین (بدون جعل تازگی)
+                        try {
+                            val sparkStr = if (chartData.points.isNotEmpty()) {
+                                chartData.points.joinToString(",")
+                            } else {
+                                cachedDbEntity?.sparklinePoints.orEmpty()
+                            }
+                            db.marketPriceDao().insertOrUpdatePrice(
+                                MarketPriceEntity(
+                                    symbolKey = symbolKey,
+                                    title = chartData.symbolTitle?.takeIf { it.isNotBlank() } ?: cachedDbEntity?.title ?: symbolKey,
+                                    price = chartData.latestPrice,
+                                    priceFormatted = PersianFormatters.formatCurrency(chartData.latestPrice),
+                                    changePercent = chartData.changePercent,
+                                    sparklinePoints = sparkStr,
+                                    currency = cachedDbEntity?.currency ?: "تومان",
+                                    lastUpdatedTimestamp = srcTs,
+                                    sourceTimestamp = srcTs,
+                                    fetchTimestamp = fetchTs
+                                )
+                            )
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed updating DB with fetched price: ${e.message}")
+                        }
+                    } else {
+                        // در صورت قطع شبکه یا خطای API، قیمت کش‌شده دیتابیس هرگز برای فعال کردن هشدار استفاده نمی‌شود
+                        Log.d(TAG, "No live fresh price for $symbolKey; keeping alerts active without triggering on stale cache.")
+                    }
+                }
+            }
+
+            for (alert in activeAlerts) {
+                if (alert.expiresAt > 0L && now > alert.expiresAt) {
+                    alertDao.setAlertEnabled(alert.id, false)
+                    Log.d(TAG, "Alert ${alert.id} for ${alert.symbolTitle} expired.")
+                    continue
+                }
+
+                val currentPrice = latestVerifiedFreshPrices[alert.symbolKey]
+                if (currentPrice == null || currentPrice <= 0.0) {
+                    // قیمت زنده و تازه در دسترس نیست -> هشدار حذف/غیرفعال/Trigger نمی‌شود و برای بررسی بعدی فعال می‌ماند
+                    remainingActiveCount++
+                    continue
+                }
+
+                val isConditionMet = when (alert.conditionType) {
+                    "ABOVE" -> currentPrice > alert.targetPrice
+                    "BELOW" -> currentPrice < alert.targetPrice
+                    "EXACT" -> abs(currentPrice - alert.targetPrice) < 1.0
+                    else -> currentPrice > alert.targetPrice
+                }
+
+                if (isConditionMet) {
+                    Log.i(TAG, "TRIGGERING ALERT ${alert.id} for ${alert.symbolTitle}: current=$currentPrice, target=${alert.targetPrice}")
+                    PriceAlertNotificationHelper.showPriceTriggeredNotification(appContext, alert, currentPrice)
+                    alertDao.markAlertTriggered(alert.id, now, currentPrice)
+                    triggeredNotificationsCount.incrementAndGet()
+                } else {
+                    remainingActiveCount++
+                }
+            }
+
+            if (remainingActiveCount > 0) {
+                scheduleAlarmManager(appContext, CHECK_INTERVAL_MS)
+            } else {
+                cancelSchedule(appContext)
+            }
+        } catch (e: CancellationException) {
+            rescheduleIfStillActive(appContext)
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Notice checking price alerts: ${e::class.java.simpleName}")
+            rescheduleIfStillActive(appContext)
+        } finally {
+            if (wakeLock != null) {
+                try {
+                    if (wakeLock.isHeld) {
+                        wakeLock.release()
+                    }
+                } catch (_: Exception) {
+                }
+                if (wakeLockAcquiredAt > 0L) {
+                    wakeLockReleaseCount.incrementAndGet()
+                    wakeLockHeldDurationMs.addAndGet((System.currentTimeMillis() - wakeLockAcquiredAt).coerceAtLeast(0L))
+                }
+            }
+        }
+        remainingActiveCount
+    }
 }
 

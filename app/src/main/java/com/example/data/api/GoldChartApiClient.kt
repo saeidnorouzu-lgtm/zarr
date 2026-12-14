@@ -74,18 +74,25 @@ object GoldChartApiClient {
     ): ChartResponseData = withContext(Dispatchers.IO) {
         val normalizedSymbol = symbol.trim()
         val normalizedPeriod = period.trim()
-        val flightKey = "$normalizedSymbol|$normalizedPeriod"
+        // تفکیک fast=true از fast=false تا درخواست سریع (با Timeout کوتاه ویجت) پشت درخواست طولانی معطل نماند
+        val flightKey = "$normalizedSymbol|$normalizedPeriod|fast=$fast"
 
         val result = chartSingleFlight.execute(flightKey) {
+            // مقدار fallbackBasePrice=0.0 به flight مشترک ارسال می‌شود تا پاسخ Fallback یک تماس‌گیرنده هرگز به دیگری نشت نکند
             fetchChartDataNetwork(
                 symbol = normalizedSymbol,
                 period = normalizedPeriod,
-                fallbackBasePrice = fallbackBasePrice,
+                fallbackBasePrice = 0.0,
                 fast = fast
             )
         }
-        if (!result.isSuccess && fallbackBasePrice > 0.0 && result.latestPrice != fallbackBasePrice) {
-            createFallbackData(normalizedSymbol, normalizedPeriod, fallbackBasePrice, result.errorMessage ?: "خطای دریافت داده")
+        if (!result.isSuccess) {
+            createFallbackData(
+                symbol = normalizedSymbol,
+                period = normalizedPeriod,
+                basePrice = fallbackBasePrice,
+                error = result.errorMessage ?: "خطای دریافت داده"
+            )
         } else {
             result
         }

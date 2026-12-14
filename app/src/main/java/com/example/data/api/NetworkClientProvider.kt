@@ -557,22 +557,24 @@ object NetworkClientProvider {
  * اگر چند تماس‌گیرنده به‌طور هم‌زمان کلید یکسان K را درخواست کنند،
  * فقط یک عملیات واقعی block اجرا می‌شود و تمام تماس‌گیرندگان نتیجه همان عملیات را دریافت می‌کنند.
  *
- * ایمن در برابر لغو:
+ * ایمن و قطعی در برابر لغو:
+ * - مدیریت نقشه inFlight و شمارنده Waiterها با قفل هم‌زمان غیرمعلق‌شونده (synchronized) انجام می‌شود تا
+ *   حتی درون Coroutine لغوشده (بدون خطر پرتاب CancellationException وسط پاک‌سازی) به‌صورت قطعی اجرا شود.
  * - لغو یکی از تماس‌گیرندگان باعث لغو سایر تماس‌گیرندگان منتظر نمی‌شود.
- * - تنها اگر همه تماس‌گیرندگان لغو شوند، عملیات شبکه زیربنایی نیز لغو می‌گردد.
+ * - به محض لغو آخرین تماس‌گیرنده، ورودی بلافاصله از inFlight حذف و Job شبکه زیربنایی لغو می‌شود تا
+ *   درخواست بعدی بدون هیچ تداخلی آغاز گردد.
  */
 class SingleFlightGroup<K : Any, V> {
 
     private class Flight<V>(
-        val deferred: CompletableDeferred<V> = CompletableDeferred(),
-        val waiters: AtomicInteger = AtomicInteger(0)
+        val deferred: CompletableDeferred<V> = CompletableDeferred()
     ) {
-        @Volatile
+        var activeWaiters: Int = 0
         var job: kotlinx.coroutines.Job? = null
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mutex = Mutex()
+    private val lock = Any()
     private val inFlight = HashMap<K, Flight<V>>()
 
     private val totalCalls = AtomicLong(0L)
@@ -582,64 +584,90 @@ class SingleFlightGroup<K : Any, V> {
     suspend fun execute(key: K, block: suspend () -> V): V {
         totalCalls.incrementAndGet()
         val flight: Flight<V>
-        val isLeader: Boolean
+        var jobToStart: kotlinx.coroutines.Job? = null
 
-        mutex.withLock {
+        synchronized(lock) {
             val existing = inFlight[key]
-            if (existing != null && !existing.deferred.isCompleted) {
-                existing.waiters.incrementAndGet()
+            if (existing != null && !existing.deferred.isCompleted && existing.activeWaiters > 0) {
+                existing.activeWaiters += 1
                 coalescedWaiters.incrementAndGet()
                 flight = existing
-                isLeader = false
             } else {
                 val created = Flight<V>()
-                created.waiters.incrementAndGet()
+                created.activeWaiters = 1
                 inFlight[key] = created
                 leaderExecutions.incrementAndGet()
-                flight = created
-                isLeader = true
-            }
-        }
-
-        if (isLeader) {
-            val job = scope.launch {
-                try {
-                    val value = block()
-                    flight.deferred.complete(value)
-                } catch (e: CancellationException) {
-                    flight.deferred.cancel(e)
-                } catch (t: Throwable) {
-                    flight.deferred.completeExceptionally(t)
-                } finally {
-                    mutex.withLock {
-                        if (inFlight[key] === flight) {
-                            inFlight.remove(key)
+                val lazyJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    try {
+                        val value = block()
+                        synchronized(lock) {
+                            if (inFlight[key] === created) {
+                                inFlight.remove(key)
+                            }
+                        }
+                        created.deferred.complete(value)
+                    } catch (e: CancellationException) {
+                        synchronized(lock) {
+                            if (inFlight[key] === created) {
+                                inFlight.remove(key)
+                            }
+                        }
+                        created.deferred.cancel(e)
+                    } catch (t: Throwable) {
+                        synchronized(lock) {
+                            if (inFlight[key] === created) {
+                                inFlight.remove(key)
+                            }
+                        }
+                        created.deferred.completeExceptionally(t)
+                    } finally {
+                        synchronized(lock) {
+                            if (inFlight[key] === created) {
+                                inFlight.remove(key)
+                            }
                         }
                     }
                 }
+                created.job = lazyJob
+                jobToStart = lazyJob
+                flight = created
             }
-            flight.job = job
         }
 
-        return try {
-            flight.deferred.await()
-        } catch (e: CancellationException) {
-            val remaining = flight.waiters.decrementAndGet()
-            if (remaining <= 0) {
-                mutex.withLock {
-                    if (inFlight[key] === flight && flight.waiters.get() <= 0) {
+        // شروع Job خارج از قفل اما پس از ثبت قطعی در flight.job
+        jobToStart?.start()
+
+        try {
+            return flight.deferred.await()
+        } finally {
+            var jobToCancel: kotlinx.coroutines.Job? = null
+            synchronized(lock) {
+                if (flight.activeWaiters > 0) {
+                    flight.activeWaiters -= 1
+                }
+                if (flight.activeWaiters == 0 && !flight.deferred.isCompleted) {
+                    if (inFlight[key] === flight) {
                         inFlight.remove(key)
-                        flight.job?.cancel()
                     }
+                    jobToCancel = flight.job
                 }
             }
-            throw e
+            if (jobToCancel != null) {
+                try {
+                    jobToCancel?.cancel()
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     fun getTotalCalls(): Long = totalCalls.get()
     fun getLeaderExecutions(): Long = leaderExecutions.get()
     fun getCoalescedWaiters(): Long = coalescedWaiters.get()
+
+    internal fun getInFlightCount(): Int = synchronized(lock) { inFlight.size }
+
+    internal fun getActiveWaitersCount(key: K): Int = synchronized(lock) { inFlight[key]?.activeWaiters ?: 0 }
 
     fun resetMetrics() {
         totalCalls.set(0L)

@@ -441,6 +441,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     init {
         startupCompatibilityDeferred = viewModelScope.async(Dispatchers.IO) {
+            var openedDbRef: AppDatabase? = null
             try {
                 val app = getApplication<Application>()
                 when (val compat = AppDatabase.checkVersionCompatibility(app)) {
@@ -463,7 +464,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 // ۱. باز شدن واقعی Room، اعتبارسنجی Schema و تکمیل Migration پیش از اعلام Ready (خارج از Main Thread)
                 startupPhaseGateForTest?.invoke("BEFORE_DB_OPEN")
                 val openedDb = db
+                openedDbRef = openedDb
                 openedDb.openHelper.writableDatabase
+                AppDatabase.markInstanceVerifiedOpen(openedDb)
                 ensureActive()
                 startupPhaseGateForTest?.invoke("AFTER_DB_OPEN")
 
@@ -510,6 +513,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                AppDatabase.invalidateFailedInstance(openedDbRef)
                 Log.e("GoldCalculatorViewModel", "Startup initialization failed: ${e::class.java.simpleName}")
                 _startupState.value = StartupState.Error(e.message ?: "خطا در راه‌اندازی دیتابیس برنامه")
                 false
@@ -716,7 +720,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     private val marketFetchMutex = Mutex()
     private val isAppForegroundFlow = MutableStateFlow(true)
-    private val lastMarketFetchEpochMs = AtomicLong(0L)
+    private val lastSuccessfulMarketFetchEpochMs = AtomicLong(0L)
+    private val lastMarketAttemptEpochMs = AtomicLong(0L)
+    private val marketFetchTokenSeq = AtomicLong(0L)
+    private val activeMarketFetchToken = AtomicLong(0L)
+    private val manualRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile
     internal var marketPollingIntervalMs: Long = 30_000L
@@ -730,20 +738,35 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     internal fun isMarketPollingForegroundActive(): Boolean = isAppForegroundFlow.value
 
+    internal fun getLastSuccessfulMarketFetchEpochMs(): Long = lastSuccessfulMarketFetchEpochMs.get()
+
+    internal fun getLastMarketAttemptEpochMs(): Long = lastMarketAttemptEpochMs.get()
+
     /**
      * استعلام قیمت‌های زنده از سرور و ذخیره در دیتابیس
      * - با قفل هم‌زمانی (marketFetchMutex) جهت جلوگیری از اجرای موازی پولینگ و بروزرسانی دستی
-     * - با سقف هم‌زمانی کنترل‌شده (Semaphore=4) و ادغام Single-Flight در GoldChartApiClient
+     * - با توکن نسل (fetchToken) و بلوک finally جهت آزادسازی قطعی isMarketUpdating روی Cancellation بدون تداخل با درخواست جدید
+     * - ارسال صرفاً قیمت‌های VALID و دارای تازگی اثبات‌شده به سیستم هشدار قیمت
      */
     suspend fun fetchLivePricesFromServer(): Boolean = withContext(Dispatchers.IO) {
+        if (!ensureDbCompatible()) return@withContext false
         marketFetchMutex.withLock {
+            val attemptNowMs = System.currentTimeMillis()
+            lastMarketAttemptEpochMs.set(attemptNowMs)
+
             val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
             if (!isOnline) {
                 evaluatePricesFreshness()
-                _uiState.update { it.copy(isMarketUpdating = false, isNetworkConnected = false, isMarketLive = false) }
+                if (activeMarketFetchToken.get() == 0L) {
+                    _uiState.update { it.copy(isMarketUpdating = false, isNetworkConnected = false, isMarketLive = false) }
+                } else {
+                    _uiState.update { it.copy(isNetworkConnected = false, isMarketLive = false) }
+                }
                 return@withLock false
             }
 
+            val fetchToken = marketFetchTokenSeq.incrementAndGet()
+            activeMarketFetchToken.set(fetchToken)
             try {
                 _uiState.update { it.copy(isMarketUpdating = true, isNetworkConnected = true) }
                 val currentItems = _uiState.value.marketItems
@@ -819,7 +842,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 }
 
                 if (successCount > 0) {
-                    lastMarketFetchEpochMs.set(nowMs)
+                    val completedNowMs = System.currentTimeMillis()
+                    lastSuccessfulMarketFetchEpochMs.set(completedNowMs)
                     if (changedEntitiesToSave.isNotEmpty()) {
                         marketPriceDao.insertOrUpdatePrices(changedEntitiesToSave)
                     }
@@ -830,7 +854,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     _uiState.update {
                         it.copy(
                             marketItems = updatedItems,
-                            isMarketUpdating = false,
+                            isMarketUpdating = if (activeMarketFetchToken.get() == fetchToken) false else it.isMarketUpdating,
                             isNetworkConnected = true,
                             isMarketLive = anyTrulyLive,
                             lastMarketUpdateTime = PersianFormatters.toPersianDigits(nowFormatted),
@@ -839,9 +863,22 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         )
                     }
 
-                    // بررسی هشدارهای قیمت با قیمت‌های تازه واکشی‌شده (بدون نیاز به استعلام مجدد شبکه)
-                    val priceMap = updatedItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
-                    PriceAlertManager.checkAlertsNow(getApplication(), priceMap)
+                    // بررسی هشدارهای قیمت صرفاً با نمادهای دارای وضعیت VALID و تازگی اثبات‌شده (هرگز STALE یا SAMPLE ارسال نمی‌شود)
+                    val verifiedValidItems = updatedItems.filter {
+                        it.status == PriceStatus.VALID &&
+                            it.price > 0.0 &&
+                            isPriceFresh(it.sourceTimestamp, completedNowMs)
+                    }
+                    if (verifiedValidItems.isNotEmpty()) {
+                        val validPriceMap = verifiedValidItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
+                        val validTimestampMap = verifiedValidItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.sourceTimestamp }
+                        PriceAlertManager.checkAlertsNow(
+                            context = getApplication(),
+                            knownPrices = validPriceMap,
+                            knownPriceTimestamps = validTimestampMap,
+                            allowNetworkFetchForMissingSymbols = false
+                        )
+                    }
 
                     // بروزرسانی خودکار تمام ویجت‌های صفحه اصلی (تنها در صورت وجود ویجت فعال)
                     try {
@@ -857,7 +894,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     _uiState.update {
                         it.copy(
                             marketItems = if (updatedItems.isNotEmpty()) updatedItems else it.marketItems,
-                            isMarketUpdating = false,
+                            isMarketUpdating = if (activeMarketFetchToken.get() == fetchToken) false else it.isMarketUpdating,
                             isMarketLive = false
                         )
                     }
@@ -868,29 +905,49 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             } catch (e: Exception) {
                 Log.w("GoldCalculatorViewModel", "Failed fetching live market prices: ${e::class.java.simpleName}")
                 evaluatePricesFreshness()
-                _uiState.update { it.copy(isMarketUpdating = false, isMarketLive = false) }
+                _uiState.update {
+                    it.copy(
+                        isMarketUpdating = if (activeMarketFetchToken.get() == fetchToken) false else it.isMarketUpdating,
+                        isMarketLive = false
+                    )
+                }
                 false
+            } finally {
+                // تضمین آزادسازی قطعی نشانگر Loading حتی در صورت Cancellation، بدون دستکاری وضعیت درخواست جدیدتر
+                if (activeMarketFetchToken.compareAndSet(fetchToken, 0L)) {
+                    _uiState.update { it.copy(isMarketUpdating = false) }
+                }
             }
         }
     }
 
     /**
      * بروزرسانی دستی قیمت‌های بازار با کلیک کاربر روی لیبل وضعیت
+     * - کلیک‌های متوالی هنگام اجرای درخواست فعال ادغام/نادیده گرفته می‌شوند تا صف نامحدود تشکیل نشود.
      */
     fun refreshMarketPricesManual() {
+        if (!manualRefreshInFlight.compareAndSet(false, true)) {
+            return
+        }
         viewModelScope.launch {
-            val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
-            if (!isOnline) {
-                _uiState.update { it.copy(isNetworkConnected = false, isMarketUpdating = false, isMarketLive = false) }
-                _toastEvents.emit("اتصال به اینترنت برقرار نیست. لطفاً شبکه خود را بررسی کنید")
-                return@launch
-            }
-            _uiState.update { it.copy(isMarketUpdating = true, isNetworkConnected = true) }
-            val isSuccess = fetchLivePricesFromServer()
-            if (isSuccess) {
-                _toastEvents.emit("قیمت‌های بازار با موفقیت بروزرسانی شدند")
-            } else {
-                _toastEvents.emit("دریافت قیمت‌های بازار ناموفق بود. لطفاً اتصال اینترنت یا سرور را بررسی کنید")
+            try {
+                if (marketFetchMutex.isLocked) {
+                    return@launch
+                }
+                val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
+                if (!isOnline) {
+                    _uiState.update { it.copy(isNetworkConnected = false, isMarketUpdating = false, isMarketLive = false) }
+                    _toastEvents.emit("اتصال به اینترنت برقرار نیست. لطفاً شبکه خود را بررسی کنید")
+                    return@launch
+                }
+                val isSuccess = fetchLivePricesFromServer()
+                if (isSuccess) {
+                    _toastEvents.emit("قیمت‌های بازار با موفقیت بروزرسانی شدند")
+                } else {
+                    _toastEvents.emit("دریافت قیمت‌های بازار ناموفق بود. لطفاً اتصال اینترنت یا سرور را بررسی کنید")
+                }
+            } finally {
+                manualRefreshInFlight.set(false)
             }
         }
     }
@@ -898,7 +955,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     /**
      * پولینگ دوره‌ای قیمت‌ها هر ۳۰ ثانیه (Lifecycle-Aware):
      * - هنگامی که برنامه در پس‌زمینه (ON_STOP) باشد، حلقه به‌طور کامل متوقف شده و هیچ بیدارباش یا درخواست شبکه اجرا نمی‌شود.
-     * - با بازگشت به پیش‌زمینه (ON_START)، در صورت گذشت حداقل ۳۰ ثانیه از آخرین دریافت، فوراً به‌روزرسانی شده و چرخه ۳۰ ثانیه‌ای ادامه می‌یابد.
+     * - با بازگشت به پیش‌زمینه (ON_START)، در صورت گذشت حداقل ۳۰ ثانیه از آخرین تلاش/دریافت، به‌روزرسانی شده و چرخه ۳۰ ثانیه‌ای ادامه می‌یابد.
+     * - در صورت کندی یا عدم دسترسی سرور، با تکیه بر lastMarketAttemptEpochMs از Retry Loop پرسرعت جلوگیری می‌شود.
      */
     private fun startMarket30SecondPolling() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -906,12 +964,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             isAppForegroundFlow.collectLatest { inForeground ->
                 if (!inForeground) return@collectLatest
                 while (isActive && isAppForegroundFlow.value) {
-                    val lastFetch = lastMarketFetchEpochMs.get()
+                    val lastActivity = maxOf(
+                        lastSuccessfulMarketFetchEpochMs.get(),
+                        lastMarketAttemptEpochMs.get()
+                    )
                     val now = System.currentTimeMillis()
-                    val waitMs = if (lastFetch == 0L) {
+                    val waitMs = if (lastActivity == 0L) {
                         marketPollingIntervalMs
                     } else {
-                        (marketPollingIntervalMs - (now - lastFetch)).coerceAtLeast(0L)
+                        (marketPollingIntervalMs - (now - lastActivity)).coerceAtLeast(0L)
                     }
                     if (waitMs > 0L) {
                         delay(waitMs)
@@ -924,16 +985,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         if (isOnline) {
                             fetchLivePricesFromServer()
                         } else {
+                            lastMarketAttemptEpochMs.set(cycleStart)
                             evaluatePricesFreshness()
                         }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        lastMarketAttemptEpochMs.set(cycleStart)
                         Log.w("GoldCalculatorViewModel", "Market polling cycle error: ${e::class.java.simpleName}")
                     }
-                    // اگر به دلیل آفلاین بودن یا خطا lastMarketFetchEpochMs به‌روز نشد، بازه کامل ۳۰ ثانیه صبر شود
-                    if (lastMarketFetchEpochMs.get() < cycleStart) {
-                        delay(marketPollingIntervalMs)
+                    // اطمینان از عدم تشکیل حلقه پرسرعت در شرایط خطای مداوم یا پاسخ سریع ناموفق
+                    val elapsedSinceStart = System.currentTimeMillis() - cycleStart
+                    if (elapsedSinceStart < marketPollingIntervalMs && lastMarketAttemptEpochMs.get() < cycleStart) {
+                        delay(marketPollingIntervalMs - elapsedSinceStart)
                     }
                 }
             }
@@ -1856,6 +1920,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun updateInventoryItemLocation(id: Long, newLocation: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             val cleanLoc = newLocation.trim()
             if (cleanLoc.isBlank() ||
                 cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_RETURNED ||
@@ -1876,6 +1941,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun updateMultipleItemsLocation(ids: List<Long>, newLocation: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             val cleanLoc = newLocation.trim()
             if (cleanLoc.isBlank() ||
                 cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_RETURNED ||
@@ -2182,6 +2248,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun cancelMeltingBatch(crucibleItemId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val msg = financialMutex.withLock {
                     db.withTransaction {
                         val crucible = inventoryDao.getItemById(crucibleItemId)
@@ -2256,6 +2323,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         } else null
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val updateResult = financialMutex.withLock {
                     db.withTransaction {
                         val normalizedBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(item.barcode)
@@ -2393,6 +2461,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         } else null
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 data class FamilyUpdateOutcome(
                     val blockedMessage: String? = null,
                     val updatedBatches: List<com.example.data.db.GoldItemEntity> = emptyList(),
@@ -2616,6 +2685,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val (errorMsg, successMsg) = financialMutex.withLock {
                     db.withTransaction {
                         val item = inventoryDao.getItemById(itemId)
@@ -2671,6 +2741,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val (errorMsg, successMsg) = financialMutex.withLock {
                     db.withTransaction {
                         val item = inventoryDao.getItemById(itemId)
@@ -2726,6 +2797,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val (errorMsg, successMsg) = financialMutex.withLock {
                     db.withTransaction {
                         val item = inventoryDao.getItemById(itemId)
@@ -2817,6 +2889,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val (errorMsg, finalMeltedBarcode) = financialMutex.withLock {
                     db.withTransaction {
                         val item = inventoryDao.getItemById(itemId)
@@ -3017,6 +3090,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val (errorMsg, resultPair) = financialMutex.withLock {
                     db.withTransaction {
                         val requestedIds = selectedItems.map { it.id }.distinct()
@@ -3240,6 +3314,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val (errorMsg, resultPair) = financialMutex.withLock {
                     db.withTransaction {
                         val crucibleItem = inventoryDao.getItemById(crucibleRootItemId)
@@ -3518,6 +3593,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         if (cleanBarcode.isBlank()) return
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) {
+                withContext(Dispatchers.Main) { onComplete?.invoke(false) }
+                return@launch
+            }
             val lookup = resolveInventoryItemByBarcodeOrSerialStrict(cleanBarcode)
             val item = when (lookup) {
                 is com.example.data.db.InventoryLookupResult.Found -> lookup.item
@@ -5450,6 +5529,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 financialMutex.withLock {
                     db.withTransaction {
                         saveCustomerBankAccountInTx(
@@ -5477,6 +5557,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val todayShamsi = PersianFormatters.getCurrentShamsiDate()
                 val nowTs = System.currentTimeMillis()
                 val (liveInvoice, res) = financialMutex.withLock {
@@ -5528,6 +5609,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val todayShamsi = PersianFormatters.getCurrentShamsiDate()
                 val nowTs = System.currentTimeMillis()
                 val (liveInvoice, res) = financialMutex.withLock {
@@ -5588,6 +5670,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val res = financialMutex.withLock {
                     db.withTransaction {
                         val current = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
@@ -5636,6 +5719,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val todayShamsi = PersianFormatters.getCurrentShamsiDate()
                 val nowTs = System.currentTimeMillis()
                 val (liveInvoice, res) = financialMutex.withLock {
@@ -5719,6 +5803,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun updateSalesInvoiceDueDate(invoice: com.example.data.db.SalesInvoiceEntity, newDueDateShamsi: String, newDueTimestamp: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val updated = financialMutex.withLock {
                     db.withTransaction {
                         val liveInvoice = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
@@ -5759,6 +5844,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun toggleSalesInvoiceReminder(invoice: com.example.data.db.SalesInvoiceEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val updated = financialMutex.withLock {
                     db.withTransaction {
                         val liveInvoice = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
@@ -5795,6 +5881,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun deleteSalesInvoice(invoice: com.example.data.db.SalesInvoiceEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val deletedId = financialMutex.withLock {
                     db.withTransaction {
                         val liveInvoice = salesInvoiceDao.getInvoiceById(invoice.id) ?: invoice
@@ -5841,6 +5928,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 // اعتبارسنجی اولیه ورودی‌ها قبل از ورود به تراکنش دیتابیس
                 if (refundReceipt != null) {
                     com.example.data.util.InvoicePaymentLogic.validateNonNegative(
@@ -6539,6 +6627,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun insertCustomer(customer: com.example.data.db.CustomerEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val cleanPhone = PersianFormatters.normalizeToEnglishDigits(customer.phone).trim()
                 if (cleanPhone.isBlank() || cleanPhone.none { it.isDigit() }) {
                     _toastEvents.emit("⛔ درج شماره موبایل برای ذخیره مشتری الزامی است.")
@@ -6631,6 +6720,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun deleteCustomer(customer: com.example.data.db.CustomerEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 financialMutex.withLock {
                     db.withTransaction {
                         val unsettledCount = com.example.data.db.DatabaseTargetedQueries.countUnsettledInvoicesForCustomer(
@@ -6672,6 +6762,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun updateCustomerCreditNotes(creditId: Long, newNotes: String) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 var updated = false
                 financialMutex.withLock {
                     db.withTransaction {
@@ -6718,6 +6809,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 val nowTs = System.currentTimeMillis()
                 val shamsiDate = PersianFormatters.getCurrentShamsiDate()
                 val manualRefCode = "MAN-${nowTs % 100000}-${(100..999).random()}"
@@ -6845,6 +6937,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun cancelManualCustomerCredit(creditId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 var cancelled = false
                 financialMutex.withLock {
                     db.withTransaction {
@@ -6884,6 +6977,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!ensureDbCompatible()) return@launch
                 financialMutex.withLock {
                     db.withTransaction {
                         val existing = customerCreditDao.getCreditById(creditId) ?: return@withTransaction
@@ -7003,6 +7097,18 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      */
     suspend fun getAllDataForBackup(): BackupDataBundle {
         return withContext(Dispatchers.IO) {
+            if (!ensureDbCompatible()) {
+                return@withContext BackupDataBundle(
+                    customers = emptyList(),
+                    invoices = emptyList(),
+                    inventory = emptyList(),
+                    customerCredits = emptyList(),
+                    meltBatches = emptyList(),
+                    cheques = emptyList(),
+                    priceAlerts = emptyList(),
+                    storeSettings = buildCurrentStoreBackupSettings()
+                )
+            }
             val app = getApplication<Application>()
             val customers = customerDao.getAllCustomersList()
             val invoices = salesInvoiceDao.getAllInvoicesList()
@@ -7045,6 +7151,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      */
     suspend fun getAllCustomersAndInvoicesForBackup(): Pair<List<com.example.data.db.CustomerEntity>, List<com.example.data.db.SalesInvoiceEntity>> {
         return withContext(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@withContext Pair(emptyList(), emptyList())
             val customers = customerDao.getAllCustomersList()
             val invoices = salesInvoiceDao.getAllInvoicesList()
             Pair(customers, invoices)
@@ -7057,6 +7164,18 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      */
     suspend fun captureConsistentBackupSnapshot(operationId: String): BackupDataBundle {
         return withContext(Dispatchers.IO) {
+            if (!ensureDbCompatible()) {
+                return@withContext BackupDataBundle(
+                    customers = emptyList(),
+                    invoices = emptyList(),
+                    inventory = emptyList(),
+                    customerCredits = emptyList(),
+                    meltBatches = emptyList(),
+                    cheques = emptyList(),
+                    priceAlerts = emptyList(),
+                    storeSettings = buildCurrentStoreBackupSettings()
+                )
+            }
             val app = getApplication<Application>()
             val (customers, invoices, inventory, credits, meltBatches, cheques, priceAlerts) = financialMutex.withLock {
                 db.withTransaction {
@@ -7138,6 +7257,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      * بررسی فوق‌سبک وجود داده قابل پشتیبان‌گیری بدون بارگذاری هیچ جدولی در RAM.
      */
     suspend fun hasBackupableData(): Boolean = withContext(Dispatchers.IO) {
+        if (!ensureDbCompatible()) return@withContext false
         if (customerDao.getCustomersCount() > 0 ||
             salesInvoiceDao.getInvoicesCount() > 0 ||
             inventoryDao.getInventoryCount() > 0 ||
@@ -7159,6 +7279,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     suspend fun estimateCurrentBackup(): com.example.data.backup.ZipBackupManager.BackupEstimate {
         return withContext(Dispatchers.IO) {
             val app = getApplication<Application>()
+            if (!ensureDbCompatible()) {
+                return@withContext com.example.data.backup.ZipBackupManager.estimateBackupFromRefs(
+                    context = app,
+                    referencedRefs = emptySet(),
+                    approxRecordsCount = 0
+                )
+            }
             val totalRecords = inventoryDao.getInventoryCount() +
                 salesInvoiceDao.getInvoicesCount() +
                 customerCreditDao.getCreditsCount() +
@@ -8048,6 +8175,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             return
         }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             try {
                 financialMutex.withLock {
                     db.withTransaction {
@@ -8086,6 +8214,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun deleteCheque(cheque: ChequeEntity) {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             try {
                 financialMutex.withLock {
                     db.withTransaction {
@@ -8125,6 +8254,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             return
         }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             try {
                 financialMutex.withLock {
                     db.withTransaction {
@@ -8163,6 +8293,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun toggleChequeAlarm(cheque: ChequeEntity, enabled: Boolean) {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             try {
                 financialMutex.withLock {
                     db.withTransaction {
@@ -8383,20 +8514,43 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             _toastEvents.emit("هشدار نوسان قیمت برای $symbolTitle با موفقیت فعال شد")
             // Schedule background checks for both foreground & closed app states
             PriceAlertManager.scheduleNextCheck(getApplication(), PriceAlertManager.CHECK_INTERVAL_MS)
-            PriceAlertManager.triggerImmediateCheck(getApplication())
-            val currentMap = _uiState.value.marketItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
-            PriceAlertManager.checkAlertsNow(getApplication(), currentMap)
+            val checkNowMs = System.currentTimeMillis()
+            val validFreshItems = _uiState.value.marketItems.filter { item ->
+                item.status == PriceStatus.VALID &&
+                    item.price > 0.0 &&
+                    isPriceFresh(item.sourceTimestamp, checkNowMs)
+            }
+            val validFreshPrices = validFreshItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
+            val validFreshTimestamps = validFreshItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.sourceTimestamp }
+            PriceAlertManager.checkAlertsNow(
+                context = getApplication(),
+                knownPrices = validFreshPrices,
+                knownPriceTimestamps = validFreshTimestamps,
+                allowNetworkFetchForMissingSymbols = true
+            )
         }
     }
 
     fun togglePriceAlert(id: Long, enabled: Boolean) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             priceAlertDao.setAlertEnabled(id, enabled)
             if (enabled) {
                 PriceAlertManager.scheduleNextCheck(getApplication(), PriceAlertManager.CHECK_INTERVAL_MS)
-                PriceAlertManager.triggerImmediateCheck(getApplication())
-                val currentMap = _uiState.value.marketItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
-                PriceAlertManager.checkAlertsNow(getApplication(), currentMap)
+                val checkNowMs = System.currentTimeMillis()
+                val validFreshItems = _uiState.value.marketItems.filter { item ->
+                    item.status == PriceStatus.VALID &&
+                        item.price > 0.0 &&
+                        isPriceFresh(item.sourceTimestamp, checkNowMs)
+                }
+                val validFreshPrices = validFreshItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.price }
+                val validFreshTimestamps = validFreshItems.associate { (it.symbolKey.ifEmpty { it.id }) to it.sourceTimestamp }
+                PriceAlertManager.checkAlertsNow(
+                    context = getApplication(),
+                    knownPrices = validFreshPrices,
+                    knownPriceTimestamps = validFreshTimestamps,
+                    allowNetworkFetchForMissingSymbols = true
+                )
                 _toastEvents.emit("هشدار قیمت فعال شد")
             } else {
                 if (priceAlertDao.getActiveAlerts().isEmpty()) {
@@ -8409,6 +8563,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun deletePriceAlert(alert: PriceAlertEntity) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             priceAlertDao.deleteAlert(alert)
             if (priceAlertDao.getActiveAlerts().isEmpty()) {
                 PriceAlertManager.cancelSchedule(getApplication())
@@ -8633,6 +8788,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     fun confirmSaveDuplicateAsset() {
         val pending = _uiState.value.pendingAssetToSave ?: return
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             withContext(Dispatchers.IO) {
                 calculationDao.insertCalculation(pending)
             }
@@ -8657,6 +8813,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun insertManualAsset(entity: CalculationEntity) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             withContext(Dispatchers.IO) {
                 calculationDao.insertCalculation(entity)
             }
@@ -8666,6 +8823,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun deleteHistoryItem(item: CalculationEntity) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             calculationDao.deleteCalculation(item)
             _toastEvents.emit("فاکتور از دارایی‌ها حذف شد")
         }
@@ -8745,12 +8903,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun saveBankSettings(state: BankCalculatorEntity) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             bankCalculatorDao.saveSettings(state)
         }
     }
 
     fun saveYieldSettings(state: YieldCalculatorEntity) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             yieldCalculatorDao.saveSettings(state)
         }
     }
@@ -8763,6 +8923,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         onResult: (ZarAfzarBackupResult) -> Unit
     ) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) {
+                onResult(ZarAfzarBackupResult(isSuccess = false, errorMessage = "دیتابیس آماده نیست."))
+                return@launch
+            }
             val currentAssets = withContext(Dispatchers.IO) {
                 calculationDao.getAllHistoryList()
             }
@@ -8844,6 +9008,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         onComplete: (Int) -> Unit = {}
     ) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             val validationError = validateWalletRestoreEntities(entities)
             if (validationError != null) {
                 _toastEvents.emit(validationError)
@@ -8881,6 +9046,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         onComplete: (Int) -> Unit = {}
     ) {
         viewModelScope.launch {
+            if (!ensureDbCompatible()) return@launch
             if (assets.isEmpty()) {
                 _toastEvents.emit("⛔ هیچ دارایی‌ای از سرور برای بازیابی دریافت نشد؛ اطلاعات فعلی حفظ شد.")
                 return@launch
@@ -8945,6 +9111,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         applyFilter: Boolean = false,
         includeInactive: Boolean = false
     ): InventoryReportData {
+        if (!ensureDbCompatible()) {
+            return InventoryReportData(
+                allItems = emptyList(),
+                filteredItems = emptyList(),
+                bestSellingTitles = emptyList(),
+                worstSellingItems = emptyList(),
+                totalAvailableWeight = 0.0,
+                totalAvailableCount = 0,
+                totalSoldCount = 0,
+                availableYears = emptyList(),
+                includeInactive = includeInactive
+            )
+        }
         val allItems = withContext(Dispatchers.IO) {
             inventoryDao.getAllInventoryList()
         }
