@@ -1,68 +1,52 @@
-# ProGuard / R8 Rules for Production-Ready Obfuscation and Shrinking
+# Targeted R8 / ProGuard Rules for ZarNegar Release Optimization (PERF-09)
+# Relies on library AAR consumer rules (Room, WorkManager, Lifecycle, Compose, OkHttp, CameraX, ML Kit)
+# and avoids blanket -dontwarn ** or -keep class com.example.** { *; } so R8 and Resource Shrinking
+# can safely strip unused classes, R$* references, and dead code.
 
-# 1. General Android & Optimization
--dontwarn **
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+# 1. Stacktrace Debugging Info (keeps line numbers while hiding local filenames)
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 
-# 2. Keep App Classes & Models Safe
--keep class com.example.** { *; }
-
-# 3. Room Database
--keep class * extends androidx.room.RoomDatabase
--keep @androidx.room.Entity class * { *; }
--keep @androidx.room.Dao interface * { *; }
--keep class * extends androidx.room.RoomDatabase$Callback
--dontwarn androidx.room.paging.**
-
-# 4. Moshi & JSON Parsing
--keepclasseswithmembers class * {
-    @com.squareup.moshi.Json <fields>;
+# 2. Room Database & Migrations (name-stable for generated AppDatabase_Impl lookup)
+-keep class * extends androidx.room.RoomDatabase {
+    void <init>();
 }
--keep class * extends com.squareup.moshi.JsonAdapter { *; }
--keep class com.squareup.moshi.** { *; }
--keep @com.squareup.moshi.JsonClass class * { *; }
--keepclassmembers class * {
-    @com.squareup.moshi.FromJson *;
-    @com.squareup.moshi.ToJson *;
-}
--dontwarn com.squareup.moshi.**
-
-# 5. Retrofit & OkHttp
--dontwarn retrofit2.**
--keep class retrofit2.** { *; }
--keepclasseswithmembers class * {
-    @retrofit2.http.* <methods>;
-}
--dontwarn okhttp3.**
--dontwarn okio.**
--keep class okhttp3.** { *; }
--keep interface okhttp3.** { *; }
--dontwarn javax.annotation.**
-
-# 6. KotlinX Coroutines
--keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
--keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
--keepclassmembernames class kotlinx.coroutines.** {
-    volatile <fields>;
-}
--dontwarn kotlinx.coroutines.**
-
-# 7. Jetpack Compose & Lifecycle
--dontwarn androidx.compose.**
--keepclassmembers class androidx.compose.runtime.Recomposer { *; }
--keep class * extends androidx.lifecycle.ViewModel {
-    <init>(...);
+-keep class * extends androidx.room.migration.Migration {
+    void migrate(...);
 }
 
-# 8. Google / Firebase
--dontwarn com.google.firebase.**
--keep class com.google.firebase.** { *; }
-
-# 9. Android WebView & JavaScriptInterface
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
+# 3. Persisted Enums (names stored in Room / SharedPreferences / JSON backups and parsed via valueOf)
+-keepclassmembers enum com.example.data.model.GoldType {
+    <fields>;
+    public static com.example.data.model.GoldType[] values();
+    public static com.example.data.model.GoldType valueOf(java.lang.String);
 }
--keep class android.webkit.** { *; }
--dontwarn android.webkit.**
--keepclassmembers class * extends android.webkit.WebViewClient { *; }
--keepclassmembers class * extends android.webkit.WebChromeClient { *; }
+-keepclassmembers enum com.example.data.model.CoinType {
+    <fields>;
+    public static com.example.data.model.CoinType[] values();
+    public static com.example.data.model.CoinType valueOf(java.lang.String);
+}
+-keepclassmembers enum com.example.data.model.PriceStatus {
+    <fields>;
+    public static com.example.data.model.PriceStatus[] values();
+    public static com.example.data.model.PriceStatus valueOf(java.lang.String);
+}
+
+# 4. WorkManager CoroutineWorkers (class names persisted in WorkManager SQLite WorkSpec)
+-keep class * extends androidx.work.CoroutineWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+
+# 5. ViewModels (allow obfuscation while keeping factory-invoked constructors)
+-keepclassmembers,allowobfuscation class * extends androidx.lifecycle.ViewModel {
+    <init>();
+}
+-keepclassmembers,allowobfuscation class * extends androidx.lifecycle.AndroidViewModel {
+    <init>(android.app.Application);
+}
+
+# 6. Strip verbose Log.d / Log.v in Release if side-effect free (keep Log.w / Log.e / Log.i for diagnostics)
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}
