@@ -107,8 +107,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -189,9 +189,8 @@ fun IssueInvoiceBottomSheet(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val customersList by viewModel.customersFlow.collectAsState(initial = emptyList())
-    val activeCredits by viewModel.activeCustomerCreditsFlow.collectAsState(initial = emptyList())
-    val allInventory by viewModel.inventoryFlow.collectAsState(initial = emptyList())
+    val customersList by viewModel.customersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val activeCredits by viewModel.activeCustomerCreditsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     val result = uiState.result
     val invoiceGoldItems = uiState.invoiceGoldItems
@@ -3111,6 +3110,7 @@ fun IssueInvoiceBottomSheet(
         }
 
         if (showBarcodeScannerModal) {
+            val allInventory by viewModel.inventoryFlow.collectAsStateWithLifecycle(initialValue = emptyList())
             com.example.ui.components.BarcodeScannerModal(
                 title = "اسکن بارکد قطعه طلا",
                 subtitle = "بارکد قطعه را در کادر بگیرید تا مستقیماً به فاکتور افزوده شود",

@@ -61,8 +61,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -113,10 +114,10 @@ fun CustomersBottomSheet(
     val effectiveBottomInset = if (systemBottomInset > 0.dp) systemBottomInset else if (navBottom > 0.dp) navBottom else 60.dp
     val colors = LocalAppColors.current
     val context = LocalContext.current
-    val uiState by viewModel.uiState.collectAsState()
-    val allCustomers by viewModel.customersFlow.collectAsState(initial = emptyList())
-    val allInvoices by viewModel.salesInvoicesFlow.collectAsState(initial = emptyList())
-    val allCredits by viewModel.customerCreditsFlow.collectAsState(initial = emptyList())
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val allCustomers by viewModel.customersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val allInvoices by viewModel.salesInvoicesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val allCredits by viewModel.customerCreditsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     var searchQuery by remember { mutableStateOf("") }
     var customerFilter by remember { mutableStateOf("ALL") } // "ALL", "ACTIVE_CREDIT", "DEBTOR"
 
@@ -134,16 +135,15 @@ fun CustomersBottomSheet(
         )
     }
 
-    val dossierByCustomerId = remember(allCustomers, allCredits, allInvoices, uiState.marketItems, live18kFallbackPrice) {
-        allCustomers.associate { cust ->
-            cust.id to CustomerCreditCalculator.buildCustomerFinancialDossier(
-                customer = cust,
-                allCredits = allCredits,
-                allInvoices = allInvoices,
-                marketItems = uiState.marketItems,
-                fallback18kPrice = live18kFallbackPrice
-            )
-        }
+    var dossierByCustomerId by remember { mutableStateOf<Map<Long, CustomerFinancialDossier>>(emptyMap()) }
+    LaunchedEffect(allCustomers, allCredits, allInvoices, uiState.marketItems, live18kFallbackPrice) {
+        dossierByCustomerId = CustomerCreditCalculator.buildAllCustomerDossiersAsync(
+            allCustomers = allCustomers,
+            allCredits = allCredits,
+            allInvoices = allInvoices,
+            marketItems = uiState.marketItems,
+            fallback18kPrice = live18kFallbackPrice
+        )
     }
 
     val activeCreditCustomerCount = remember(dossierByCustomerId) {

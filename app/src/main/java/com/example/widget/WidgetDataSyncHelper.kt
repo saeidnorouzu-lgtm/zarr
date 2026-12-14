@@ -269,10 +269,34 @@ object WidgetDataSyncHelper {
     }
 
     /**
+     * بررسی وجود حداقل یک ویجت فعالِ پین‌شده در صفحه اصلی
+     */
+    fun hasAnyActiveWidgets(context: Context): Boolean {
+        return try {
+            val appContext = context.applicationContext
+            val manager = android.appwidget.AppWidgetManager.getInstance(appContext) ?: return false
+            val providers = arrayOf(
+                GoldMarketWidgetProvider::class.java,
+                GoldMesghalWidgetProvider::class.java,
+                DollarWidgetProvider::class.java,
+                EuroWidgetProvider::class.java
+            )
+            providers.any { cls ->
+                val ids = manager.getAppWidgetIds(android.content.ComponentName(appContext, cls))
+                ids != null && ids.isNotEmpty()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * به‌روزرسانی سریع رابط گرافیکی تمام ویجت‌ها در صفحه اصلی با اسکوپ محلی تازه
+     * (در نبود ویجت فعال، هیچ کوئری دیتابیس و رندر RemoteViews اجرا نمی‌شود)
      */
     fun refreshAllWidgetProviders(context: Context) {
         val appContext = context.applicationContext
+        if (!hasAnyActiveWidgets(appContext)) return
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             renderAllWidgetsDirect(appContext)
         }

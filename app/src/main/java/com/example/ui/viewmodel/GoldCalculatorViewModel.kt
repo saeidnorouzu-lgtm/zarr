@@ -47,20 +47,27 @@ import com.example.ui.components.PersianFormatters
 import java.math.BigDecimal
 import com.example.widget.WidgetDataSyncHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -173,7 +180,8 @@ data class CalculatorUiState(
     val outOfStockAlertMessage: String? = null,
     val isChequeManagementOpen: Boolean = false,
     val suppressAutoCreditForPartialReturn: Boolean = false,
-    val pendingProtectedWalletOpen: Boolean = false
+    val pendingProtectedWalletOpen: Boolean = false,
+    val showWelcomeDialog: Boolean = false
 ) {
     val isAnyBottomSheetOpen: Boolean
         get() = isDetailsSheetOpen ||
@@ -205,48 +213,49 @@ data class CalculatorUiState(
 
 class GoldCalculatorViewModel(application: Application) : AndroidViewModel(application) {
 
-    val versionName: String = try {
-        application.packageManager.getPackageInfo(application.packageName, 0).versionName ?: "2.4"
-    } catch (_: Exception) {
-        "2.4"
+    val versionName: String = com.example.BuildConfig.VERSION_NAME.ifBlank { "2.5" }
+    val currentVersionDouble: Double = versionName.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 2.5
+
+    private val db by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AppDatabase.getInstance(getApplication())
     }
-    val currentVersionDouble: Double = versionName.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 2.4
+    private val calculationDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.calculationDao() }
+    private val bankCalculatorDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.bankCalculatorDao() }
+    private val priceAlertDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.priceAlertDao() }
+    private val marketPriceDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.marketPriceDao() }
+    private val yieldCalculatorDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.yieldCalculatorDao() }
+    private val goldSpecsDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.goldSpecsDao() }
+    private val customerDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.customerDao() }
+    private val salesInvoiceDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.salesInvoiceDao() }
+    private val inventoryDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.inventoryDao() }
+    private val chequeDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.chequeDao() }
+    private val meltBatchDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.meltBatchDao() }
+    private val customerCreditDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.customerCreditDao() }
 
-    private val db = AppDatabase.getInstance(application)
-    private val calculationDao = db.calculationDao()
-    private val bankCalculatorDao = db.bankCalculatorDao()
-    private val priceAlertDao = db.priceAlertDao()
-    private val marketPriceDao = db.marketPriceDao()
-    private val yieldCalculatorDao = db.yieldCalculatorDao()
-    private val goldSpecsDao = db.goldSpecsDao()
-    private val customerDao = db.customerDao()
-    private val salesInvoiceDao = db.salesInvoiceDao()
-    private val inventoryDao = db.inventoryDao()
-    private val chequeDao = db.chequeDao()
-    private val meltBatchDao = db.meltBatchDao()
-    private val customerCreditDao = db.customerCreditDao()
-
-    val historyFlow = calculationDao.getAllHistory()
-    val bankSettingsFlow = bankCalculatorDao.getSettingsFlow()
-    val priceAlertsFlow = priceAlertDao.getAllAlerts()
-    val yieldSettingsFlow = yieldCalculatorDao.getSettingsFlow()
-    val goldSpecsFlow = goldSpecsDao.getSettingsFlow()
-    val customersFlow = customerDao.getAllCustomers()
-    val salesInvoicesFlow = salesInvoiceDao.getAllInvoices()
-    val invoiceTabCountsFlow = salesInvoiceDao.observeInvoiceTabCounts()
+    val historyFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { calculationDao.getAllHistory() }
+    val bankSettingsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { bankCalculatorDao.getSettingsFlow() }
+    val priceAlertsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { priceAlertDao.getAllAlerts() }
+    val activeAlertExpirationsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { priceAlertDao.observeActiveAlertExpirations() }
+    val yieldSettingsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { yieldCalculatorDao.getSettingsFlow() }
+    val goldSpecsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { goldSpecsDao.getSettingsFlow() }
+    val customersFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { customerDao.getAllCustomers() }
+    val salesInvoicesFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { salesInvoiceDao.getAllInvoices() }
+    val invoiceTabCountsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { salesInvoiceDao.observeInvoiceTabCounts() }
     // جریان نسل یکنواخت افزایشی برای تازه‌سازی قطعی لیست فاکتورها پس از هر تغییر در جدول sales_invoices
     // (جلوگیری از برابر شدن Set<String> متوالی در Compose و از دست رفتن آپدیت کارت‌ها)
     private val salesInvoicesInvalidationCounter = java.util.concurrent.atomic.AtomicLong(0L)
-    val salesInvoicesInvalidationFlow: Flow<Long> = db.invalidationTracker
-        .createFlow("sales_invoices", emitInitialState = true)
-        .map { salesInvoicesInvalidationCounter.incrementAndGet() }
-    val inventoryFlow = inventoryDao.getAllInventoryFlow()
-    val chequesFlow = chequeDao.getAllChequesFlow()
-    val meltBatchesFlow = meltBatchDao.getAllMeltBatchesFlow()
-    val customerCreditsFlow = customerCreditDao.getAllCreditsFlow()
-    val activeCustomerCreditsFlow = customerCreditDao.getActiveCreditsFlow()
-    val availableInventoryCountFlow = inventoryDao.getAvailableCountFlow()
-    val availableInventoryWeightFlow = inventoryDao.getAvailableTotalWeightFlow()
+    val salesInvoicesInvalidationFlow: Flow<Long> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        db.invalidationTracker
+            .createFlow("sales_invoices", emitInitialState = true)
+            .map { salesInvoicesInvalidationCounter.incrementAndGet() }
+    }
+    val inventoryFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { inventoryDao.getAllInventoryFlow() }
+    val chequesFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { chequeDao.getAllChequesFlow() }
+    val meltBatchesFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { meltBatchDao.getAllMeltBatchesFlow() }
+    val customerCreditsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { customerCreditDao.getAllCreditsFlow() }
+    val activeCustomerCreditsFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { customerCreditDao.getActiveCreditsFlow() }
+    val availableInventoryCountFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { inventoryDao.getAvailableCountFlow() }
+    val availableInventoryWeightFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { inventoryDao.getAvailableTotalWeightFlow() }
 
     suspend fun loadSalesInvoicesPage(
         selectedFilterTab: Int,
@@ -256,6 +265,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         cursorId: Long? = null,
         pageSize: Int = com.example.data.db.InvoicePaginationRepository.DEFAULT_PAGE_SIZE
     ): com.example.data.db.InvoicePageResult {
+        if (!ensureDbCompatible()) {
+            return com.example.data.db.InvoicePageResult(
+                items = emptyList(),
+                hasMore = false,
+                lastTimestamp = 0L,
+                lastId = 0L
+            )
+        }
         return com.example.data.db.InvoicePaginationRepository.loadPage(
             dao = salesInvoiceDao,
             selectedFilterTab = selectedFilterTab,
@@ -267,8 +284,97 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         )
     }
 
+    suspend fun checkModelFamilyHasInvoiceHistory(
+        familyBatches: List<com.example.data.db.GoldItemEntity>
+    ): Boolean {
+        if (!ensureDbCompatible() || familyBatches.isEmpty()) return false
+        return withContext(Dispatchers.IO) {
+            val hasSoldOrReturnedBatch = familyBatches.any {
+                it.soldInvoiceNumber.isNotBlank() ||
+                    it.status == com.example.data.db.GoldItemEntity.STATUS_SOLD ||
+                    it.status == com.example.data.db.GoldItemEntity.STATUS_RETURNED
+            }
+            if (hasSoldOrReturnedBatch) {
+                true
+            } else {
+                com.example.data.db.DatabaseTargetedQueries.hasModelFamilyInvoiceHistoryTargeted(
+                    salesInvoiceDao = salesInvoiceDao,
+                    familyBatches = familyBatches
+                )
+            }
+        }
+    }
+
+    suspend fun checkInventoryDeletePermission(
+        item: com.example.data.db.GoldItemEntity,
+        activeCartItems: List<com.example.data.model.InvoiceGoldItem>
+    ): com.example.data.util.InventoryStockChecker.DeleteDecision {
+        if (!ensureDbCompatible()) {
+            return com.example.data.util.InventoryStockChecker.DeleteDecision.Blocked(
+                reason = "دیتابیس آماده نیست."
+            )
+        }
+        return withContext(Dispatchers.IO) {
+            com.example.data.db.DatabaseTargetedQueries.checkInventoryDeletePermissionTargeted(
+                salesInvoiceDao = salesInvoiceDao,
+                item = item,
+                activeInvoiceCartItems = activeCartItems
+            )
+        }
+    }
+
+    suspend fun computeInventoryProtectionSetsTargeted(
+        allInventory: List<com.example.data.db.GoldItemEntity>,
+        activeCartItems: List<com.example.data.model.InvoiceGoldItem>
+    ): com.example.data.util.InventoryProtectionSnapshot {
+        if (!ensureDbCompatible() || allInventory.isEmpty()) {
+            return com.example.data.util.InventoryProtectionSnapshot()
+        }
+        return com.example.data.util.InventoryListProcessor.computeProtectionSetsTargetedAsync(
+            salesInvoiceDao = salesInvoiceDao,
+            allInventory = allInventory,
+            activeInvoiceCartItems = activeCartItems
+        )
+    }
+
+    private val _startupState = MutableStateFlow<StartupState>(StartupState.Initializing)
+    val startupState: StateFlow<StartupState> = _startupState.asStateFlow()
+
     private val _uiState = MutableStateFlow(CalculatorUiState())
     val uiState: StateFlow<CalculatorUiState> = _uiState.asStateFlow()
+
+    val themeUiState: StateFlow<ThemeUiState> = _uiState
+        .map { it.toThemeUiState() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, _uiState.value.toThemeUiState())
+
+    val homeChromeUiState: StateFlow<HomeChromeUiSlice> = _uiState
+        .map { it.toHomeChromeUiSlice() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, _uiState.value.toHomeChromeUiSlice())
+
+    val calcInputUiState: StateFlow<CalcInputUiSlice> = _uiState
+        .map { it.toCalcInputUiSlice() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, _uiState.value.toCalcInputUiSlice())
+
+    val calcResultUiState: StateFlow<CalcResultUiSlice> = _uiState
+        .map { it.toCalcResultUiSlice() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, _uiState.value.toCalcResultUiSlice())
+
+    val marketDashboardUiState: StateFlow<MarketDashboardUiSlice> = _uiState
+        .map { it.toMarketDashboardUiSlice() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, _uiState.value.toMarketDashboardUiSlice())
+
+    val homeSheetFlagsState: StateFlow<HomeSheetFlagsSlice> = _uiState
+        .map { it.toHomeSheetFlagsSlice() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, _uiState.value.toHomeSheetFlagsSlice())
+
+    private val _matchedScannedInventoryItem = MutableStateFlow<com.example.data.db.GoldItemEntity?>(null)
+    val matchedScannedInventoryItem: StateFlow<com.example.data.db.GoldItemEntity?> = _matchedScannedInventoryItem.asStateFlow()
 
     private val _toastEvents = MutableSharedFlow<String>()
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
@@ -277,47 +383,104 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     private val financialMutex = Mutex()
     private val isIssuingInvoiceInFlight = AtomicBoolean(false)
+    private val backgroundServicesInitialized = AtomicBoolean(false)
 
-    @Volatile
-    private var cachedInventoryList: List<com.example.data.db.GoldItemEntity> = emptyList()
+    private val startupCompatibilityDeferred: Deferred<Boolean>
 
     init {
-        _uiState.update { it.copy(updateUrl = com.example.data.util.StoreDetectionManager.getUpdateUrl(application)) }
-        viewModelScope.launch(Dispatchers.IO) {
+        startupCompatibilityDeferred = viewModelScope.async(Dispatchers.IO) {
+            try {
+                val app = getApplication<Application>()
+                val compat = AppDatabase.checkVersionCompatibility(app)
+                if (compat is AppDatabase.DatabaseCompatibility.DowngradeDetected) {
+                    _startupState.value = StartupState.DowngradeBlocked(
+                        onDiskVersion = compat.onDiskVersion,
+                        appVersion = compat.appVersion
+                    )
+                    return@async false
+                }
+
+                loadAppearanceSettingsIo(app)
+                ensureActive()
+                calculateNow()
+                _startupState.value = StartupState.Ready
+
+                launchPostReadyWork(app)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "Startup initialization failed: ${e::class.java.simpleName}")
+                _startupState.value = StartupState.Error(e.message ?: "خطا در راه‌اندازی برنامه")
+                false
+            }
+        }
+    }
+
+    suspend fun ensureDbCompatible(): Boolean = startupCompatibilityDeferred.await()
+
+    @Volatile
+    private var postReadyRecoveryJob: kotlinx.coroutines.Job? = null
+
+    private fun launchPostReadyWork(app: Application) {
+        postReadyRecoveryJob = viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             try {
                 inventoryDao.unlockAllInSaleItems()
                 inventoryDao.normalizeLegacyZeroQuantityWeightedItems()
                 inventoryDao.normalizeLegacyReturnedLocations()
-                com.example.data.util.ProductImageStorage.recoverInterruptedOperations(application, db, dbLock = financialMutex)
+                com.example.data.util.ProductImageStorage.recoverInterruptedOperations(app, db, dbLock = financialMutex)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w("GoldCalculatorViewModel", "Initial inventory normalization failed: ${e::class.java.simpleName}")
             }
+        }
+        loadGoldSpecsFromDb()
+        loadCachedPricesFromDb()
+        startMarket30SecondPolling()
+        checkRatingPrompt()
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(500L)
+            if (!isActive || !ensureDbCompatible()) return@launch
+            checkForAppUpdate()
+            fetchAdvertise()
+            preloadEconomicCalendar(force = true)
+        }
+    }
+
+    fun initializePostStartupBackgroundServices() {
+        if (!backgroundServicesInitialized.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
+            val app = getApplication<Application>()
             try {
-                inventoryFlow.collect { items ->
-                    cachedInventoryList = items
-                }
+                com.example.data.alert.NewsNotificationHelper.createNotificationChannel(app)
+                com.example.data.alert.PriceAlertNotificationHelper.createNotificationChannel(app)
+                com.example.data.alert.InvoiceReminderNotificationHelper.createNotificationChannel(app)
+                com.example.data.alert.ChequeReminderManager.createNotificationChannel(app)
+                com.example.data.alert.InvoiceReminderNotificationHelper.checkAndNotifyDueInvoices(app)
+                PriceAlertManager.syncScheduleWithDatabase(app)
+                com.example.data.alert.NewsAlertManager.schedulePeriodicCheck(app)
+                WidgetDataSyncHelper.schedulePeriodicSync(app)
+                WidgetDataSyncHelper.refreshAllWidgetProviders(app)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w("GoldCalculatorViewModel", "Inventory flow collection stopped: ${e::class.java.simpleName}")
+                Log.w("GoldCalculatorViewModel", "Post-startup background init failed: ${e::class.java.simpleName}")
             }
         }
-        loadAppearanceSettings()
-        initDefaultMarketItems()
-        loadGoldSpecsFromDb()
-        loadCachedPricesFromDb()
-        calculateNow()
-        startMarket30SecondPolling()
-        checkForAppUpdate()
-        fetchAdvertise()
-        checkRatingPrompt()
-        preloadEconomicCalendar(force = true)
     }
 
-    private fun initDefaultMarketItems() {
-        val items = MarketSymbols.ALL_SYMBOLS.map { sym ->
+    fun dismissWelcomeDialog() {
+        _uiState.update { it.copy(showWelcomeDialog = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            com.example.ui.screens.WelcomePreferences.markWelcomeAsSeen(getApplication())
+        }
+    }
+
+    private fun buildDefaultMarketItems(): List<MarketItem> {
+        return MarketSymbols.ALL_SYMBOLS.map { sym ->
             val points = listOf(
                 (sym.defaultPrice * 0.995).toFloat(),
                 (sym.defaultPrice * 0.998).toFloat(),
@@ -340,7 +503,6 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 fetchTimestamp = 0L
             )
         }
-        _uiState.update { it.copy(marketItems = items) }
     }
 
     /**
@@ -350,11 +512,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      */
     private fun loadCachedPricesFromDb() {
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             try {
                 val cachedList = marketPriceDao.getAllPrices()
                 if (cachedList.isNotEmpty()) {
                     val cachedMap = cachedList.associateBy { it.symbolKey }
-                    val currentItems = _uiState.value.marketItems
+                    val currentItems = _uiState.value.marketItems.ifEmpty { buildDefaultMarketItems() }
                     val updatedItems = currentItems.map { item ->
                         val key = item.symbolKey.ifEmpty { item.id }
                         val cached = cachedMap[key]
@@ -621,6 +784,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      */
     private fun startMarket30SecondPolling() {
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             while (isActive) {
                 delay(30_000L)
                 try {
@@ -666,6 +830,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      */
     private fun loadGoldSpecsFromDb() {
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             try {
                 val saved = goldSpecsDao.getSettings()
                 if (saved != null) {
@@ -1231,8 +1396,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update { it.copy(isSettingsOpen = open) }
     }
 
-    private fun loadAppearanceSettings() {
-        val app = getApplication<Application>()
+    private fun loadAppearanceSettingsIo(app: Application) {
         val dark = AppearancePreferences.isDarkTheme(app)
         val glass = AppearancePreferences.isGlassCards(app)
         val showIllustrations = AppearancePreferences.isShowMarketItemIllustrations(app)
@@ -1258,6 +1422,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 null
             }
         } else null
+        val bankAccounts = SellerProfilePreferences.getBankAccounts(app)
+        val resolvedUpdateUrl = com.example.data.util.StoreDetectionManager.getUpdateUrl(app)
+        val hasSeenWelcome = com.example.ui.screens.WelcomePreferences.hasSeenWelcome(app)
+        val defaultItems = if (_uiState.value.marketItems.isEmpty()) buildDefaultMarketItems() else _uiState.value.marketItems
         _uiState.update {
             it.copy(
                 isDarkTheme = dark,
@@ -1273,8 +1441,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 isSellerProfileEnabled = seller.isEnabled,
                 isSellerMode = isSeller,
                 mesghalPriceInput = if (isSeller) initialMesghal else "",
-                sellerBankAccounts = SellerProfilePreferences.getBankAccounts(app),
-                inventoryCategories = savedCategories ?: it.inventoryCategories
+                sellerBankAccounts = bankAccounts,
+                inventoryCategories = savedCategories ?: it.inventoryCategories,
+                updateUrl = resolvedUpdateUrl,
+                showWelcomeDialog = !hasSeenWelcome,
+                marketItems = defaultItems
             )
         }
     }
@@ -3472,10 +3643,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         if (cleanBarcode.isBlank()) return
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) return@launch
             val lookup = resolveInventoryItemByBarcodeOrSerialStrict(cleanBarcode)
             val item = when (lookup) {
                 is com.example.data.db.InventoryLookupResult.Found -> lookup.item
                 is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                    _matchedScannedInventoryItem.value = null
                     val msg = formatAmbiguousBarcodeMessage(cleanBarcode, lookup.matches.size)
                     _toastEvents.emit(msg)
                     withContext(Dispatchers.Main) {
@@ -3487,9 +3660,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 is com.example.data.db.InventoryLookupResult.NotFound -> null
             }
             if (item == null || !item.isActive) {
+                _matchedScannedInventoryItem.value = null
                 _toastEvents.emit("❌ کالا با بارکد «$cleanBarcode» در انبار یافت نشد!")
                 return@launch
             }
+            _matchedScannedInventoryItem.value = item
 
             // حفظ دقیق حروف بارکد کالای یافت‌شده تا در بارکدهای قدیمی متداخل (مثلاً zn-dup-99 در کنار ZN-DUP-99) به رکورد دیگر تغییر نکند
             val resolvedSerialBarcode = com.example.data.util.GoldBarcodeUtil.resolveMatchedActiveSerial(item, cleanBarcode)
@@ -3626,6 +3801,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun clearScannedBarcode() {
+        _matchedScannedInventoryItem.value = null
         _uiState.update { state ->
             state.copy(
                 scannedBarcode = null,
@@ -3703,15 +3879,31 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         val normActualBc = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(actualBarcode)
         var isPackagedBatchForCart = !isBuy && (isStandardCoin || isIngot || isParsian) && normActualBc.isNotBlank()
         if (!isBuy && actualBarcode.isNotBlank()) {
-            val invItem = when (val lookup = resolveInventoryItemFromListStrict(cachedInventoryList, actualBarcode)) {
-                is com.example.data.db.InventoryLookupResult.Found -> lookup.item
-                is com.example.data.db.InventoryLookupResult.Ambiguous -> {
-                    viewModelScope.launch {
-                        _toastEvents.emit(formatAmbiguousBarcodeMessage(actualBarcode, lookup.matches.size))
+            val cachedMatched = _matchedScannedInventoryItem.value
+            val invItem = if (cachedMatched != null && cachedMatched.isActive && (
+                    com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(cachedMatched, normActualBc) ||
+                        cachedMatched.barcode.trim().equals(actualBarcode.trim(), ignoreCase = true) ||
+                        cachedMatched.id.toString() == actualBarcode.trim()
+                    )
+            ) {
+                cachedMatched
+            } else {
+                when (val lookup = runBlocking(Dispatchers.IO) {
+                    if (!ensureDbCompatible()) {
+                        com.example.data.db.InventoryLookupResult.NotFound
+                    } else {
+                        resolveInventoryItemByBarcodeOrSerialStrict(actualBarcode)
                     }
-                    return
+                }) {
+                    is com.example.data.db.InventoryLookupResult.Found -> lookup.item
+                    is com.example.data.db.InventoryLookupResult.Ambiguous -> {
+                        viewModelScope.launch {
+                            _toastEvents.emit(formatAmbiguousBarcodeMessage(actualBarcode, lookup.matches.size))
+                        }
+                        return
+                    }
+                    is com.example.data.db.InventoryLookupResult.NotFound -> null
                 }
-                is com.example.data.db.InventoryLookupResult.NotFound -> null
             }
             if (invItem != null) {
                 if (com.example.data.util.GoldBarcodeUtil.isSpecificSerialSold(invItem, actualBarcode)) {
@@ -3863,6 +4055,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         } else {
             PersianFormatters.parseAmount(state.parsianUnitWeightInput).let { if (it > 0.0) it else 1.0 }
         }
+        _matchedScannedInventoryItem.value = null
         _uiState.update {
             it.copy(
                 invoiceGoldItems = updatedList,
@@ -6820,6 +7013,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         allowIncompleteBackup: Boolean = false,
         onProgress: (com.example.data.backup.ZipBackupManager.BackupProgress) -> Unit = {}
     ): com.example.data.backup.ZipBackupManager.ExportResult = withContext(Dispatchers.IO) {
+        if (!ensureDbCompatible()) {
+            throw IllegalStateException("نسخه دیتابیس با این نسخه برنامه سازگار نیست.")
+        }
+        postReadyRecoveryJob?.join()
         val app = getApplication<Application>()
         val opId = "vm_zip_export_${java.util.UUID.randomUUID()}"
         val finalFile = com.example.data.backup.ZipBackupManager.resolveDefaultBackupFile(app, outputFile)
@@ -7032,6 +7229,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         onComplete: (Boolean, String) -> Unit
     ): kotlinx.coroutines.Job {
         return viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) {
+                val incompatibleMsg = "⛔ نسخه دیتابیس با این نسخه برنامه سازگار نیست."
+                withContext(Dispatchers.Main) {
+                    onComplete(false, incompatibleMsg)
+                }
+                return@launch
+            }
+            postReadyRecoveryJob?.join()
             val context = getApplication<Application>()
             val restoreOpId = "restore_${java.util.UUID.randomUUID()}"
             if (!com.example.data.util.ProductImageStorage.tryAcquireRestoreSlot(restoreOpId)) {
@@ -7305,7 +7510,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
                     // بازیابی تنظیمات فروشگاه، لوگو، حساب‌های بانکی، کارتخوان‌ها، تخفیف‌ها، چاپ لیبل و دسته‌بندی‌ها
                     var settingsRestored = false
-                    storeSettings?.let { s ->
+                    storeSettings?.let { s: com.example.data.backup.DataBackupManager.StoreBackupSettings ->
                         settingsRestored = true
                         if (replaceExisting) {
                             SellerProfilePreferences.saveProfile(
@@ -7388,7 +7593,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 saveInventoryCategories(mergedCats)
                             }
                         }
-                        loadAppearanceSettings()
+                        loadAppearanceSettingsIo(context)
                     }
 
                     // پاک‌سازی تصاویر بدون ارجاع پس از Commit موفق (در حالت جایگزینی) + پاک‌سازی کش Coil + بازسازی Thumbnailها
@@ -7872,7 +8077,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private fun checkRatingPrompt() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val shouldShow = AppRatingPreferences.checkShouldShowRatingPrompt(getApplication())
             if (shouldShow) {
                 // Short delay so it appears smoothly after the UI is loaded

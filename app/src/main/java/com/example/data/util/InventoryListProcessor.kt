@@ -1,6 +1,7 @@
 package com.example.data.util
 
 import com.example.data.db.GoldItemEntity
+import com.example.data.db.SalesInvoiceDao
 import com.example.data.db.SalesInvoiceEntity
 import com.example.data.model.InvoiceGoldItem
 import com.example.ui.screens.MasterInventoryGroup
@@ -55,6 +56,12 @@ data class InventoryProtectionKey(
     val allSalesInvoices: List<SalesInvoiceEntity>
 )
 
+data class InventoryTargetedProtectionKey(
+    val allInventory: List<GoldItemEntity>,
+    val activeInvoiceCartItems: List<InvoiceGoldItem>,
+    val invoiceDbInvalidationTick: Long
+)
+
 /**
  * کلید ورودی‌های مؤثر در بررسی سابقه فاکتور مدل برای EditGoldItemDialog جهت ریست آنی Fail-Safe با هر تغییر کلید.
  */
@@ -75,6 +82,16 @@ object InventoryListProcessor {
         itemId: Long,
         currentKey: InventoryProtectionKey,
         validatedKey: InventoryProtectionKey?,
+        snapshot: InventoryProtectionSnapshot
+    ): Boolean {
+        if (validatedKey == null || validatedKey != currentKey) return true
+        return itemId in snapshot.blockedDeleteItemIds
+    }
+
+    fun resolveFailSafeDeleteBlocked(
+        itemId: Long,
+        currentKey: InventoryTargetedProtectionKey,
+        validatedKey: InventoryTargetedProtectionKey?,
         snapshot: InventoryProtectionSnapshot
     ): Boolean {
         if (validatedKey == null || validatedKey != currentKey) return true
@@ -550,6 +567,134 @@ object InventoryListProcessor {
             allInventory = allInventory,
             activeInvoiceCartItems = activeInvoiceCartItems,
             allSalesInvoices = allSalesInvoices
+        )
+    }
+
+    /**
+     * نسخه صفحه‌بندی‌شده و کم‌مصرف (بدون بارگذاری ۵۰٬۰۰۰ رکورد کامل SalesInvoiceEntity در Compose State):
+     * فقط ستون‌های سبک InvoiceDeleteCheckRow را در صفحات ۵۰۰ تایی می‌خواند و دقیقاً خروجی معادل computeProtectionSets تولید می‌کند.
+     */
+    suspend fun computeProtectionSetsTargetedAsync(
+        salesInvoiceDao: SalesInvoiceDao,
+        allInventory: List<GoldItemEntity>,
+        activeInvoiceCartItems: List<InvoiceGoldItem>
+    ): InventoryProtectionSnapshot = withContext(Dispatchers.IO) {
+        if (allInventory.isEmpty()) return@withContext InventoryProtectionSnapshot()
+
+        val cartTokens = HashSet<String>()
+        for (cartItem in activeInvoiceCartItems) {
+            for (serial in cartItem.resolvedSerialList()) {
+                val n = GoldBarcodeUtil.normalizeBarcodeToken(serial)
+                if (n.isNotBlank()) cartTokens.add(n)
+            }
+            val idPrefix = cartItem.id.substringBefore("_").trim()
+            if (idPrefix.isNotBlank()) {
+                val np = GoldBarcodeUtil.normalizeBarcodeToken(idPrefix)
+                if (np.isNotBlank()) cartTokens.add(np)
+            }
+        }
+
+        val activeNonVoidInvoiceNumbersLower = HashSet<String>()
+        val activeInvoiceItemTokens = HashSet<String>()
+
+        val pageSize = 500
+        var hasCursor = 0
+        var cursorTs = Long.MAX_VALUE
+        var cursorId = Long.MAX_VALUE
+        while (true) {
+            val page = salesInvoiceDao.getActiveSellDeleteCheckPage(
+                hasCursor = hasCursor,
+                cursorTimestamp = cursorTs,
+                cursorId = cursorId,
+                limit = pageSize
+            )
+            if (page.isEmpty()) break
+
+            for (row in page) {
+                if (row.invoiceType.equals("BUY", ignoreCase = true)) continue
+                if (row.isVoided && row.replacedByInvoiceNumber.isNotBlank()) continue
+
+                val parsedItems = if (row.itemsJson.isNotBlank()) {
+                    InvoiceGoldItem.listFromJson(row.itemsJson)
+                } else {
+                    emptyList()
+                }
+
+                val effectiveActiveItems = when {
+                    !row.isVoided -> parsedItems
+                    row.returnedItemsJson.isNotBlank() && parsedItems.isNotEmpty() -> {
+                        val retItems = InvoiceGoldItem.listFromJson(row.returnedItemsJson)
+                        InvoiceGoldItem.computeRemainingItemsAfterReturn(parsedItems, retItems)
+                    }
+                    else -> emptyList()
+                }
+
+                if (!row.isVoided) {
+                    val invNoLower = row.invoiceNumber.trim().lowercase(Locale.ROOT)
+                    if (invNoLower.isNotBlank()) {
+                        activeNonVoidInvoiceNumbersLower.add(invNoLower)
+                    }
+                }
+
+                for (entry in effectiveActiveItems) {
+                    for (serial in entry.resolvedSerialList()) {
+                        val n = GoldBarcodeUtil.normalizeBarcodeToken(serial)
+                        if (n.isNotBlank()) activeInvoiceItemTokens.add(n)
+                    }
+                    val idPrefix = entry.id.substringBefore("_").trim()
+                    if (idPrefix.isNotBlank()) {
+                        val np = GoldBarcodeUtil.normalizeBarcodeToken(idPrefix)
+                        if (np.isNotBlank()) activeInvoiceItemTokens.add(np)
+                    }
+                }
+            }
+
+            val lastRow = page.last()
+            hasCursor = 1
+            cursorTs = lastRow.timestamp
+            cursorId = lastRow.id
+            if (page.size < pageSize) break
+        }
+
+        val inCartIds = HashSet<Long>()
+        val blockedIds = HashSet<Long>()
+
+        for (item in allInventory) {
+            val needBarcodes = cartTokens.isNotEmpty() || activeInvoiceItemTokens.isNotEmpty()
+            val itemBarcodes = if (needBarcodes) GoldBarcodeUtil.resolveAllBatchBarcodes(item) else emptySet()
+
+            val isInCart = cartTokens.isNotEmpty() && itemBarcodes.any { it in cartTokens }
+            if (isInCart) {
+                inCartIds.add(item.id)
+            }
+
+            val isStatusBlocked = item.status == GoldItemEntity.STATUS_IN_MELTING ||
+                item.status == GoldItemEntity.STATUS_IN_SALE ||
+                item.status == GoldItemEntity.STATUS_IN_REPAIR ||
+                item.status == GoldItemEntity.STATUS_MELTED ||
+                item.status == "مسترد به سازنده"
+
+            if (isStatusBlocked || isInCart) {
+                blockedIds.add(item.id)
+                continue
+            }
+
+            val soldInvNoLower = item.soldInvoiceNumber.trim().lowercase(Locale.ROOT)
+            val linkedByInvNo = soldInvNoLower.isNotBlank() && soldInvNoLower in activeNonVoidInvoiceNumbersLower
+            if (linkedByInvNo) {
+                blockedIds.add(item.id)
+                continue
+            }
+
+            val linkedByItems = activeInvoiceItemTokens.isNotEmpty() && itemBarcodes.any { it in activeInvoiceItemTokens }
+            if (linkedByItems) {
+                blockedIds.add(item.id)
+            }
+        }
+
+        InventoryProtectionSnapshot(
+            inCartItemIds = inCartIds,
+            blockedDeleteItemIds = blockedIds
         )
     }
 

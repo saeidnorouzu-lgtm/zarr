@@ -620,8 +620,129 @@ object CustomerCreditCalculator {
         marketItems: List<MarketItem> = emptyList(),
         fallback18kPrice: Long = 0L
     ): CustomerFinancialDossier {
-        val customerCredits = allCredits
-            .filter { creditBelongsToCustomer(it, customer) }
+        val today18k = resolveToday18kPrice(marketItems = marketItems)
+            .let { if (it > 0L) it else fallback18kPrice.coerceAtLeast(0L) }
+        val matchedCredits = allCredits.filter { creditBelongsToCustomer(it, customer) }
+        val matchedInvoices = allInvoices.filter { invoiceBelongsToCustomer(it, customer) }
+        return buildDossierForMatchedRecords(
+            customer = customer,
+            matchedCredits = matchedCredits,
+            matchedInvoices = matchedInvoices,
+            marketItems = marketItems,
+            today18k = today18k
+        )
+    }
+
+    /**
+     * ساخت تک‌گذری پرونده مالی همه مشتریان در پیچیدگی O(N + C + I) روی Dispatchers.Default
+     * بدون تغییر در قواعد تطابق customerId / تلفن / نام با buildCustomerFinancialDossier.
+     */
+    suspend fun buildAllCustomerDossiersAsync(
+        allCustomers: List<CustomerEntity>,
+        allCredits: List<CustomerCreditEntity>,
+        allInvoices: List<SalesInvoiceEntity>,
+        marketItems: List<MarketItem> = emptyList(),
+        fallback18kPrice: Long = 0L
+    ): Map<Long, CustomerFinancialDossier> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+        if (allCustomers.isEmpty()) return@withContext emptyMap()
+
+        val today18k = resolveToday18kPrice(marketItems = marketItems)
+            .let { if (it > 0L) it else fallback18kPrice.coerceAtLeast(0L) }
+
+        val customerById = LinkedHashMap<Long, CustomerEntity>(allCustomers.size)
+        val customersByPhone = HashMap<String, MutableList<CustomerEntity>>(allCustomers.size)
+        val customersByNameBlankPhone = HashMap<String, MutableList<CustomerEntity>>()
+        val customersByNameAll = HashMap<String, MutableList<CustomerEntity>>(allCustomers.size)
+
+        for (cust in allCustomers) {
+            if (cust.id > 0L) {
+                customerById[cust.id] = cust
+            }
+            val normPhone = PersianFormatters.normalizeToEnglishDigits(cust.phone).trim()
+            val nameLower = cust.name.trim().lowercase(java.util.Locale.ROOT)
+            if (normPhone.isNotBlank()) {
+                customersByPhone.getOrPut(normPhone) { ArrayList(1) }.add(cust)
+            } else if (nameLower.isNotBlank()) {
+                customersByNameBlankPhone.getOrPut(nameLower) { ArrayList(1) }.add(cust)
+            }
+            if (nameLower.isNotBlank()) {
+                customersByNameAll.getOrPut(nameLower) { ArrayList(1) }.add(cust)
+            }
+        }
+
+        val creditsByCustomerId = HashMap<Long, MutableList<CustomerCreditEntity>>(allCustomers.size)
+        for (credit in allCredits) {
+            if (credit.customerId > 0L) {
+                if (customerById.containsKey(credit.customerId)) {
+                    creditsByCustomerId.getOrPut(credit.customerId) { ArrayList(2) }.add(credit)
+                }
+            } else {
+                val normPhone = PersianFormatters.normalizeToEnglishDigits(credit.customerPhone).trim()
+                val nameLower = credit.customerName.trim().lowercase(java.util.Locale.ROOT)
+                if (normPhone.isNotBlank()) {
+                    customersByPhone[normPhone]?.forEach { cust ->
+                        creditsByCustomerId.getOrPut(cust.id) { ArrayList(2) }.add(credit)
+                    }
+                    if (nameLower.isNotBlank()) {
+                        customersByNameBlankPhone[nameLower]?.forEach { cust ->
+                            creditsByCustomerId.getOrPut(cust.id) { ArrayList(2) }.add(credit)
+                        }
+                    }
+                } else if (nameLower.isNotBlank()) {
+                    customersByNameAll[nameLower]?.forEach { cust ->
+                        creditsByCustomerId.getOrPut(cust.id) { ArrayList(2) }.add(credit)
+                    }
+                }
+            }
+        }
+
+        val invoicesByCustomerId = HashMap<Long, MutableList<SalesInvoiceEntity>>(allCustomers.size)
+        for (inv in allInvoices) {
+            if (inv.customerId > 0L) {
+                if (customerById.containsKey(inv.customerId)) {
+                    invoicesByCustomerId.getOrPut(inv.customerId) { ArrayList(4) }.add(inv)
+                }
+            } else {
+                val normPhone = PersianFormatters.normalizeToEnglishDigits(inv.customerPhone).trim()
+                val nameLower = inv.customerName.trim().lowercase(java.util.Locale.ROOT)
+                if (normPhone.isNotBlank()) {
+                    customersByPhone[normPhone]?.forEach { cust ->
+                        invoicesByCustomerId.getOrPut(cust.id) { ArrayList(4) }.add(inv)
+                    }
+                    if (nameLower.isNotBlank()) {
+                        customersByNameBlankPhone[nameLower]?.forEach { cust ->
+                            invoicesByCustomerId.getOrPut(cust.id) { ArrayList(4) }.add(inv)
+                        }
+                    }
+                } else if (nameLower.isNotBlank()) {
+                    customersByNameAll[nameLower]?.forEach { cust ->
+                        invoicesByCustomerId.getOrPut(cust.id) { ArrayList(4) }.add(inv)
+                    }
+                }
+            }
+        }
+
+        val result = LinkedHashMap<Long, CustomerFinancialDossier>(allCustomers.size)
+        for (cust in allCustomers) {
+            result[cust.id] = buildDossierForMatchedRecords(
+                customer = cust,
+                matchedCredits = creditsByCustomerId[cust.id] ?: emptyList(),
+                matchedInvoices = invoicesByCustomerId[cust.id] ?: emptyList(),
+                marketItems = marketItems,
+                today18k = today18k
+            )
+        }
+        result
+    }
+
+    private fun buildDossierForMatchedRecords(
+        customer: CustomerEntity,
+        matchedCredits: List<CustomerCreditEntity>,
+        matchedInvoices: List<SalesInvoiceEntity>,
+        marketItems: List<MarketItem>,
+        today18k: Long
+    ): CustomerFinancialDossier {
+        val customerCredits = matchedCredits
             .sortedWith(compareBy<CustomerCreditEntity> {
                 when (it.status) {
                     CustomerCreditEntity.STATUS_ACTIVE -> 0
@@ -633,8 +754,6 @@ object CustomerCreditCalculator {
         val activeCredits = customerCredits.filter { isCreditCurrentlyActive(it) }
         val consumedCredits = customerCredits.filter { it.status == CustomerCreditEntity.STATUS_CONSUMED }
 
-        val today18k = resolveToday18kPrice(marketItems = marketItems)
-            .let { if (it > 0L) it else fallback18kPrice.coerceAtLeast(0L) }
         var activeWeightTotalBd = BigDecimal.ZERO
         var activeOriginalTotal = 0L
         var activeRevaluedTotal = 0L
@@ -660,8 +779,7 @@ object CustomerCreditCalculator {
             }
         }
 
-        val customerInvoices = allInvoices
-            .filter { invoiceBelongsToCustomer(it, customer) }
+        val customerInvoices = matchedInvoices
             .sortedByDescending { it.timestamp }
 
         var activeSellCount = 0

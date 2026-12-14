@@ -76,8 +76,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -139,8 +140,8 @@ fun ChequeManagementBottomSheet(
     val context = LocalContext.current
     val density = LocalDensity.current
 
-    val allCheques by viewModel.chequesFlow.collectAsState(initial = emptyList())
-    val allCustomers by viewModel.customersFlow.collectAsState(initial = emptyList())
+    val allCheques by viewModel.chequesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val allCustomers by viewModel.customersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var selectedTypeFilter by remember { mutableStateOf("همه") } // همه, دریافتی, پرداختی
     var selectedStatusFilter by remember { mutableStateOf("همه") } // همه, در جریان, پاس شده, برگشتی, خرج شده
@@ -166,49 +167,67 @@ fun ChequeManagementBottomSheet(
     }
     val effectiveNavBarInset = maxOf(systemBottomInset, navBottom, realNavBarBottomDp).let { if (it > 0.dp) it else 48.dp }
 
-    // فیلتر کردن چک‌ها
-    val filteredCheques = remember(allCheques, selectedTypeFilter, selectedStatusFilter, searchQuery) {
-        allCheques.filter { cheque ->
-            val matchesType = when (selectedTypeFilter) {
-                ChequeEntity.TYPE_RECEIVABLE -> cheque.type == ChequeEntity.TYPE_RECEIVABLE
-                ChequeEntity.TYPE_PAYABLE -> cheque.type == ChequeEntity.TYPE_PAYABLE
-                else -> true
-            }
-            val matchesStatus = when (selectedStatusFilter) {
-                "همه" -> true
-                else -> cheque.status == selectedStatusFilter
-            }
-            val q = searchQuery.trim()
-            val matchesQuery = if (q.isBlank()) true else {
-                cheque.accountHolder.contains(q, ignoreCase = true) ||
-                cheque.chequeNumber.contains(q, ignoreCase = true) ||
-                cheque.bankName.contains(q, ignoreCase = true) ||
-                cheque.description.contains(q, ignoreCase = true)
-            }
-            matchesType && matchesStatus && matchesQuery
-        }
-    }
+    // فیلتر و محاسبه تک‌گذری آمار چک‌ها روی Dispatchers.Default بدون مسدود کردن Main Thread
+    var filteredCheques by remember { mutableStateOf<List<ChequeEntity>>(emptyList()) }
+    var totalReceivableInProgress by remember { mutableStateOf(0L) }
+    var totalPayableInProgress by remember { mutableStateOf(0L) }
+    var todayDueCheques by remember { mutableStateOf<List<ChequeEntity>>(emptyList()) }
+    var upcomingDueCheques by remember { mutableStateOf<List<ChequeEntity>>(emptyList()) }
 
-    // آمارهای کلیدی
-    val totalReceivableInProgress = remember(allCheques) {
-        allCheques.filter { it.type == ChequeEntity.TYPE_RECEIVABLE && it.status == ChequeEntity.STATUS_IN_PROGRESS }
-            .sumOf { it.amount }
-    }
-    val totalPayableInProgress = remember(allCheques) {
-        allCheques.filter { it.type == ChequeEntity.TYPE_PAYABLE && it.status == ChequeEntity.STATUS_IN_PROGRESS }
-            .sumOf { it.amount }
-    }
-    val todayDueCheques = remember(allCheques) {
-        allCheques.filter {
-            it.status == ChequeEntity.STATUS_IN_PROGRESS &&
-            PersianFormatters.calculateDaysRemainingToShamsiDate(it.dueDateShamsi) == 0
+    LaunchedEffect(allCheques, selectedTypeFilter, selectedStatusFilter, searchQuery) {
+        val q = searchQuery.trim()
+        val typeFilter = selectedTypeFilter
+        val statusFilter = selectedStatusFilter
+        val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val filtered = ArrayList<ChequeEntity>(allCheques.size)
+            var recInProg = 0L
+            var payInProg = 0L
+            val todayDue = ArrayList<ChequeEntity>()
+            val upcomingDue = ArrayList<ChequeEntity>()
+
+            for (cheque in allCheques) {
+                if (cheque.status == ChequeEntity.STATUS_IN_PROGRESS) {
+                    if (cheque.type == ChequeEntity.TYPE_RECEIVABLE) {
+                        recInProg += cheque.amount
+                    } else if (cheque.type == ChequeEntity.TYPE_PAYABLE) {
+                        payInProg += cheque.amount
+                    }
+                    val daysRemaining = PersianFormatters.calculateDaysRemainingToShamsiDate(cheque.dueDateShamsi)
+                    if (daysRemaining == 0) {
+                        todayDue.add(cheque)
+                    } else if (daysRemaining in 1..3) {
+                        upcomingDue.add(cheque)
+                    }
+                }
+
+                val matchesType = when (typeFilter) {
+                    ChequeEntity.TYPE_RECEIVABLE -> cheque.type == ChequeEntity.TYPE_RECEIVABLE
+                    ChequeEntity.TYPE_PAYABLE -> cheque.type == ChequeEntity.TYPE_PAYABLE
+                    else -> true
+                }
+                if (!matchesType) continue
+                if (statusFilter != "همه" && cheque.status != statusFilter) continue
+                val matchesQuery = if (q.isBlank()) true else {
+                    cheque.accountHolder.contains(q, ignoreCase = true) ||
+                        cheque.chequeNumber.contains(q, ignoreCase = true) ||
+                        cheque.bankName.contains(q, ignoreCase = true) ||
+                        cheque.description.contains(q, ignoreCase = true)
+                }
+                if (matchesQuery) {
+                    filtered.add(cheque)
+                }
+            }
+            Triple(
+                filtered,
+                recInProg to payInProg,
+                todayDue to upcomingDue
+            )
         }
-    }
-    val upcomingDueCheques = remember(allCheques) {
-        allCheques.filter {
-            it.status == ChequeEntity.STATUS_IN_PROGRESS &&
-            PersianFormatters.calculateDaysRemainingToShamsiDate(it.dueDateShamsi) in 1..3
-        }
+        filteredCheques = result.first
+        totalReceivableInProgress = result.second.first
+        totalPayableInProgress = result.second.second
+        todayDueCheques = result.third.first
+        upcomingDueCheques = result.third.second
     }
 
     Dialog(

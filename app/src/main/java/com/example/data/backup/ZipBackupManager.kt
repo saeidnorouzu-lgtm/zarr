@@ -157,6 +157,7 @@ object ZipBackupManager {
         val writeJsonMs: Long
     ) {
         fun cleanupTempFile() {
+            ProductImageStorage.unregisterActiveBackupTempFile(tempBackupJsonFile)
             runCatching { tempBackupJsonFile.delete() }
         }
     }
@@ -170,6 +171,7 @@ object ZipBackupManager {
         val totalImagesBytes: Long
     ) {
         fun cleanupTempFile() {
+            ProductImageStorage.unregisterActiveBackupTempFile(tempBackupJsonFile)
             runCatching { tempBackupJsonFile.delete() }
         }
     }
@@ -408,6 +410,7 @@ object ZipBackupManager {
     ): JsonSnapshotResult {
         if (!workDir.exists()) workDir.mkdirs()
         val tempBackupJsonFile = File(workDir, "export_backup_${UUID.randomUUID()}.json.tmp")
+        ProductImageStorage.registerActiveBackupTempFile(tempBackupJsonFile)
         val t0Ns = System.nanoTime()
         try {
             currentCoroutineContext().ensureActive()
@@ -450,9 +453,11 @@ object ZipBackupManager {
                 writeJsonMs = writeJsonMs
             )
         } catch (e: CancellationException) {
+            ProductImageStorage.unregisterActiveBackupTempFile(tempBackupJsonFile)
             runCatching { tempBackupJsonFile.delete() }
             throw e
         } catch (e: Exception) {
+            ProductImageStorage.unregisterActiveBackupTempFile(tempBackupJsonFile)
             runCatching { tempBackupJsonFile.delete() }
             throw e
         }
@@ -561,6 +566,7 @@ object ZipBackupManager {
             if (needsRewrite) {
                 val tRewriteStart = System.nanoTime()
                 val rewrittenTempFile = File(workDir, "export_backup_rewritten_${UUID.randomUUID()}.json.tmp")
+                ProductImageStorage.registerActiveBackupTempFile(rewrittenTempFile)
                 try {
                     val availRewrite = getAvailableStorageBytes(workDir)
                     val diskAllowanceForRewrite = if (availRewrite == Long.MAX_VALUE) {
@@ -582,8 +588,10 @@ object ZipBackupManager {
                     activeJsonFile = rewrittenTempFile
                     activeJsonSize = newBytes
                     activeJsonSha256 = newSha
+                    ProductImageStorage.unregisterActiveBackupTempFile(oldFile)
                     runCatching { oldFile.delete() }
                 } catch (e: Exception) {
+                    ProductImageStorage.unregisterActiveBackupTempFile(rewrittenTempFile)
                     runCatching { rewrittenTempFile.delete() }
                     throw e
                 }
@@ -648,10 +656,12 @@ object ZipBackupManager {
                 totalImagesBytes = totalImagesBytes
             )
         } catch (e: CancellationException) {
+            ProductImageStorage.unregisterActiveBackupTempFile(activeJsonFile)
             runCatching { activeJsonFile.delete() }
             runCatching { snapshot.cleanupTempFile() }
             throw e
         } catch (e: Exception) {
+            ProductImageStorage.unregisterActiveBackupTempFile(activeJsonFile)
             runCatching { activeJsonFile.delete() }
             runCatching { snapshot.cleanupTempFile() }
             throw e
@@ -697,6 +707,7 @@ object ZipBackupManager {
         val backupDir = finalFile.parentFile ?: throw IllegalStateException("مسیر پوشه فایل پشتیبان نامعتبر است.")
         if (!backupDir.exists()) backupDir.mkdirs()
         val tempZipFile = File(backupDir, "${finalFile.name}.${System.nanoTime()}.tmp")
+        ProductImageStorage.registerActiveBackupTempFile(tempZipFile)
         val tZipStartNs = System.nanoTime()
 
         try {
@@ -819,6 +830,7 @@ object ZipBackupManager {
             runCatching { tempZipFile.delete() }
             throw e
         } finally {
+            ProductImageStorage.unregisterActiveBackupTempFile(tempZipFile)
             bundle.cleanupTempFile()
         }
     }

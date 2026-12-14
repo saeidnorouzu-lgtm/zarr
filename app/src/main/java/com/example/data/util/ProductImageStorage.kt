@@ -89,6 +89,7 @@ object ProductImageStorage {
     private val displayModelCache = LruCache<String, ResolvedImageModel>(MAX_DISPLAY_CACHE_ENTRIES)
     private val inFlightThumbGenerations = ConcurrentHashMap<String, CompletableFuture<File?>>()
     private val activeThumbTempPaths = ConcurrentHashMap.newKeySet<String>()
+    private val activeBackupTempFileNames = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var cachedFilesDirAbsPath: String? = null
@@ -140,6 +141,14 @@ object ProductImageStorage {
 
     fun unregisterActiveStagingDir(dir: File) {
         activeStagingDirNames.remove(dir.name)
+    }
+
+    fun registerActiveBackupTempFile(file: File) {
+        activeBackupTempFileNames.add(file.name)
+    }
+
+    fun unregisterActiveBackupTempFile(file: File) {
+        activeBackupTempFileNames.remove(file.name)
     }
 
     fun tryAcquireRestoreSlot(operationId: String): Boolean =
@@ -1485,7 +1494,7 @@ object ProductImageStorage {
         val cacheBackupDir = File(context.cacheDir, "backups")
         if (cacheBackupDir.exists()) {
             cacheBackupDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.endsWith(".tmp")) {
+                if (f.isFile && f.name.endsWith(".tmp") && !activeBackupTempFileNames.contains(f.name)) {
                     f.delete()
                 }
             }

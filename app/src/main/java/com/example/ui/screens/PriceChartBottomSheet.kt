@@ -116,6 +116,9 @@ import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.LocalAppColors
 import com.example.ui.theme.RubyRed
 import com.example.ui.theme.TextPrimary
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -191,33 +194,36 @@ fun PriceChartBottomSheet(
         }
     }
 
-    // Real-time 30-second polling while chart is open
-    LaunchedEffect(symbolKey, apiPeriod) {
+    // Real-time 30-second polling while chart is open and lifecycle is at least STARTED
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, symbolKey, apiPeriod) {
         if (periodCache.containsKey(apiPeriod)) {
             chartData = periodCache[apiPeriod]
             isLoading = false
         } else {
             isLoading = true
         }
-        while (isActive) {
-            val response = GoldChartApiClient.fetchChartData(
-                symbol = symbolKey,
-                period = apiPeriod,
-                fallbackBasePrice = basePrice
-            )
-            chartData = response
-            if (response.isSuccess && response.points.isNotEmpty()) {
-                periodCache[apiPeriod] = response
-            }
-            if (apiPeriod == "24h" && response.isSuccess && response.points.isNotEmpty()) {
-                today24hChartData = response
-            }
-            isLoading = false
-            val now = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
-            lastUpdatedTime = PersianFormatters.toPersianDigits(now)
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                val response = GoldChartApiClient.fetchChartData(
+                    symbol = symbolKey,
+                    period = apiPeriod,
+                    fallbackBasePrice = basePrice
+                )
+                chartData = response
+                if (response.isSuccess && response.points.isNotEmpty()) {
+                    periodCache[apiPeriod] = response
+                }
+                if (apiPeriod == "24h" && response.isSuccess && response.points.isNotEmpty()) {
+                    today24hChartData = response
+                }
+                isLoading = false
+                val now = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+                lastUpdatedTime = PersianFormatters.toPersianDigits(now)
 
-            // Wait exactly 30 seconds before next auto refresh
-            delay(30_000L)
+                // Wait exactly 30 seconds before next auto refresh
+                delay(30_000L)
+            }
         }
     }
 

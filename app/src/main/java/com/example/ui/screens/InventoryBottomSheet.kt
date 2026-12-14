@@ -130,8 +130,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.util.InventoryReportUtil
 import com.example.data.util.ShareUtil
 import com.example.ui.components.IngotWeightSpinner
@@ -259,10 +259,10 @@ fun InventoryBottomSheet(
     onDismiss: () -> Unit
 ) {
     val colors = LocalAppColors.current
-    val uiState by viewModel.uiState.collectAsState()
-    val allInventory by viewModel.inventoryFlow.collectAsState(initial = emptyList())
-    val allSalesInvoices by viewModel.salesInvoicesFlow.collectAsState(initial = emptyList())
-    val allMeltBatches by viewModel.meltBatchesFlow.collectAsState(initial = emptyList())
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val allInventory by viewModel.inventoryFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val invoiceDbInvalidationTick by viewModel.salesInvoicesInvalidationFlow.collectAsStateWithLifecycle(initialValue = 0L)
+    val allMeltBatches by viewModel.meltBatchesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true
     )
@@ -381,21 +381,20 @@ fun InventoryBottomSheet(
         )
     }
 
-    // محاسبه O(N + M) اقلام داخل سبد فروش و مسدودیت حذف روی Dispatchers.Default با رفتار Fail-Safe در بارگذاری اولیه و هر تغییر ورودی
-    val currentProtectionKey = remember(allInventory, uiState.invoiceGoldItems, allSalesInvoices) {
-        InventoryProtectionKey(
+    // محاسبه O(N + M) اقلام داخل سبد فروش و مسدودیت حذف به صورت صفحه‌بندی‌شده بدون بارگذاری ۵۰٬۰۰۰ فاکتور در Compose State
+    val currentProtectionKey = remember(allInventory, uiState.invoiceGoldItems, invoiceDbInvalidationTick) {
+        com.example.data.util.InventoryTargetedProtectionKey(
             allInventory = allInventory,
             activeInvoiceCartItems = uiState.invoiceGoldItems,
-            allSalesInvoices = allSalesInvoices
+            invoiceDbInvalidationTick = invoiceDbInvalidationTick
         )
     }
     var protectionSnapshot by remember { mutableStateOf(InventoryProtectionSnapshot()) }
-    var validatedProtectionKey by remember { mutableStateOf<InventoryProtectionKey?>(null) }
+    var validatedProtectionKey by remember { mutableStateOf<com.example.data.util.InventoryTargetedProtectionKey?>(null) }
     LaunchedEffect(currentProtectionKey) {
-        val result = InventoryListProcessor.computeProtectionSetsAsync(
+        val result = viewModel.computeInventoryProtectionSetsTargeted(
             allInventory = currentProtectionKey.allInventory,
-            activeInvoiceCartItems = currentProtectionKey.activeInvoiceCartItems,
-            allSalesInvoices = currentProtectionKey.allSalesInvoices
+            activeCartItems = currentProtectionKey.activeInvoiceCartItems
         )
         protectionSnapshot = result
         validatedProtectionKey = currentProtectionKey
@@ -1446,40 +1445,33 @@ fun InventoryBottomSheet(
     // دیالوگ ویرایش مشخصات مدل اصلی (عکس، دسته‌بندی، عنوان مدل، سازنده، توضیحات)
     if (itemToEdit != null) {
         val targetModel = itemToEdit!!
-        // بررسی تاریخچه فاکتور مدل خارج از Main Thread با رفتار Fail-Safe روی بارگذاری اولیه و هر تغییر کلید:
-        // با هر تغییر targetModel/allInventory/allSalesInvoices، بلافاصله historyValidation?.first != historyKey
-        // برقرار شده و تا تکمیل بررسی جدید در Dispatchers.Default مقدار امن true (قفل فیلدهای حساس) اعمال می‌شود.
-        val historyCheckKey = remember(targetModel, allInventory, allSalesInvoices) {
-            InventoryEditHistoryKey(
-                targetModel = targetModel,
-                allInventory = allInventory,
-                allSalesInvoices = allSalesInvoices
-            )
-        }
-        var historyValidation by remember {
-            mutableStateOf<Pair<InventoryEditHistoryKey, Boolean>?>(null)
-        }
-        LaunchedEffect(historyCheckKey) {
-            historyValidation = null
-            val resolved = InventoryListProcessor.computeHasInvoiceHistoryForModelAsync(
-                targetModel = historyCheckKey.targetModel,
-                allInventory = historyCheckKey.allInventory,
-                allSalesInvoices = historyCheckKey.allSalesInvoices
-            )
-            historyValidation = historyCheckKey to resolved
-        }
-        val hasInvoiceHistoryForModel = InventoryListProcessor.resolveFailSafeHasInvoiceHistory(
-            currentKey = historyCheckKey,
-            validatedKey = historyValidation?.first,
-            resolvedValue = historyValidation?.second
-        )
-
         val targetFamilyId = remember(targetModel) {
             if (targetModel.parentId > 0L) targetModel.parentId else targetModel.id
         }
         val targetFamilyBatches = remember(targetFamilyId, allInventory) {
             allInventory.filter { (if (it.parentId > 0L) it.parentId else it.id) == targetFamilyId }
         }
+        val batchesForHistoryCheck = remember(targetFamilyBatches, targetModel) {
+            targetFamilyBatches.ifEmpty { listOf(targetModel) }
+        }
+        // بررسی هدفمند تاریخچه فاکتور مدل خارج از Main Thread با رفتار Fail-Safe روی بارگذاری اولیه و هر تغییر کلید
+        val historyCheckKey = remember(targetModel, batchesForHistoryCheck, invoiceDbInvalidationTick) {
+            Triple(targetModel, batchesForHistoryCheck, invoiceDbInvalidationTick)
+        }
+        var historyValidation by remember {
+            mutableStateOf<Pair<Triple<GoldItemEntity, List<GoldItemEntity>, Long>, Boolean>?>(null)
+        }
+        LaunchedEffect(historyCheckKey) {
+            historyValidation = null
+            val resolved = viewModel.checkModelFamilyHasInvoiceHistory(historyCheckKey.second)
+            historyValidation = historyCheckKey to resolved
+        }
+        val hasInvoiceHistoryForModel = if (historyValidation?.first == historyCheckKey) {
+            historyValidation?.second ?: true
+        } else {
+            true
+        }
+
         val initialModelActive = remember(targetFamilyBatches, targetModel) {
             if (targetFamilyBatches.isNotEmpty()) targetFamilyBatches.any { it.isActive } else targetModel.isActive
         }
@@ -1781,12 +1773,25 @@ fun InventoryBottomSheet(
     // دیالوگ تایید یا مسدودسازی حذف کالا
     if (itemToDelete != null) {
         val targetDel = itemToDelete!!
-        val deleteDecision = remember(targetDel, uiState.invoiceGoldItems, allSalesInvoices) {
-            InventoryStockChecker.checkDeletePermission(
-                item = targetDel,
-                activeInvoiceCartItems = uiState.invoiceGoldItems,
-                allSalesInvoices = allSalesInvoices
+        val deleteCheckKey = remember(targetDel, uiState.invoiceGoldItems, invoiceDbInvalidationTick) {
+            Triple(targetDel, uiState.invoiceGoldItems, invoiceDbInvalidationTick)
+        }
+        var deleteValidation by remember {
+            mutableStateOf<Pair<Triple<GoldItemEntity, List<com.example.data.model.InvoiceGoldItem>, Long>, InventoryStockChecker.DeleteDecision>?>(null)
+        }
+        LaunchedEffect(deleteCheckKey) {
+            deleteValidation = null
+            val resolved = viewModel.checkInventoryDeletePermission(
+                item = deleteCheckKey.first,
+                activeCartItems = deleteCheckKey.second
             )
+            deleteValidation = deleteCheckKey to resolved
+        }
+        val isDeleteDecisionReady = deleteValidation?.first == deleteCheckKey && isProtectionReadyForCurrentState
+        val deleteDecision = if (isDeleteDecisionReady) {
+            deleteValidation!!.second
+        } else {
+            InventoryStockChecker.DeleteDecision.Allowed()
         }
         if (deleteDecision is InventoryStockChecker.DeleteDecision.Blocked) {
             AlertDialog(
@@ -1861,11 +1866,11 @@ fun InventoryBottomSheet(
                 confirmButton = {
                     Button(
                         onClick = {
-                            if (!isProtectionReadyForCurrentState) return@Button
+                            if (!isDeleteDecisionReady) return@Button
                             viewModel.deleteInventoryItem(targetDel.id)
                             itemToDelete = null
                         },
-                        enabled = isProtectionReadyForCurrentState,
+                        enabled = isDeleteDecisionReady,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
                     ) {
                         Text("حذف قطعی", color = Color.White)
@@ -1918,8 +1923,9 @@ fun InventoryBottomSheet(
         )
     }
 
-    // دیالوگ سوابق فاکتورهای صادر شده این کالا
+    // دیالوگ سوابق فاکتورهای صادر شده این کالا (جمع‌آوری جریان فاکتورها فقط هنگام باز بودن دیالوگ)
     if (itemForInvoiceHistory != null) {
+        val historyDialogSalesInvoices by viewModel.salesInvoicesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         val targetHistoryItem = itemForInvoiceHistory!!
         val targetFamilyId = if (targetHistoryItem.parentId > 0L) targetHistoryItem.parentId else targetHistoryItem.id
         val historyTargetBatches = remember(targetHistoryItem, allInventory, invoiceHistoryIncludeFamily) {
@@ -1935,7 +1941,7 @@ fun InventoryBottomSheet(
         ItemInvoicesHistoryDialog(
             item = targetHistoryItem,
             targetBatches = historyTargetBatches,
-            allInvoices = allSalesInvoices,
+            allInvoices = historyDialogSalesInvoices,
             onDismiss = { itemForInvoiceHistory = null }
         )
     }
@@ -1983,12 +1989,13 @@ fun InventoryBottomSheet(
         )
     }
 
-    // دیالوگ کارتکس و شجره‌نامه جامع مدل کالا
+    // دیالوگ کارتکس و شجره‌نامه جامع مدل کالا (جمع‌آوری جریان فاکتورها فقط هنگام باز بودن کارتکس)
     if (itemForKardex != null) {
+        val kardexSalesInvoices by viewModel.salesInvoicesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         ModelKardexDialog(
             modelTitle = itemForKardex!!.title,
             allInventory = allInventory,
-            allSalesInvoices = allSalesInvoices,
+            allSalesInvoices = kardexSalesInvoices,
             activeInvoiceCartItems = uiState.invoiceGoldItems,
             targetItem = itemForKardex,
             systemBottomInset = effectiveNavBarInset,

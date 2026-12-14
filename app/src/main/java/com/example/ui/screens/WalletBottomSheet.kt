@@ -272,6 +272,64 @@ fun calculateItemLiveSellValue(
     return MoneyMath.applyMarketBuyDeduction(rawValue)
 }
 
+private data class WalletPortfolioSummary(
+    val goldGrams: Double = 0.0,
+    val coinsCount: Double = 0.0,
+    val currencyTotal: Double = 0.0,
+    val silverGrams: Double = 0.0,
+    val totalSellValue: Long = 0L,
+    val totalPurchaseCost: Long = 0L
+)
+
+private fun computeWalletPortfolioSummary(
+    historyList: List<CalculationEntity>,
+    marketItems: List<MarketItem>,
+    currentLive18kPrice: Long
+): WalletPortfolioSummary {
+    if (historyList.isEmpty()) return WalletPortfolioSummary()
+    val goldWeights = ArrayList<Double>(historyList.size)
+    val coinWeights = ArrayList<Double>()
+    val currencyWeights = ArrayList<Double>()
+    val silverWeights = ArrayList<Double>()
+    var totalSellValue = 0L
+    var totalPurchaseCost = 0L
+
+    for (item in historyList) {
+        val key = item.goldTypeKey.uppercase()
+        val coinKey = item.coinTypeKey.uppercase()
+        val type = item.goldType
+        val isParsianAsset = key == "COIN_PARSIAN" || coinKey == "PARSIAN" || type.contains("پارسیان")
+        val isGoldAsset = key.contains("GOLD") || key == "" || key == "GOLD_18K" || key == "GOLD_24K" ||
+            key == "GOLD_MELTED" || key == "GOLD_NO_WAGE" || key == "GOLD_INGOT" || key == "GOLD_CUSTOM"
+
+        if ((isParsianAsset || (isGoldAsset && !type.contains("سکه"))) &&
+            !type.contains("دلار") && !type.contains("یورو") && !type.contains("تتر") && !type.contains("درهم") && !type.contains("لیر") && !type.contains("نقره")
+        ) {
+            goldWeights.add(item.weight)
+        }
+        if ((key.contains("COIN") || type.contains("سکه")) && !isParsianAsset) {
+            coinWeights.add(item.weight)
+        }
+        if (key.contains("CURRENCY") || type.contains("دلار") || type.contains("یورو") || type.contains("تتر") || type.contains("درهم") || type.contains("لیر")) {
+            currencyWeights.add(item.weight)
+        }
+        if (key == "SILVER" || type.contains("نقره")) {
+            silverWeights.add(item.weight)
+        }
+        totalSellValue += calculateItemLiveSellValue(item, marketItems, currentLive18kPrice)
+        totalPurchaseCost += item.finalSellPrice
+    }
+
+    return WalletPortfolioSummary(
+        goldGrams = MoneyMath.sumWeights(goldWeights),
+        coinsCount = MoneyMath.sumWeights(coinWeights),
+        currencyTotal = MoneyMath.sumWeights(currencyWeights),
+        silverGrams = MoneyMath.sumWeights(silverWeights),
+        totalSellValue = totalSellValue,
+        totalPurchaseCost = totalPurchaseCost
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WalletBottomSheet(
@@ -290,63 +348,33 @@ fun WalletBottomSheet(
     var isCloudBackupOpen by remember { mutableStateOf(false) }
     val walletExportController = com.example.data.util.rememberDocumentExportController()
 
-    // تفکیک دقیق انواع دارایی‌ها برای نمایش در خلاصه سبد
+    // تفکیک دقیق انواع دارایی‌ها برای نمایش در خلاصه سبد (برای لیست‌های بزرگ روی Dispatchers.Default)
     val hasItems = historyList.isNotEmpty()
-
-    val goldGrams = MoneyMath.sumWeights(
-        historyList.filter {
-            val key = it.goldTypeKey.uppercase()
-            val coinKey = it.coinTypeKey.uppercase()
-            val type = it.goldType
-            val isParsianAsset = key == "COIN_PARSIAN" || coinKey == "PARSIAN" || type.contains("پارسیان")
-            val isGoldAsset = key.contains("GOLD") || key == "" || key == "GOLD_18K" || key == "GOLD_24K" ||
-                key == "GOLD_MELTED" || key == "GOLD_NO_WAGE" || key == "GOLD_INGOT" || key == "GOLD_CUSTOM"
-            (isParsianAsset || (isGoldAsset && !type.contains("سکه"))) &&
-                !type.contains("دلار") && !type.contains("یورو") && !type.contains("تتر") && !type.contains("درهم") && !type.contains("لیر") && !type.contains("نقره")
-        }.map { it.weight }
-    )
-
-    val coinsCount = MoneyMath.sumWeights(
-        historyList.filter {
-            val key = it.goldTypeKey.uppercase()
-            val coinKey = it.coinTypeKey.uppercase()
-            val type = it.goldType
-            val isParsianAsset = key == "COIN_PARSIAN" || coinKey == "PARSIAN" || type.contains("پارسیان")
-            (key.contains("COIN") || type.contains("سکه")) && !isParsianAsset
-        }.map { it.weight }
-    )
-
-    val currencyTotal = MoneyMath.sumWeights(
-        historyList.filter {
-            val key = it.goldTypeKey.uppercase()
-            val type = it.goldType
-            key.contains("CURRENCY") || type.contains("دلار") || type.contains("یورو") || type.contains("تتر") || type.contains("درهم") || type.contains("لیر")
-        }.map { it.weight }
-    )
-
-    val silverGrams = MoneyMath.sumWeights(
-        historyList.filter {
-            val key = it.goldTypeKey.uppercase()
-            val type = it.goldType
-            key == "SILVER" || type.contains("نقره")
-        }.map { it.weight }
-    )
-
-    // ارزش روز کل دارایی بر مبنای مبلغ دقیق «الان بفروشید» هر قلم کالا
-    val totalSellValue: Long = if (hasItems) {
-        historyList.sumOf { item ->
-            calculateItemLiveSellValue(item, marketItems, currentLive18kPrice)
+    var portfolioSummary by remember {
+        mutableStateOf(
+            if (historyList.size <= 50) {
+                computeWalletPortfolioSummary(historyList, marketItems, currentLive18kPrice)
+            } else {
+                WalletPortfolioSummary()
+            }
+        )
+    }
+    LaunchedEffect(historyList, marketItems, currentLive18kPrice) {
+        portfolioSummary = if (historyList.size <= 50) {
+            computeWalletPortfolioSummary(historyList, marketItems, currentLive18kPrice)
+        } else {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                computeWalletPortfolioSummary(historyList, marketItems, currentLive18kPrice)
+            }
         }
-    } else {
-        0L
     }
 
-    // مجموع کل مبلغ پرداخت‌شده برای خرید فاکتورها (اصل سرمایه‌گذاری)
-    val totalPurchaseCost: Long = if (hasItems) {
-        historyList.sumOf { it.finalSellPrice }
-    } else {
-        0L
-    }
+    val goldGrams = portfolioSummary.goldGrams
+    val coinsCount = portfolioSummary.coinsCount
+    val currencyTotal = portfolioSummary.currencyTotal
+    val silverGrams = portfolioSummary.silverGrams
+    val totalSellValue = if (hasItems) portfolioSummary.totalSellValue else 0L
+    val totalPurchaseCost = if (hasItems) portfolioSummary.totalPurchaseCost else 0L
 
     // سود یا زیان کل (ارزش روز الان بفروشید منهای اصل مبلغ خرید)
     val totalProfitOrLoss: Long = if (hasItems) {

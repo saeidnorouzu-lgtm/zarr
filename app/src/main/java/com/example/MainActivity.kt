@@ -1,57 +1,51 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
-import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.example.data.alert.NewsAlertManager
-import com.example.data.alert.NewsNotificationHelper
-import com.example.data.alert.PriceAlertManager
-import com.example.data.alert.PriceAlertNotificationHelper
-import com.example.data.db.AppDatabase
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.components.DatabaseDowngradeGuardScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.viewmodel.GoldCalculatorViewModel
+import com.example.ui.viewmodel.StartupState
 
 class MainActivity : FragmentActivity() {
     private val viewModel: GoldCalculatorViewModel by viewModels()
+    private var pendingNotificationIntent by mutableStateOf<Intent?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val dbCompatibility = AppDatabase.checkVersionCompatibility(this)
-        if (dbCompatibility is AppDatabase.DatabaseCompatibility.DowngradeDetected) {
-            val isSystemDark =
-                (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-            setContent {
-                MyApplicationTheme(darkTheme = isSystemDark) {
-                    DatabaseDowngradeGuardScreen(
-                        onDiskVersion = dbCompatibility.onDiskVersion,
-                        appVersion = dbCompatibility.appVersion,
-                        onExitClick = { finishAffinity() }
-                    )
-                }
-            }
-            return
-        }
-
-        // Initialize Notification Channels
-        NewsNotificationHelper.createNotificationChannel(this)
-        PriceAlertNotificationHelper.createNotificationChannel(this)
-        com.example.data.alert.InvoiceReminderNotificationHelper.createNotificationChannel(this)
-        com.example.data.alert.InvoiceReminderNotificationHelper.checkAndNotifyDueInvoices(this)
-        com.example.data.alert.ChequeReminderManager.createNotificationChannel(this)
+        pendingNotificationIntent = intent
 
         // Request POST_NOTIFICATIONS runtime permission on Android 13+ (API 33+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -64,36 +58,93 @@ class MainActivity : FragmentActivity() {
             }
         }
 
-        // Schedule/prime background check only if active alerts exist
-        PriceAlertManager.syncScheduleWithDatabase(this)
-        NewsAlertManager.schedulePeriodicCheck(this)
-        com.example.widget.WidgetDataSyncHelper.schedulePeriodicSync(this)
-        com.example.widget.WidgetDataSyncHelper.refreshAllWidgetProviders(this)
-
-        handleNotificationIntent(intent)
+        val isSystemDark =
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
         setContent {
-            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-            MyApplicationTheme(
-                darkTheme = uiState.isDarkTheme,
-                isGlass = uiState.isGlassCardsEnabled,
-                wallpaperPresetId = uiState.wallpaperPresetId
-            ) {
-                HomeScreen(viewModel = viewModel)
+            val startupState by viewModel.startupState.collectAsStateWithLifecycle()
+            val themeState by viewModel.themeUiState.collectAsStateWithLifecycle()
+
+            when (val state = startupState) {
+                StartupState.Initializing -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(if (isSystemDark) Color(0xFF0A0F14) else Color(0xFFFAF8F2))
+                    )
+                }
+
+                is StartupState.DowngradeBlocked -> {
+                    MyApplicationTheme(darkTheme = isSystemDark) {
+                        DatabaseDowngradeGuardScreen(
+                            onDiskVersion = state.onDiskVersion,
+                            appVersion = state.appVersion,
+                            onExitClick = { finishAffinity() }
+                        )
+                    }
+                }
+
+                is StartupState.Error -> {
+                    MyApplicationTheme(darkTheme = isSystemDark) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = state.message,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    textAlign = TextAlign.Center
+                                )
+                                Button(onClick = { finishAffinity() }) {
+                                    Text("خروج")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                StartupState.Ready -> {
+                    LaunchedEffect(Unit) {
+                        viewModel.initializePostStartupBackgroundServices()
+                    }
+                    val currentPendingIntent = pendingNotificationIntent
+                    LaunchedEffect(currentPendingIntent) {
+                        if (currentPendingIntent != null) {
+                            handleNotificationIntent(currentPendingIntent)
+                            pendingNotificationIntent = null
+                        }
+                    }
+
+                    MyApplicationTheme(
+                        darkTheme = themeState.isDarkTheme,
+                        isGlass = themeState.isGlassCardsEnabled,
+                        wallpaperPresetId = themeState.wallpaperPresetId
+                    ) {
+                        HomeScreen(viewModel = viewModel)
+                    }
+                }
             }
         }
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (AppDatabase.checkVersionCompatibility(this) !is AppDatabase.DatabaseCompatibility.Compatible) {
-            return
+        if (viewModel.startupState.value is StartupState.Ready) {
+            handleNotificationIntent(intent)
+        } else {
+            pendingNotificationIntent = intent
         }
-        handleNotificationIntent(intent)
     }
 
-    private fun handleNotificationIntent(intent: android.content.Intent?) {
+    private fun handleNotificationIntent(intent: Intent?) {
         if (intent?.getBooleanExtra("OPEN_CHEQUE_MANAGEMENT", false) == true) {
             viewModel.setChequeManagementSheetOpen(true)
         }

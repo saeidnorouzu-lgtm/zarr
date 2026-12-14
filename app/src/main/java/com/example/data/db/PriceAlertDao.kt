@@ -14,6 +14,9 @@ interface PriceAlertDao {
     @Query("SELECT * FROM price_alerts ORDER BY createdAt DESC")
     fun getAllAlerts(): Flow<List<PriceAlertEntity>>
 
+    @Query("SELECT expiresAt FROM price_alerts WHERE isEnabled = 1 AND isTriggered = 0")
+    fun observeActiveAlertExpirations(): Flow<List<Long>>
+
     @Query("SELECT * FROM price_alerts WHERE isEnabled = 1 AND isTriggered = 0")
     suspend fun getActiveAlerts(): List<PriceAlertEntity>
 

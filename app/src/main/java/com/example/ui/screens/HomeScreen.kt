@@ -115,7 +115,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -213,23 +213,18 @@ fun HomeScreen(
     viewModel: GoldCalculatorViewModel,
     modifier: Modifier = Modifier
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val historyList by viewModel.historyFlow.collectAsState(initial = emptyList())
-    val priceAlertsList by viewModel.priceAlertsFlow.collectAsState(initial = emptyList())
-    val allInventory by viewModel.inventoryFlow.collectAsState(initial = emptyList())
+    val homeChromeState by viewModel.homeChromeUiState.collectAsStateWithLifecycle()
+    val sheetFlags by viewModel.homeSheetFlagsState.collectAsStateWithLifecycle()
+    val activeAlertExpirations by viewModel.activeAlertExpirationsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val colors = LocalAppColors.current
 
-    val activeAlertsCount = remember(priceAlertsList) {
-        priceAlertsList.count { it.isEnabled && !it.isTriggered && !it.isExpired }
-    }
-
-    var showWelcomeDialog by remember {
-        mutableStateOf(!WelcomePreferences.hasSeenWelcome(context))
+    val activeAlertsCount = remember(activeAlertExpirations) {
+        val now = System.currentTimeMillis()
+        activeAlertExpirations.count { expiresAt -> expiresAt == 0L || now <= expiresAt }
     }
 
     var showWalletUnlockPinDialog by remember { mutableStateOf(false) }
@@ -243,123 +238,191 @@ fun HomeScreen(
     var pendingUnlockTitle by remember { mutableStateOf("تأیید هویت امنیتی") }
     var pendingUnlockSubtitle by remember { mutableStateOf("جهت دسترسی، اثر انگشت یا رمز دستگاه را تأیید کنید") }
     val homePdfExportController = com.example.data.util.rememberDocumentExportController()
-    val launchHomeCalculationPdfExport: () -> Unit = {
-        val res = uiState.result
-        if (res == null) {
-            Toast.makeText(context, "ابتدا محاسبه را انجام دهید", Toast.LENGTH_SHORT).show()
-        } else {
-            val capturedGoldType = uiState.goldType
-            val capturedPrice = PersianFormatters.parseToman(uiState.goldPriceInput)
-            val capturedWeight = PersianFormatters.parseAmount(uiState.weightInput)
-            val capturedCarat = uiState.carat
-            val capturedWage = PersianFormatters.parseAmount(uiState.wagePercentInput)
-            val capturedProfit = PersianFormatters.parseAmount(uiState.profitPercentInput)
-            val capturedTax = PersianFormatters.parseAmount(uiState.taxPercentInput)
-            homePdfExportController.launchFileExport(
-                key = "home_calc_pdf",
-                label = "در حال تولید PDF گزارش محاسبه...",
-                producer = { isCancelled ->
-                    PdfExportHelper.buildSingleCalculationPdfFileAsync(
-                        context = context,
-                        goldType = capturedGoldType,
-                        pricePerGram = capturedPrice,
-                        weight = capturedWeight,
-                        carat = capturedCarat,
-                        wagePercent = capturedWage,
-                        profitPercent = capturedProfit,
-                        taxPercent = capturedTax,
-                        result = res,
-                        isCancelled = isCancelled
-                    )
-                },
-                onReady = { pdfFile ->
-                    PdfExportHelper.sharePdfFile(context, pdfFile, "فاکتور محاسبه قیمت طلا")
-                },
-                onError = {
-                    com.example.data.util.showExportToast(context, "خطا در ایجاد فایل PDF", longDuration = true)
-                }
-            )
+    val launchHomeCalculationPdfExport: () -> Unit = remember(viewModel, context, homePdfExportController) {
+        {
+            val currentUi = viewModel.uiState.value
+            val res = currentUi.result
+            if (res == null) {
+                Toast.makeText(context, "ابتدا محاسبه را انجام دهید", Toast.LENGTH_SHORT).show()
+            } else {
+                val capturedGoldType = currentUi.goldType
+                val capturedPrice = PersianFormatters.parseToman(currentUi.goldPriceInput)
+                val capturedWeight = PersianFormatters.parseAmount(currentUi.weightInput)
+                val capturedCarat = currentUi.carat
+                val capturedWage = PersianFormatters.parseAmount(currentUi.wagePercentInput)
+                val capturedProfit = PersianFormatters.parseAmount(currentUi.profitPercentInput)
+                val capturedTax = PersianFormatters.parseAmount(currentUi.taxPercentInput)
+                homePdfExportController.launchFileExport(
+                    key = "home_calc_pdf",
+                    label = "در حال تولید PDF گزارش محاسبه...",
+                    producer = { isCancelled ->
+                        PdfExportHelper.buildSingleCalculationPdfFileAsync(
+                            context = context,
+                            goldType = capturedGoldType,
+                            pricePerGram = capturedPrice,
+                            weight = capturedWeight,
+                            carat = capturedCarat,
+                            wagePercent = capturedWage,
+                            profitPercent = capturedProfit,
+                            taxPercent = capturedTax,
+                            result = res,
+                            isCancelled = isCancelled
+                        )
+                    },
+                    onReady = { pdfFile ->
+                        PdfExportHelper.sharePdfFile(context, pdfFile, "فاکتور محاسبه قیمت طلا")
+                    },
+                    onError = {
+                        com.example.data.util.showExportToast(context, "خطا در ایجاد فایل PDF", longDuration = true)
+                    }
+                )
+            }
         }
     }
 
-    val closeProtectedSheets: () -> Unit = {
-        viewModel.setWalletSheetOpen(false)
-        viewModel.setSellerInvoicesSheetOpen(false)
-        viewModel.setCustomersSheetOpen(false)
-        viewModel.setIssueInvoiceSheetOpen(false)
+    val closeProtectedSheets: () -> Unit = remember(viewModel) {
+        {
+            viewModel.setWalletSheetOpen(false)
+            viewModel.setSellerInvoicesSheetOpen(false)
+            viewModel.setCustomersSheetOpen(false)
+            viewModel.setIssueInvoiceSheetOpen(false)
+        }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(viewModel) {
         viewModel.toastEvents.collectLatest { msg ->
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
-    val performSecurityCheck: (title: String, subtitle: String, onUnlock: () -> Unit) -> Unit = { title, subtitle, onUnlock ->
-        val activity = context as? androidx.fragment.app.FragmentActivity
-        if (uiState.isWalletBiometricEnabled && activity != null) {
-            // در صورتی که کاربر در مهلت زمانی تعیین شده احراز هویت کرده باشد، بدون درخواست مجدد باز می‌شود
-            if (BiometricSecurityManager.isSessionUnlocked(context)) {
-                isProtectedRelockPending = false
-                onUnlock()
-            } else {
-                pendingUnlockAction = {
-                    BiometricSecurityManager.recordUnlockSuccess(context)
+    val performSecurityCheck: (title: String, subtitle: String, onUnlock: () -> Unit) -> Unit = remember(viewModel, context) {
+        { title, subtitle, onUnlock ->
+            val activity = context as? androidx.fragment.app.FragmentActivity
+            if (viewModel.uiState.value.isWalletBiometricEnabled && activity != null) {
+                // در صورتی که کاربر در مهلت زمانی تعیین شده احراز هویت کرده باشد، بدون درخواست مجدد باز می‌شود
+                if (BiometricSecurityManager.isSessionUnlocked(context)) {
                     isProtectedRelockPending = false
                     onUnlock()
-                }
-                pendingUnlockTitle = title
-                pendingUnlockSubtitle = subtitle
-                val (canAuth, _) = BiometricSecurityManager.canAuthenticate(context)
-                if (canAuth) {
-                    isBiometricPromptInFlight = true
-                    BiometricSecurityManager.authenticate(
-                        activity = activity,
-                        title = title,
-                        subtitle = subtitle,
-                        onSuccess = {
-                            isBiometricPromptInFlight = false
-                            BiometricSecurityManager.recordUnlockSuccess(context)
-                            isProtectedRelockPending = false
-                            onUnlock()
-                            pendingUnlockAction = null
-                        },
-                        onError = { _, _ ->
-                            isBiometricPromptInFlight = false
-                            if (BiometricSecurityManager.hasWalletBackupPin(context)) {
-                                showWalletUnlockPinDialog = true
-                            } else {
+                } else {
+                    pendingUnlockAction = {
+                        BiometricSecurityManager.recordUnlockSuccess(context)
+                        isProtectedRelockPending = false
+                        onUnlock()
+                    }
+                    pendingUnlockTitle = title
+                    pendingUnlockSubtitle = subtitle
+                    val (canAuth, _) = BiometricSecurityManager.canAuthenticate(context)
+                    if (canAuth) {
+                        isBiometricPromptInFlight = true
+                        BiometricSecurityManager.authenticate(
+                            activity = activity,
+                            title = title,
+                            subtitle = subtitle,
+                            onSuccess = {
+                                isBiometricPromptInFlight = false
+                                BiometricSecurityManager.recordUnlockSuccess(context)
+                                isProtectedRelockPending = false
+                                onUnlock()
                                 pendingUnlockAction = null
-                                if (isProtectedRelockPending) {
-                                    closeProtectedSheets()
-                                    isProtectedRelockPending = false
+                            },
+                            onError = { _, _ ->
+                                isBiometricPromptInFlight = false
+                                if (BiometricSecurityManager.hasWalletBackupPin(context)) {
+                                    showWalletUnlockPinDialog = true
+                                } else {
+                                    pendingUnlockAction = null
+                                    if (isProtectedRelockPending) {
+                                        closeProtectedSheets()
+                                        isProtectedRelockPending = false
+                                    }
+                                }
+                            },
+                            onFailed = {
+                                if (BiometricSecurityManager.hasWalletBackupPin(context) && !showWalletUnlockPinDialog) {
+                                    isBiometricPromptInFlight = false
+                                    showWalletUnlockPinDialog = true
                                 }
                             }
-                        },
-                        onFailed = {
-                            if (BiometricSecurityManager.hasWalletBackupPin(context) && !showWalletUnlockPinDialog) {
-                                isBiometricPromptInFlight = false
-                                showWalletUnlockPinDialog = true
-                            }
-                        }
-                    )
-                } else if (BiometricSecurityManager.hasWalletBackupPin(context)) {
-                    showWalletUnlockPinDialog = true
-                } else {
-                    BiometricSecurityManager.recordUnlockSuccess(context)
-                    isProtectedRelockPending = false
-                    onUnlock()
-                    pendingUnlockAction = null
+                        )
+                    } else if (BiometricSecurityManager.hasWalletBackupPin(context)) {
+                        showWalletUnlockPinDialog = true
+                    } else {
+                        BiometricSecurityManager.recordUnlockSuccess(context)
+                        isProtectedRelockPending = false
+                        onUnlock()
+                        pendingUnlockAction = null
+                    }
                 }
+            } else {
+                isProtectedRelockPending = false
+                onUnlock()
             }
-        } else {
-            isProtectedRelockPending = false
-            onUnlock()
         }
     }
 
-    LaunchedEffect(uiState.pendingProtectedWalletOpen) {
-        if (uiState.pendingProtectedWalletOpen) {
+    val onRequestChangeInvoiceMode = remember(viewModel) {
+        { targetMode: com.example.ui.viewmodel.InvoiceMode ->
+            val currentUi = viewModel.uiState.value
+            if (currentUi.invoiceGoldItems.isNotEmpty() && currentUi.invoiceMode != targetMode) {
+                pendingChangeInvoiceMode = targetMode
+                showChangeInvoiceModeConfirmDialog = true
+            } else {
+                viewModel.setInvoiceMode(targetMode)
+            }
+        }
+    }
+
+    val onAddGoldToInvoiceClick = remember(viewModel, context) {
+        {
+            val currentUi = viewModel.uiState.value
+            val isStdCoin = currentUi.goldType == com.example.data.model.GoldType.COIN &&
+                currentUi.selectedCoinType != CoinType.PARSIAN
+            val isIngotType = currentUi.goldType == com.example.data.model.GoldType.GOLD_INGOT
+            val weight = PersianFormatters.parseAmount(currentUi.weightInput)
+            val saleCountVal = PersianFormatters.normalizeToEnglishDigits(currentUi.quantityInput)
+                .filter { it.isDigit() }.toIntOrNull() ?: 0
+            if (currentUi.invoiceItemTitleInput.isBlank()) {
+                Toast.makeText(context, "لطفاً ابتدا شرح طلا را وارد فرمایید", Toast.LENGTH_SHORT).show()
+            } else if (((!isStdCoin && weight <= 0.0) || ((isStdCoin || isIngotType) && saleCountVal <= 0)) || currentUi.result == null) {
+                Toast.makeText(context, "لطفاً ابتدا وزن یا تعداد طلا را وارد و محاسبه فرمایید", Toast.LENGTH_SHORT).show()
+            } else {
+                showConfirmAddGoldDialog = true
+            }
+        }
+    }
+
+    val onViewInvoiceClick = remember(viewModel, context, performSecurityCheck) {
+        {
+            if (SubscriptionManager.isSubscriptionExpired()) {
+                Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
+            } else {
+                performSecurityCheck(
+                    "تأیید هویت مشاهده فاکتور",
+                    "جهت مشاهده فاکتور طلا، اثر انگشت یا رمز را تأیید کنید"
+                ) {
+                    viewModel.setIssueInvoiceSheetOpen(true)
+                }
+            }
+        }
+    }
+
+    val onIssueInvoiceClick = remember(viewModel, context, performSecurityCheck) {
+        {
+            if (SubscriptionManager.isSubscriptionExpired()) {
+                Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
+            } else {
+                performSecurityCheck(
+                    "تأیید هویت صدور فاکتور",
+                    "جهت صدور فاکتور طلا، اثر انگشت یا رمز را تأیید کنید"
+                ) {
+                    viewModel.setIssueInvoiceSheetOpen(true)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(homeChromeState.pendingProtectedWalletOpen) {
+        if (homeChromeState.pendingProtectedWalletOpen) {
             viewModel.clearPendingProtectedWalletOpen()
             performSecurityCheck(
                 "تأیید هویت کیف پول و دارایی‌ها",
@@ -372,12 +435,12 @@ fun HomeScreen(
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentHasProtectedOpen by rememberUpdatedState(
-        uiState.isWalletOpen ||
-            uiState.isSellerInvoicesSheetOpen ||
-            uiState.isCustomersSheetOpen ||
-            uiState.isIssueInvoiceSheetOpen
+        sheetFlags.isWalletOpen ||
+            sheetFlags.isSellerInvoicesSheetOpen ||
+            sheetFlags.isCustomersSheetOpen ||
+            sheetFlags.isIssueInvoiceSheetOpen
     )
-    val currentBiometricEnabled by rememberUpdatedState(uiState.isWalletBiometricEnabled)
+    val currentBiometricEnabled by rememberUpdatedState(homeChromeState.isWalletBiometricEnabled)
     val currentIsAuthInFlight by rememberUpdatedState(isBiometricPromptInFlight || showWalletUnlockPinDialog)
 
     DisposableEffect(lifecycleOwner) {
@@ -426,12 +489,7 @@ fun HomeScreen(
     // Wrap entire layout in RTL LayoutDirection for genuine Persian application feel
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Box(modifier = Modifier.fillMaxSize()) {
-            HomeScreenBackgroundRenderer(
-                presetId = uiState.wallpaperPresetId,
-                customUri = uiState.customWallpaperUri,
-                isDark = uiState.isDarkTheme,
-                isGlass = uiState.isGlassCardsEnabled
-            )
+            HomeScreenBackgroundContainer(viewModel = viewModel)
 
             val mainScreenColors = remember(colors) {
                 if (colors.isDark && colors.isGlass) colors.forHomeDarkGlassLuxury() else colors
@@ -450,10 +508,8 @@ fun HomeScreen(
                     },
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
-                    LuxuryBottomNavBar(
-                        selectedTab = uiState.selectedTab,
-                        isSellerMode = uiState.isSellerMode,
-                        onTabSelected = { tab ->
+                    val onTabSelectedLambda = remember(viewModel, context, performSecurityCheck) {
+                        { tab: NavigationTab ->
                             viewModel.onTabSelected(tab)
                             when (tab) {
                                 NavigationTab.SETTINGS -> viewModel.setSettingsSheetOpen(true)
@@ -492,6 +548,11 @@ fun HomeScreen(
                                 else -> {}
                             }
                         }
+                    }
+                    LuxuryBottomNavBar(
+                        selectedTab = homeChromeState.selectedTab,
+                        isSellerMode = homeChromeState.isSellerMode,
+                        onTabSelected = onTabSelectedLambda
                     )
                 },
                 containerColor = Color.Transparent
@@ -554,16 +615,16 @@ fun HomeScreen(
 
                 // پاپ‌آپ تبلیغات آنلاین از بالای صفحه
                 AdvertiseTopPopup(
-                    advertise = uiState.activeAdvertise,
-                    visible = uiState.isAdvertiseVisible,
+                    advertise = homeChromeState.activeAdvertise,
+                    visible = homeChromeState.isAdvertiseVisible,
                     onDismiss = { viewModel.dismissAdvertise() }
                 )
 
                 // بنر اعلان نسخه جدید در بالای صفحه
                 AppUpdateTopBanner(
-                    visible = uiState.isUpdateAvailable,
-                    versionText = uiState.remoteVersionText,
-                    updateUrl = uiState.updateUrl,
+                    visible = homeChromeState.isUpdateAvailable,
+                    versionText = homeChromeState.remoteVersionText,
+                    updateUrl = homeChromeState.updateUrl,
                     onDismiss = { viewModel.dismissUpdateDialog() }
                 )
 
@@ -580,6 +641,9 @@ fun HomeScreen(
                 val isLandscape = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
                 val isLandscapeTablet = isLandscape && configuration.screenWidthDp >= 600
 
+                val onViewDetailsClick = remember(viewModel) { { viewModel.setDetailsSheetOpen(true) } }
+                val onAddToWalletClick = remember(viewModel) { { viewModel.saveCurrentCalculationToHistory() } }
+
                 if (isLandscapeTablet) {
                     Row(
                         modifier = Modifier
@@ -591,33 +655,10 @@ fun HomeScreen(
                     ) {
                         Box(modifier = Modifier.weight(1.22f).fillMaxHeight()) {
                             CalculationInputCardSection(
-                                uiState = uiState,
                                 viewModel = viewModel,
-                                allInventory = allInventory,
                                 isScrollingState = isMainScrollingState,
-                                onRequestChangeInvoiceMode = { targetMode ->
-                                    if (uiState.invoiceGoldItems.isNotEmpty() && uiState.invoiceMode != targetMode) {
-                                        pendingChangeInvoiceMode = targetMode
-                                        showChangeInvoiceModeConfirmDialog = true
-                                    } else {
-                                        viewModel.setInvoiceMode(targetMode)
-                                    }
-                                },
-                                onAddGoldToInvoiceClick = {
-                                    val isStdCoin = uiState.goldType == com.example.data.model.GoldType.COIN &&
-                                        uiState.selectedCoinType != CoinType.PARSIAN
-                                    val isIngotType = uiState.goldType == com.example.data.model.GoldType.GOLD_INGOT
-                                    val weight = PersianFormatters.parseAmount(uiState.weightInput)
-                                    val saleCountVal = PersianFormatters.normalizeToEnglishDigits(uiState.quantityInput)
-                                        .filter { it.isDigit() }.toIntOrNull() ?: 0
-                                    if (uiState.invoiceItemTitleInput.isBlank()) {
-                                        Toast.makeText(context, "لطفاً ابتدا شرح طلا را وارد فرمایید", Toast.LENGTH_SHORT).show()
-                                    } else if (((!isStdCoin && weight <= 0.0) || ((isStdCoin || isIngotType) && saleCountVal <= 0)) || uiState.result == null) {
-                                        Toast.makeText(context, "لطفاً ابتدا وزن یا تعداد طلا را وارد و محاسبه فرمایید", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        showConfirmAddGoldDialog = true
-                                    }
-                                },
+                                onRequestChangeInvoiceMode = onRequestChangeInvoiceMode,
+                                onAddGoldToInvoiceClick = onAddGoldToInvoiceClick,
                                 isLandscapeTablet = true,
                                 modifier = Modifier.fillMaxHeight()
                             )
@@ -625,49 +666,13 @@ fun HomeScreen(
 
                         Box(modifier = Modifier.weight(0.78f).fillMaxHeight()) {
                             CalculationResultsCardSection(
-                                uiState = uiState,
-                                onViewDetailsClick = { viewModel.setDetailsSheetOpen(true) },
-                                onAddToWalletClick = { viewModel.saveCurrentCalculationToHistory() },
-                                onAddGoldItemClick = {
-                                    val isStdCoin = uiState.goldType == com.example.data.model.GoldType.COIN &&
-                                        uiState.selectedCoinType != CoinType.PARSIAN
-                                    val isIngotType = uiState.goldType == com.example.data.model.GoldType.GOLD_INGOT
-                                    val weight = PersianFormatters.parseAmount(uiState.weightInput)
-                                    val saleCountVal = PersianFormatters.normalizeToEnglishDigits(uiState.quantityInput)
-                                        .filter { it.isDigit() }.toIntOrNull() ?: 0
-                                    if (uiState.invoiceItemTitleInput.isBlank()) {
-                                        Toast.makeText(context, "لطفاً ابتدا شرح طلا را وارد فرمایید", Toast.LENGTH_SHORT).show()
-                                    } else if (((!isStdCoin && weight <= 0.0) || ((isStdCoin || isIngotType) && saleCountVal <= 0)) || uiState.result == null) {
-                                        Toast.makeText(context, "لطفاً ابتدا وزن یا تعداد طلا را وارد و محاسبه فرمایید", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        showConfirmAddGoldDialog = true
-                                    }
-                                },
-                                onViewInvoiceClick = {
-                                    if (SubscriptionManager.isSubscriptionExpired()) {
-                                        Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
-                                    } else {
-                                        performSecurityCheck(
-                                            "تأیید هویت مشاهده فاکتور",
-                                             "جهت مشاهده فاکتور طلا، اثر انگشت یا رمز را تأیید کنید"
-                                        ) {
-                                            viewModel.setIssueInvoiceSheetOpen(true)
-                                        }
-                                    }
-                                },
+                                viewModel = viewModel,
+                                onViewDetailsClick = onViewDetailsClick,
+                                onAddToWalletClick = onAddToWalletClick,
+                                onAddGoldItemClick = onAddGoldToInvoiceClick,
+                                onViewInvoiceClick = onViewInvoiceClick,
                                 onExportPdfClick = launchHomeCalculationPdfExport,
-                                onIssueInvoiceClick = {
-                                    if (SubscriptionManager.isSubscriptionExpired()) {
-                                        Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
-                                    } else {
-                                        performSecurityCheck(
-                                            "تأیید هویت صدور فاکتور",
-                                            "جهت صدور فاکتور طلا، اثر انگشت یا رمز را تأیید کنید"
-                                        ) {
-                                            viewModel.setIssueInvoiceSheetOpen(true)
-                                        }
-                                    }
-                                },
+                                onIssueInvoiceClick = onIssueInvoiceClick,
                                 isLandscapeTablet = true,
                                 modifier = Modifier.fillMaxHeight()
                             )
@@ -676,82 +681,23 @@ fun HomeScreen(
                 } else {
                     // Card 1: اطلاعات محاسبه (Calculation Info Card)
                     CalculationInputCardSection(
-                        uiState = uiState,
                         viewModel = viewModel,
-                        allInventory = allInventory,
                         isScrollingState = isMainScrollingState,
-                        onRequestChangeInvoiceMode = { targetMode ->
-                            if (uiState.invoiceGoldItems.isNotEmpty() && uiState.invoiceMode != targetMode) {
-                                pendingChangeInvoiceMode = targetMode
-                                showChangeInvoiceModeConfirmDialog = true
-                            } else {
-                                viewModel.setInvoiceMode(targetMode)
-                            }
-                        },
-                        onAddGoldToInvoiceClick = {
-                            val isStdCoin = uiState.goldType == com.example.data.model.GoldType.COIN &&
-                                uiState.selectedCoinType != CoinType.PARSIAN
-                            val isIngotType = uiState.goldType == com.example.data.model.GoldType.GOLD_INGOT
-                            val weight = PersianFormatters.parseAmount(uiState.weightInput)
-                            val saleCountVal = PersianFormatters.normalizeToEnglishDigits(uiState.quantityInput)
-                                .filter { it.isDigit() }.toIntOrNull() ?: 0
-                            if (uiState.invoiceItemTitleInput.isBlank()) {
-                                Toast.makeText(context, "لطفاً ابتدا شرح طلا را وارد فرمایید", Toast.LENGTH_SHORT).show()
-                            } else if (((!isStdCoin && weight <= 0.0) || ((isStdCoin || isIngotType) && saleCountVal <= 0)) || uiState.result == null) {
-                                Toast.makeText(context, "لطفاً ابتدا وزن یا تعداد طلا را وارد و محاسبه فرمایید", Toast.LENGTH_SHORT).show()
-                            } else {
-                                showConfirmAddGoldDialog = true
-                            }
-                        }
+                        onRequestChangeInvoiceMode = onRequestChangeInvoiceMode,
+                        onAddGoldToInvoiceClick = onAddGoldToInvoiceClick
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))
 
                     // Card 2: نتایج محاسبه (Calculation Results Card)
                     CalculationResultsCardSection(
-                        uiState = uiState,
-                        onViewDetailsClick = { viewModel.setDetailsSheetOpen(true) },
-                        onAddToWalletClick = { viewModel.saveCurrentCalculationToHistory() },
-                        onAddGoldItemClick = {
-                            val isStdCoin = uiState.goldType == com.example.data.model.GoldType.COIN &&
-                                uiState.selectedCoinType != CoinType.PARSIAN
-                            val isIngotType = uiState.goldType == com.example.data.model.GoldType.GOLD_INGOT
-                            val weight = PersianFormatters.parseAmount(uiState.weightInput)
-                            val saleCountVal = PersianFormatters.normalizeToEnglishDigits(uiState.quantityInput)
-                                .filter { it.isDigit() }.toIntOrNull() ?: 0
-                            if (uiState.invoiceItemTitleInput.isBlank()) {
-                                Toast.makeText(context, "لطفاً ابتدا شرح طلا را وارد فرمایید", Toast.LENGTH_SHORT).show()
-                            } else if (((!isStdCoin && weight <= 0.0) || ((isStdCoin || isIngotType) && saleCountVal <= 0)) || uiState.result == null) {
-                                Toast.makeText(context, "لطفاً ابتدا وزن یا تعداد طلا را وارد و محاسبه فرمایید", Toast.LENGTH_SHORT).show()
-                            } else {
-                                showConfirmAddGoldDialog = true
-                            }
-                        },
-                        onViewInvoiceClick = {
-                            if (SubscriptionManager.isSubscriptionExpired()) {
-                                Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
-                            } else {
-                                performSecurityCheck(
-                                    "تأیید هویت مشاهده فاکتور",
-                                    "جهت مشاهده فاکتور طلا، اثر انگشت یا رمز را تأیید کنید"
-                                ) {
-                                    viewModel.setIssueInvoiceSheetOpen(true)
-                                }
-                            }
-                        },
+                        viewModel = viewModel,
+                        onViewDetailsClick = onViewDetailsClick,
+                        onAddToWalletClick = onAddToWalletClick,
+                        onAddGoldItemClick = onAddGoldToInvoiceClick,
+                        onViewInvoiceClick = onViewInvoiceClick,
                         onExportPdfClick = launchHomeCalculationPdfExport,
-                        onIssueInvoiceClick = {
-                            if (SubscriptionManager.isSubscriptionExpired()) {
-                                Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
-                            } else {
-                                performSecurityCheck(
-                                    "تأیید هویت صدور فاکتور",
-                                    "جهت صدور فاکتور طلا، اثر انگشت یا رمز را تأیید کنید"
-                                ) {
-                                    viewModel.setIssueInvoiceSheetOpen(true)
-                                }
-                            }
-                        }
+                        onIssueInvoiceClick = onIssueInvoiceClick
                     )
                 }
 
@@ -759,17 +705,9 @@ fun HomeScreen(
 
                 // Card 3: داشبورد بازار (Market Dashboard Section)
                 MarketDashboardSection(
-                    uiState = uiState,
-                    searchQuery = uiState.marketSearchQuery,
-                    onSearchQueryChange = { viewModel.onMarketSearchQueryChanged(it) },
-                    onCategorySelect = { viewModel.setMarketCategoryFilter(it) },
-                    onItemClick = { item -> viewModel.onMarketItemClick(item) },
-                    onHeaderClick = { viewModel.setMarketStatusSheetOpen(true) },
-                    onAlertClick = { viewModel.setAlertsSheetOpen(true) },
-                    onRefreshClick = { viewModel.refreshMarketPricesManual() },
-                    onToggleShowIllustrations = { viewModel.toggleShowMarketItemIllustrations(it) },
+                    viewModel = viewModel,
                     activeAlertCount = activeAlertsCount,
-                    isPaused = showWelcomeDialog,
+                    isPaused = homeChromeState.showWelcomeDialog,
                     isScrollingState = isMainScrollingState
                 )
 
@@ -794,11 +732,13 @@ fun HomeScreen(
         com.example.ui.components.EconomicCalendarBackgroundWorker()
 
         // Bottom Sheets
-        if (uiState.isAlertsSheetOpen) {
+        if (sheetFlags.isAlertsSheetOpen) {
+            val priceAlertsList by viewModel.priceAlertsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+            val marketState by viewModel.marketDashboardUiState.collectAsStateWithLifecycle()
             PriceAlertBottomSheet(
                 alertsList = priceAlertsList,
-                marketItems = uiState.marketItems,
-                preSelectedSymbolKey = uiState.preSelectedAlertSymbolKey,
+                marketItems = marketState.marketItems,
+                preSelectedSymbolKey = sheetFlags.preSelectedAlertSymbolKey,
                 onDismiss = {
                     viewModel.setAlertsSheetOpen(false)
                     viewModel.onMarketSearchQueryChanged("")
@@ -815,30 +755,34 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isDetailsSheetOpen) {
+        if (sheetFlags.isDetailsSheetOpen) {
+            val calcInput by viewModel.calcInputUiState.collectAsStateWithLifecycle()
             CalculationDetailsBottomSheet(
-                goldType = uiState.goldType,
-                goldPriceStr = uiState.goldPriceInput,
-                weightStr = uiState.weightInput,
-                wagePercentStr = uiState.wagePercentInput,
-                profitPercentStr = uiState.profitPercentInput,
-                taxPercentStr = uiState.taxPercentInput,
-                result = uiState.result,
+                goldType = calcInput.goldType,
+                goldPriceStr = calcInput.goldPriceInput,
+                weightStr = calcInput.weightInput,
+                wagePercentStr = calcInput.wagePercentInput,
+                profitPercentStr = calcInput.profitPercentInput,
+                taxPercentStr = calcInput.taxPercentInput,
+                result = calcInput.result,
                 onDismiss = { viewModel.setDetailsSheetOpen(false) },
                 onExportPdf = launchHomeCalculationPdfExport,
                 onSaveToHistory = { viewModel.saveCurrentCalculationToHistory() },
-                isSellerMode = uiState.isSellerMode,
+                isSellerMode = calcInput.isSellerMode,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             )
         }
 
-        if (uiState.isWalletOpen) {
-            val live18kPrice = uiState.marketItems.find { it.id == "gold_18k" || it.id == "gold18" }?.price
+        if (sheetFlags.isWalletOpen) {
+            val historyList by viewModel.historyFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+            val marketState by viewModel.marketDashboardUiState.collectAsStateWithLifecycle()
+            val calcInput by viewModel.calcInputUiState.collectAsStateWithLifecycle()
+            val live18kPrice = marketState.marketItems.find { it.id == "gold_18k" || it.id == "gold18" }?.price
                 ?.let { com.example.data.util.MoneyMath.tomanFromDoubleOrZero(it) }
-                ?: PersianFormatters.parseToman(uiState.goldPriceInput)
+                ?: PersianFormatters.parseToman(calcInput.goldPriceInput)
             WalletBottomSheet(
                 historyList = historyList,
-                marketItems = uiState.marketItems,
+                marketItems = marketState.marketItems,
                 currentLive18kPrice = live18kPrice,
                 viewModel = viewModel,
                 onAddManualAsset = { entity -> viewModel.insertManualAsset(entity) },
@@ -847,7 +791,8 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isHistoryOpen) {
+        if (sheetFlags.isHistoryOpen) {
+            val historyList by viewModel.historyFlow.collectAsStateWithLifecycle(initialValue = emptyList())
             HistoryBottomSheet(
                 historyList = historyList,
                 onDismiss = { viewModel.setHistorySheetOpen(false) },
@@ -856,17 +801,19 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isMarketStatusOpen) {
+        if (sheetFlags.isMarketStatusOpen) {
+            val marketState by viewModel.marketDashboardUiState.collectAsStateWithLifecycle()
+            val calcInput by viewModel.calcInputUiState.collectAsStateWithLifecycle()
             MarketStatusBottomSheet(
-                marketItems = uiState.marketItems,
-                currentLive18kPrice = PersianFormatters.parseAmount(uiState.goldPriceInput),
+                marketItems = marketState.marketItems,
+                currentLive18kPrice = PersianFormatters.parseAmount(calcInput.goldPriceInput),
                 onMarketItemClick = { item ->
                     viewModel.onMarketItemClick(item)
                 },
-                isUpdating = uiState.isMarketUpdating,
-                lastUpdateTime = uiState.lastMarketUpdateTime,
-                lastUpdateDateLabel = uiState.lastMarketUpdateDateLabel,
-                isOnline = uiState.isNetworkConnected && uiState.isMarketLive,
+                isUpdating = marketState.isMarketUpdating,
+                lastUpdateTime = marketState.lastMarketUpdateTime,
+                lastUpdateDateLabel = marketState.lastMarketUpdateDateLabel,
+                isOnline = marketState.isNetworkConnected && marketState.isMarketLive,
                 onRefresh = { viewModel.refreshMarketPricesManual() },
                 onDismiss = {
                     viewModel.setMarketStatusSheetOpen(false)
@@ -875,16 +822,16 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isBankCalculatorOpen) {
+        if (sheetFlags.isBankCalculatorOpen) {
             BankCalculatorBottomSheet(
                 viewModel = viewModel,
                 onDismiss = { viewModel.setBankCalculatorSheetOpen(false) }
             )
         }
 
-        if (uiState.isChartOpen) {
+        if (sheetFlags.isChartOpen) {
             PriceChartBottomSheet(
-                selectedItem = uiState.selectedMarketItemForChart,
+                selectedItem = sheetFlags.selectedMarketItemForChart,
                 onDismiss = {
                     viewModel.setChartSheetOpen(false)
                     viewModel.onMarketSearchQueryChanged("")
@@ -896,7 +843,7 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isScannerOpen) {
+        if (sheetFlags.isScannerOpen) {
             ScanInvoiceBottomSheet(
                 onDismiss = { viewModel.setScannerSheetOpen(false) },
                 onApplyScannedData = { price, weight, carat, profit ->
@@ -911,22 +858,24 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isCurrencyConvertOpen) {
+        if (sheetFlags.isCurrencyConvertOpen) {
+            val marketState by viewModel.marketDashboardUiState.collectAsStateWithLifecycle()
             CurrencyConvertBottomSheet(
-                marketItems = uiState.marketItems,
+                marketItems = marketState.marketItems,
                 onDismiss = { viewModel.setCurrencyConvertSheetOpen(false) }
             )
         }
 
-        if (uiState.isYieldCalculatorOpen) {
+        if (sheetFlags.isYieldCalculatorOpen) {
+            val marketState by viewModel.marketDashboardUiState.collectAsStateWithLifecycle()
             YieldCalculatorBottomSheet(
-                marketItems = uiState.marketItems,
+                marketItems = marketState.marketItems,
                 onDismiss = { viewModel.setYieldCalculatorSheetOpen(false) },
                 viewModel = viewModel
             )
         }
 
-        if (uiState.isChequeManagementOpen) {
+        if (sheetFlags.isChequeManagementOpen) {
             ChequeManagementBottomSheet(
                 viewModel = viewModel,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
@@ -934,10 +883,11 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isPredictionSheetOpen) {
+        if (sheetFlags.isPredictionSheetOpen) {
+            val marketState by viewModel.marketDashboardUiState.collectAsStateWithLifecycle()
             PredictionBottomSheet(
-                marketItems = uiState.marketItems,
-                initialSymbol = uiState.selectedPredictionSymbol,
+                marketItems = marketState.marketItems,
+                initialSymbol = sheetFlags.selectedPredictionSymbol,
                 onOpenProfile = {
                     viewModel.setPredictionSheetOpen(false)
                     viewModel.setProfileSheetOpen(true)
@@ -946,13 +896,13 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isProfileOpen) {
+        if (sheetFlags.isProfileOpen) {
             UserProfileBottomSheet(
                 onDismiss = { viewModel.setProfileSheetOpen(false) }
             )
         }
 
-        if (uiState.isChatSheetOpen) {
+        if (sheetFlags.isChatSheetOpen) {
             CommunityChatBottomSheet(
                 onDismiss = { viewModel.setChatSheetOpen(false) },
                 onOpenProfile = {
@@ -962,57 +912,58 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isNewsSheetOpen) {
+        if (sheetFlags.isNewsSheetOpen) {
             NewsBottomSheet(
                 onDismiss = { viewModel.setNewsSheetOpen(false) }
             )
         }
 
-        if (uiState.isEconomicCalendarOpen) {
+        if (sheetFlags.isEconomicCalendarOpen) {
             EconomicCalendarBottomSheet(
                 onDismiss = { viewModel.setEconomicCalendarSheetOpen(false) }
             )
         }
 
-        if (uiState.isLearningIdeasOpen) {
+        if (sheetFlags.isLearningIdeasOpen) {
             LearningIdeasBottomSheet(
                 onDismiss = { viewModel.setLearningIdeasOpen(false) }
             )
         }
 
-        if (uiState.isHelpGuideOpen) {
+        if (sheetFlags.isHelpGuideOpen) {
             HelpGuideBottomSheet(
                 onDismiss = { viewModel.setHelpGuideOpen(false) }
             )
         }
 
-        if (uiState.isContactUsOpen) {
+        if (sheetFlags.isContactUsOpen) {
             ContactUsBottomSheet(
                 onDismiss = { viewModel.setContactUsOpen(false) }
             )
         }
 
-        LaunchedEffect(uiState.showRatingDialog) {
-            if (uiState.showRatingDialog) {
+        LaunchedEffect(homeChromeState.showRatingDialog) {
+            if (homeChromeState.showRatingDialog) {
                 openBazaarRatingPage(context)
                 viewModel.confirmRateInBazaar()
             }
         }
 
-        if (uiState.isSettingsOpen) {
+        if (sheetFlags.isSettingsOpen) {
+            val settingsUiState by viewModel.uiState.collectAsStateWithLifecycle()
             SettingsBottomSheet(
-                isDarkTheme = uiState.isDarkTheme,
-                isGlassCardsEnabled = uiState.isGlassCardsEnabled,
-                showMarketItemIllustrations = uiState.isShowMarketItemIllustrations,
-                isWalletBiometricEnabled = uiState.isWalletBiometricEnabled,
-                selectedWallpaperPresetId = uiState.wallpaperPresetId,
-                customWallpaperUri = uiState.customWallpaperUri,
-                sellerStoreName = uiState.sellerStoreName,
-                sellerPhone = uiState.sellerPhone,
-                sellerAddress = uiState.sellerAddress,
-                sellerLogoPath = uiState.sellerLogoPath,
-                isSellerProfileEnabled = uiState.isSellerProfileEnabled,
-                isSellerMode = uiState.isSellerMode,
+                isDarkTheme = settingsUiState.isDarkTheme,
+                isGlassCardsEnabled = settingsUiState.isGlassCardsEnabled,
+                showMarketItemIllustrations = settingsUiState.isShowMarketItemIllustrations,
+                isWalletBiometricEnabled = settingsUiState.isWalletBiometricEnabled,
+                selectedWallpaperPresetId = settingsUiState.wallpaperPresetId,
+                customWallpaperUri = settingsUiState.customWallpaperUri,
+                sellerStoreName = settingsUiState.sellerStoreName,
+                sellerPhone = settingsUiState.sellerPhone,
+                sellerAddress = settingsUiState.sellerAddress,
+                sellerLogoPath = settingsUiState.sellerLogoPath,
+                isSellerProfileEnabled = settingsUiState.isSellerProfileEnabled,
+                isSellerMode = settingsUiState.isSellerMode,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
                 onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
                 onToggleGlassCards = { viewModel.toggleGlassCards(it) },
@@ -1034,16 +985,17 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isIssueInvoiceSheetOpen) {
+        if (sheetFlags.isIssueInvoiceSheetOpen) {
+            val invoiceUiState by viewModel.uiState.collectAsStateWithLifecycle()
             IssueInvoiceBottomSheet(
-                uiState = uiState,
+                uiState = invoiceUiState,
                 viewModel = viewModel,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
                 onDismiss = { viewModel.setIssueInvoiceSheetOpen(false) }
             )
         }
 
-        if (uiState.isSellerInvoicesSheetOpen) {
+        if (sheetFlags.isSellerInvoicesSheetOpen) {
             SellerInvoicesBottomSheet(
                 viewModel = viewModel,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
@@ -1051,7 +1003,7 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isCustomersSheetOpen) {
+        if (sheetFlags.isCustomersSheetOpen) {
             CustomersBottomSheet(
                 viewModel = viewModel,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
@@ -1059,7 +1011,7 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.isInventorySheetOpen) {
+        if (sheetFlags.isInventorySheetOpen) {
             InventoryBottomSheet(
                 viewModel = viewModel,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
@@ -1068,9 +1020,9 @@ fun HomeScreen(
         }
 
         // Duplicate Asset Confirmation Dialog
-        if (uiState.showDuplicateAssetConfirmDialog && uiState.pendingAssetToSave != null) {
+        if (homeChromeState.showDuplicateAssetConfirmDialog && homeChromeState.pendingAssetToSave != null) {
             DuplicateAssetConfirmDialog(
-                pendingAsset = uiState.pendingAssetToSave!!,
+                pendingAsset = homeChromeState.pendingAssetToSave!!,
                 onConfirm = { viewModel.confirmSaveDuplicateAsset() },
                 onDismiss = { viewModel.dismissDuplicateAssetDialog() }
             )
@@ -1078,29 +1030,22 @@ fun HomeScreen(
 
         // پیام تأییدیه افزودن طلا به فاکتور
         if (showConfirmAddGoldDialog) {
-            val matchedInventoryItem = remember(uiState.scannedBarcode, allInventory) {
-                val cleanScannedBarcode = uiState.scannedBarcode?.trim().orEmpty()
-                if (cleanScannedBarcode.isNotBlank()) {
-                    allInventory.firstOrNull {
-                        it.isActive && com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(it, cleanScannedBarcode)
-                    }
-                } else {
-                    null
-                }
-            }
-            val matchedImageUri = remember(uiState.invoiceItemTitleInput, uiState.currentItemImageUri, matchedInventoryItem) {
+            val dialogUiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val matchedScanned by viewModel.matchedScannedInventoryItem.collectAsStateWithLifecycle()
+            val matchedInventoryItem = if (!dialogUiState.scannedBarcode.isNullOrBlank()) matchedScanned else null
+            val matchedImageUri = remember(dialogUiState.invoiceItemTitleInput, dialogUiState.currentItemImageUri, matchedInventoryItem) {
                 matchedInventoryItem?.imageUri?.ifBlank { null }
-                    ?: uiState.currentItemImageUri
+                    ?: dialogUiState.currentItemImageUri
             }
             ConfirmAddGoldToInvoiceDialog(
-                uiState = uiState,
+                uiState = dialogUiState,
                 matchedInventoryItem = matchedInventoryItem,
                 itemImageUri = matchedImageUri,
                 onConfirm = { saleCount, customTitle, itemDescription ->
                     showConfirmAddGoldDialog = false
                     viewModel.addCurrentGoldItemToInvoice(
                         saleCount = saleCount,
-                        matchedBarcode = uiState.scannedBarcode?.trim()?.takeIf { it.isNotBlank() } ?: matchedInventoryItem?.barcode,
+                        matchedBarcode = dialogUiState.scannedBarcode?.trim()?.takeIf { it.isNotBlank() } ?: matchedInventoryItem?.barcode,
                         customTitle = customTitle,
                         itemDescription = itemDescription
                     )
@@ -1112,7 +1057,7 @@ fun HomeScreen(
         }
 
         // دیالوگ هشدار اتمام موجودی انبار هنگام اسکن بارکد
-        if (uiState.outOfStockAlertMessage != null) {
+        if (homeChromeState.outOfStockAlertMessage != null) {
             AlertDialog(
                 onDismissRequest = { viewModel.clearOutOfStockAlert() },
                 title = {
@@ -1146,7 +1091,7 @@ fun HomeScreen(
                 },
                 text = {
                     Text(
-                        text = uiState.outOfStockAlertMessage ?: "",
+                        text = homeChromeState.outOfStockAlertMessage ?: "",
                         fontSize = 13.5.sp,
                         lineHeight = 22.sp,
                         color = colors.textPrimary
@@ -1168,7 +1113,7 @@ fun HomeScreen(
         // پیام تاییدیه تغییر حالت خرید یا فروش طلا در صورت پر بودن فاکتور
         if (showChangeInvoiceModeConfirmDialog && pendingChangeInvoiceMode != null) {
             val target = pendingChangeInvoiceMode!!
-            val previousModeTitle = uiState.invoiceMode.title
+            val previousModeTitle = homeChromeState.invoiceMode.title
             AlertDialog(
                 onDismissRequest = {
                     showChangeInvoiceModeConfirmDialog = false
@@ -1186,7 +1131,7 @@ fun HomeScreen(
                 },
                 text = {
                     Text(
-                        text = "فاکتور جاری دارای ${PersianFormatters.toPersianDigits(uiState.invoiceGoldItems.size.toString())} قلم طلا می‌باشد.\nبا تغییر حالت از «$previousModeTitle» به «${target.title}»، اقلام فاکتور جاری پاک خواهند شد.\n\nآیا مطمئنید فاکتور خالی شود؟",
+                        text = "فاکتور جاری دارای ${PersianFormatters.toPersianDigits(homeChromeState.invoiceGoldItemsCount.toString())} قلم طلا می‌باشد.\nبا تغییر حالت از «$previousModeTitle» به «${target.title}»، اقلام فاکتور جاری پاک خواهند شد.\n\nآیا مطمئنید فاکتور خالی شود؟",
                         color = colors.textSecondary,
                         fontSize = 13.5.sp,
                         lineHeight = 22.sp,
@@ -1223,10 +1168,10 @@ fun HomeScreen(
         }
 
         // Welcome / Onboarding Screen for first-time users (Shows only once)
-        if (showWelcomeDialog) {
+        if (homeChromeState.showWelcomeDialog) {
             WelcomeOnboardingDialog(
                 onDismiss = {
-                    showWelcomeDialog = false
+                    viewModel.dismissWelcomeDialog()
                 }
             )
         }
@@ -1564,16 +1509,27 @@ private fun DuplicateAssetConfirmDialog(
  * Card 1: اطلاعات محاسبه
  */
 @Composable
+private fun HomeScreenBackgroundContainer(viewModel: GoldCalculatorViewModel) {
+    val themeUiState by viewModel.themeUiState.collectAsStateWithLifecycle()
+    HomeScreenBackgroundRenderer(
+        presetId = themeUiState.wallpaperPresetId,
+        customUri = themeUiState.customWallpaperUri,
+        isDark = themeUiState.isDarkTheme,
+        isGlass = themeUiState.isGlassCardsEnabled
+    )
+}
+
+@Composable
 private fun CalculationInputCardSection(
-    uiState: com.example.ui.viewmodel.CalculatorUiState,
     viewModel: GoldCalculatorViewModel,
-    allInventory: List<com.example.data.db.GoldItemEntity> = emptyList(),
     isScrollingState: State<Boolean>? = null,
     onRequestChangeInvoiceMode: (com.example.ui.viewmodel.InvoiceMode) -> Unit = {},
     onAddGoldToInvoiceClick: () -> Unit = {},
     isLandscapeTablet: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val uiState by viewModel.calcInputUiState.collectAsStateWithLifecycle()
+    val matchedScanned by viewModel.matchedScannedInventoryItem.collectAsStateWithLifecycle()
     val colors = LocalAppColors.current
     val context = LocalContext.current
     val cardShape = remember { RoundedCornerShape(20.dp) }
@@ -1581,16 +1537,9 @@ private fun CalculationInputCardSection(
     val modeRowShape = remember { RoundedCornerShape(12.dp) }
     val modeOptionShape = remember { RoundedCornerShape(9.dp) }
 
-    // تطبیق با کالا در انبار فقط در صورت اسکن/ثبت بارکد (برای اقلام بدون بارکد هیچ جستجویی در انبار انجام نمی‌شود)
-    val matchedInventoryItem = remember(uiState.scannedBarcode, allInventory) {
-        val cleanScannedBarcode = uiState.scannedBarcode?.trim().orEmpty()
-        if (cleanScannedBarcode.isNotBlank()) {
-            allInventory.firstOrNull {
-                it.isActive && com.example.data.util.GoldBarcodeUtil.matchesAnyBatchBarcode(it, cleanScannedBarcode)
-            }
-        } else {
-            null
-        }
+    // تطبیق با کالا در انبار فقط در صورت اسکن/ثبت بارکد (بدون نگهداری کل جدول انبار در حافظه)
+    val matchedInventoryItem = remember(uiState.scannedBarcode, matchedScanned) {
+        if (uiState.scannedBarcode.isNullOrBlank()) null else matchedScanned
     }
 
     Box(
@@ -2620,7 +2569,7 @@ private fun CalculationInputCardSection(
  */
 @Composable
 private fun CalculationResultsCardSection(
-    uiState: com.example.ui.viewmodel.CalculatorUiState,
+    viewModel: GoldCalculatorViewModel,
     onViewDetailsClick: () -> Unit,
     onAddToWalletClick: () -> Unit,
     onAddGoldItemClick: () -> Unit = {},
@@ -2630,6 +2579,7 @@ private fun CalculationResultsCardSection(
     isLandscapeTablet: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val uiState by viewModel.calcResultUiState.collectAsStateWithLifecycle()
     val result = uiState.result
     val colors = LocalAppColors.current
     val outerShape = remember { RoundedCornerShape(20.dp) }
@@ -3157,7 +3107,7 @@ private fun CalculationResultsCardSection(
 
                 // Left Button: صدور فاکتور (در حالت فروشنده) یا ارسال بصورت PDF (در حالت عادی)
                 val isInvoiceExpired = SubscriptionManager.isSubscriptionExpired()
-                val isEmptyInvoiceCart = isSeller && uiState.invoiceGoldItems.isEmpty()
+                val isEmptyInvoiceCart = isSeller && uiState.invoiceGoldItemsCount == 0
                 val isIssueDisabled = isSeller && (isInvoiceExpired || isEmptyInvoiceCart)
                 val context = androidx.compose.ui.platform.LocalContext.current
 
@@ -3454,21 +3404,21 @@ private fun CalculationResultsCardSection(
  */
 @Composable
 private fun MarketDashboardSection(
-    uiState: com.example.ui.viewmodel.CalculatorUiState,
-    searchQuery: String,
-    onSearchQueryChange: (String) -> Unit,
-    onCategorySelect: (String) -> Unit = {},
-    onItemClick: (MarketItem) -> Unit,
-    onHeaderClick: () -> Unit = {},
-    onAlertClick: () -> Unit = {},
-    onRefreshClick: () -> Unit = {},
-    onToggleShowIllustrations: (Boolean) -> Unit = {},
+    viewModel: GoldCalculatorViewModel,
     activeAlertCount: Int = 0,
     isPaused: Boolean = false,
     isScrollingState: State<Boolean>? = null,
     modifier: Modifier = Modifier
 ) {
+    val uiState by viewModel.marketDashboardUiState.collectAsStateWithLifecycle()
+    val searchQuery = uiState.marketSearchQuery
     val selectedCategory = uiState.selectedMarketCategoryFilter
+    val onSearchQueryChange: (String) -> Unit = remember(viewModel) { { viewModel.onMarketSearchQueryChanged(it) } }
+    val onCategorySelect: (String) -> Unit = remember(viewModel) { { viewModel.setMarketCategoryFilter(it) } }
+    val onItemClick: (MarketItem) -> Unit = remember(viewModel) { { item -> viewModel.onMarketItemClick(item) } }
+    val onHeaderClick: () -> Unit = remember(viewModel) { { viewModel.setMarketStatusSheetOpen(true) } }
+    val onAlertClick: () -> Unit = remember(viewModel) { { viewModel.setAlertsSheetOpen(true) } }
+    val onRefreshClick: () -> Unit = remember(viewModel) { { viewModel.refreshMarketPricesManual() } }
 
     val filteredItems = remember(searchQuery, selectedCategory, uiState.marketItems) {
         // فیلتر کردن نمادهای پنهان که هنوز قیمتی از API برای آن‌ها دریافت نشده است (قیمت صفر یا نامعتبر)

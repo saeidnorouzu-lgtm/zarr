@@ -99,8 +99,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -197,9 +197,9 @@ fun SellerInvoicesBottomSheet(
     val effectiveBottomInset = if (systemBottomInset > 0.dp) systemBottomInset else if (navBottom > 0.dp) navBottom else 60.dp
     val colors = LocalAppColors.current
     val context = LocalContext.current
-    val tabCounts by viewModel.invoiceTabCountsFlow.collectAsState(initial = com.example.data.db.InvoiceTabCounts())
-    val invoiceDbInvalidationTick by viewModel.salesInvoicesInvalidationFlow.collectAsState(initial = 0L)
-    val uiState by viewModel.uiState.collectAsState()
+    val tabCounts by viewModel.invoiceTabCountsFlow.collectAsStateWithLifecycle(initialValue = com.example.data.db.InvoiceTabCounts())
+    val invoiceDbInvalidationTick by viewModel.salesInvoicesInvalidationFlow.collectAsStateWithLifecycle(initialValue = 0L)
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val live18kMarketPrice = remember(uiState.marketItems, uiState.goldPriceInput, uiState.goldType) {
         com.example.data.util.CustomerCreditCalculator.resolveToday18kPrice(
             marketItems = uiState.marketItems,
@@ -261,7 +261,7 @@ fun SellerInvoicesBottomSheet(
     DisposableEffect(paginationController) {
         onDispose { paginationController.cancelAll() }
     }
-    val paginationState by paginationController.state.collectAsState()
+    val paginationState by paginationController.state.collectAsStateWithLifecycle()
     val invoiceExportController = com.example.data.util.rememberDocumentExportController()
 
     // هماهنگی یکپارچه Refresh هنگام تغییر فیلتر، جستجو یا هر تغییر دیتابیس (با نسل یکنواخت افزایشی و بدون Race Condition)
@@ -1164,7 +1164,7 @@ fun SellerInvoicesBottomSheet(
     // Delete Confirmation Dialog
     if (invoiceToDelete != null) {
         val inv = invoiceToDelete!!
-        val allCustomerCreditsForDelete by viewModel.customerCreditsFlow.collectAsState(initial = emptyList())
+        val allCustomerCreditsForDelete by viewModel.customerCreditsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         val invInstallments = remember(inv.installmentsJson) { InvoiceInstallment.listFromJson(inv.installmentsJson) }
         val hasUnsettledInstallments = !inv.isSettled && !inv.isVoided &&
             (inv.paymentMethod == "INSTALLMENT" || invInstallments.any { !it.isPaid } || inv.remainingAmount > 0L)
@@ -1293,8 +1293,8 @@ fun SellerInvoicesBottomSheet(
 
     // Sales Report Modal Dialog (محاسبه روی کل فاکتورهای دیتابیس، نه صرفاً صفحه جاری)
     if (showSalesReportDialog) {
-        val reportAllInvoices by viewModel.salesInvoicesFlow.collectAsState(initial = emptyList())
-        val reportAllCredits by viewModel.customerCreditsFlow.collectAsState(initial = emptyList())
+        val reportAllInvoices by viewModel.salesInvoicesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+        val reportAllCredits by viewModel.customerCreditsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         SalesReportModalDialog(
             allInvoices = reportAllInvoices,
             allCustomerCredits = reportAllCredits,
@@ -1305,7 +1305,7 @@ fun SellerInvoicesBottomSheet(
 
     // Unified Backup & Restore Dialog (بدون بارگذاری ۵۰٬۰۰۰ فاکتور در RAM هنگام باز کردن دیالوگ)
     if (showBackupRestoreDialog) {
-        val backupAllCustomers by viewModel.customersFlow.collectAsState(initial = emptyList())
+        val backupAllCustomers by viewModel.customersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         UnifiedBackupRestoreModalDialog(
             viewModel = viewModel,
             allInvoices = emptyList(),
@@ -1317,10 +1317,10 @@ fun SellerInvoicesBottomSheet(
 
     // Gold Balance & Profit Modal Dialog (ترازنامه وزنی طلا و سود و زیان دقیق روی کل رکوردهای دیتابیس)
     if (showGoldBalanceDialog) {
-        val balanceAllInvoices by viewModel.salesInvoicesFlow.collectAsState(initial = emptyList())
-        val balanceAllMeltBatches by viewModel.meltBatchesFlow.collectAsState(initial = emptyList())
-        val balanceAllInventory by viewModel.inventoryFlow.collectAsState(initial = emptyList())
-        val balanceAllCredits by viewModel.customerCreditsFlow.collectAsState(initial = emptyList())
+        val balanceAllInvoices by viewModel.salesInvoicesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+        val balanceAllMeltBatches by viewModel.meltBatchesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+        val balanceAllInventory by viewModel.inventoryFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+        val balanceAllCredits by viewModel.customerCreditsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         GoldBalanceAndProfitModalDialog(
             allInvoices = balanceAllInvoices,
             allMeltBatches = balanceAllMeltBatches,
@@ -1334,7 +1334,7 @@ fun SellerInvoicesBottomSheet(
 
     // Invoice Return & Refund Dialog
     if (voidInvoiceTarget != null && !voidInvoiceTarget!!.invoiceType.equals("BUY", ignoreCase = true)) {
-        val returnAllCustomers by viewModel.customersFlow.collectAsState(initial = emptyList())
+        val returnAllCustomers by viewModel.customersFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         InvoiceReturnAndRefundDialog(
             invoice = voidInvoiceTarget!!,
             allCustomers = returnAllCustomers,
