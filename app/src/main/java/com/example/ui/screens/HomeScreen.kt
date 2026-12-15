@@ -166,6 +166,7 @@ import com.example.ui.components.LuxuryGoldAddToInvoiceButton
 import com.example.ui.components.GoldInputField
 import com.example.ui.components.GoldTypeDropdownSelector
 import com.example.ui.components.IngotWeightSpinner
+import com.example.ui.components.LandscapeSideNavigationRail
 import com.example.ui.components.LuxuryBottomNavBar
 import com.example.ui.components.BarcodeScannerModal
 import androidx.compose.material3.IconButton
@@ -174,6 +175,8 @@ import com.example.ui.components.PdfExportHelper
 import com.example.ui.components.PersianFormatters
 import com.example.ui.components.QuickActionCircle
 import com.example.ui.components.ResultMetricBox
+import com.example.ui.components.TabletLandscapeInvoiceItemsBox
+import com.example.ui.components.ignoreIntrinsicHeight
 import com.example.ui.theme.BadgeGreenBg
 import com.example.ui.theme.BadgeGreenBorder
 import com.example.ui.theme.BadgePinkBg
@@ -497,6 +500,64 @@ fun HomeScreen(
                 if (colors.isDark && colors.isGlass) colors.forHomeDarkGlassLuxury() else colors
             }
 
+            val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+            val isLandscape = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+            val isLandscapeTablet = isLandscape && configuration.screenWidthDp >= 600
+            val isStrictTabletLandscape = isLandscape && configuration.smallestScreenWidthDp >= 600
+
+            val onTabSelectedLambda = remember(viewModel, context, performSecurityCheck) {
+                { tab: NavigationTab ->
+                    viewModel.onTabSelected(tab)
+                    when (tab) {
+                        NavigationTab.SETTINGS -> viewModel.setSettingsSheetOpen(true)
+                        NavigationTab.MARKET -> viewModel.setMarketStatusSheetOpen(true)
+                        NavigationTab.WALLET -> {
+                            performSecurityCheck(
+                                "تأیید هویت کیف پول و دارایی‌ها",
+                                "جهت مشاهده دارایی‌ها و کیف پول، اثر انگشت یا رمز را تأیید کنید"
+                            ) {
+                                viewModel.setWalletSheetOpen(true)
+                            }
+                        }
+                        NavigationTab.INVOICES -> {
+                            if (SubscriptionManager.isSubscriptionExpired()) {
+                                Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
+                            } else {
+                                performSecurityCheck(
+                                    "تأیید هویت مدیریت فاکتورها",
+                                    "جهت مشاهده و مدیریت فاکتورهای فروش طلا، اثر انگشت یا رمز را تأیید کنید"
+                                ) {
+                                    viewModel.setSellerInvoicesSheetOpen(true)
+                                }
+                            }
+                        }
+                        NavigationTab.CUSTOMERS -> {
+                            performSecurityCheck(
+                                "تأیید هویت دفترچه مشتریان",
+                                "جهت مشاهده مشخصات و حساب مشتریان، اثر انگشت یا رمز را تأیید کنید"
+                            ) {
+                                viewModel.setCustomersSheetOpen(true)
+                            }
+                        }
+                        NavigationTab.INVENTORY -> {
+                            viewModel.setInventorySheetOpen(true)
+                        }
+                        else -> {}
+                    }
+                }
+            }
+
+            val onOpenProtectedWallet = remember(viewModel, performSecurityCheck) {
+                {
+                    performSecurityCheck(
+                        "تأیید هویت کیف پول و دارایی‌ها",
+                        "جهت مشاهده دارایی‌ها و کیف پول، اثر انگشت یا رمز را تأیید کنید"
+                    ) {
+                        viewModel.setWalletSheetOpen(true)
+                    }
+                }
+            }
+
             CompositionLocalProvider(LocalAppColors provides mainScreenColors) {
             Scaffold(
                 modifier = modifier
@@ -510,52 +571,13 @@ fun HomeScreen(
                     },
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
-                    val onTabSelectedLambda = remember(viewModel, context, performSecurityCheck) {
-                        { tab: NavigationTab ->
-                            viewModel.onTabSelected(tab)
-                            when (tab) {
-                                NavigationTab.SETTINGS -> viewModel.setSettingsSheetOpen(true)
-                                NavigationTab.MARKET -> viewModel.setMarketStatusSheetOpen(true)
-                                NavigationTab.WALLET -> {
-                                    performSecurityCheck(
-                                        "تأیید هویت کیف پول و دارایی‌ها",
-                                        "جهت مشاهده دارایی‌ها و کیف پول، اثر انگشت یا رمز را تأیید کنید"
-                                    ) {
-                                        viewModel.setWalletSheetOpen(true)
-                                    }
-                                }
-                                NavigationTab.INVOICES -> {
-                                    if (SubscriptionManager.isSubscriptionExpired()) {
-                                        Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
-                                    } else {
-                                        performSecurityCheck(
-                                            "تأیید هویت مدیریت فاکتورها",
-                                            "جهت مشاهده و مدیریت فاکتورهای فروش طلا، اثر انگشت یا رمز را تأیید کنید"
-                                        ) {
-                                            viewModel.setSellerInvoicesSheetOpen(true)
-                                        }
-                                    }
-                                }
-                                NavigationTab.CUSTOMERS -> {
-                                    performSecurityCheck(
-                                        "تأیید هویت دفترچه مشتریان",
-                                        "جهت مشاهده مشخصات و حساب مشتریان، اثر انگشت یا رمز را تأیید کنید"
-                                    ) {
-                                        viewModel.setCustomersSheetOpen(true)
-                                    }
-                                }
-                                NavigationTab.INVENTORY -> {
-                                    viewModel.setInventorySheetOpen(true)
-                                }
-                                else -> {}
-                            }
-                        }
+                    if (!isLandscape) {
+                        LuxuryBottomNavBar(
+                            selectedTab = homeChromeState.selectedTab,
+                            isSellerMode = homeChromeState.isSellerMode,
+                            onTabSelected = onTabSelectedLambda
+                        )
                     }
-                    LuxuryBottomNavBar(
-                        selectedTab = homeChromeState.selectedTab,
-                        isSellerMode = homeChromeState.isSellerMode,
-                        onTabSelected = onTabSelectedLambda
-                    )
                 },
                 containerColor = Color.Transparent
             ) { innerPadding ->
@@ -564,167 +586,204 @@ fun HomeScreen(
                 derivedStateOf { mainScrollState.isScrollInProgress }
             }
 
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .verticalScroll(mainScrollState)
             ) {
-                // Top Header Section
-                AppHeader(
-                    activeAlertsCount = activeAlertsCount,
-                    onNewsClick = {
-                        viewModel.setNewsSheetOpen(true)
-                    },
-                    onEconomicCalendarClick = {
-                        viewModel.setEconomicCalendarSheetOpen(true)
-                    },
-                    onLearningIdeasClick = {
-                        viewModel.setLearningIdeasOpen(true)
-                    },
-                    onNotificationClick = {
-                        viewModel.setAlertsSheetOpen(true)
-                    },
-                    onChatClick = {
-                        viewModel.setChatSheetOpen(true)
-                    },
-                    onAvatarClick = {
-                        viewModel.setProfileSheetOpen(true)
-                    },
-                    onMenuClick = {
-                        viewModel.setSettingsSheetOpen(true)
-                    },
-                    onOpenProfile = { viewModel.setProfileSheetOpen(true) },
-                    onOpenAlerts = { viewModel.setAlertsSheetOpen(true) },
-                    onOpenMarketStatus = { viewModel.setMarketStatusSheetOpen(true) },
-                    onOpenSettings = { viewModel.setSettingsSheetOpen(true) },
-                    onOpenBankCalc = { viewModel.setBankCalculatorSheetOpen(true) },
-                    onOpenWallet = {
-                        performSecurityCheck(
-                            "تأیید هویت کیف پول و دارایی‌ها",
-                            "جهت مشاهده دارایی‌ها و کیف پول، اثر انگشت یا رمز را تأیید کنید"
-                        ) {
-                            viewModel.setWalletSheetOpen(true)
+                // در حالت Landscape (تبلت و گوشی افقی): منوی عمودی سمت راست (Start در RTL) شامل لوگو زرنگر و منوی همبرگری
+                if (isLandscape) {
+                    LandscapeSideNavigationRail(
+                        selectedTab = homeChromeState.selectedTab,
+                        isSellerMode = homeChromeState.isSellerMode,
+                        onTabSelected = onTabSelectedLambda,
+                        onNewsClick = { viewModel.setNewsSheetOpen(true) },
+                        onEconomicCalendarClick = { viewModel.setEconomicCalendarSheetOpen(true) },
+                        onLearningIdeasClick = { viewModel.setLearningIdeasOpen(true) },
+                        onNotificationClick = { viewModel.setAlertsSheetOpen(true) },
+                        onChatClick = { viewModel.setChatSheetOpen(true) },
+                        onAvatarClick = { viewModel.setProfileSheetOpen(true) },
+                        onMenuClick = { viewModel.setSettingsSheetOpen(true) },
+                        onOpenProfile = { viewModel.setProfileSheetOpen(true) },
+                        onOpenAlerts = { viewModel.setAlertsSheetOpen(true) },
+                        onOpenMarketStatus = { viewModel.setMarketStatusSheetOpen(true) },
+                        onOpenSettings = { viewModel.setSettingsSheetOpen(true) },
+                        onOpenBankCalc = { viewModel.setBankCalculatorSheetOpen(true) },
+                        onOpenWallet = onOpenProtectedWallet,
+                        onOpenHelpGuide = { viewModel.setHelpGuideOpen(true) },
+                        onOpenContactUs = { viewModel.setContactUsOpen(true) },
+                        onOpenRating = {
+                            openBazaarRatingPage(context)
+                            viewModel.confirmRateInBazaar()
                         }
-                    },
-                    onOpenHelpGuide = { viewModel.setHelpGuideOpen(true) },
-                    onOpenContactUs = { viewModel.setContactUsOpen(true) },
-                    onOpenRating = {
-                        openBazaarRatingPage(context)
-                        viewModel.confirmRateInBazaar()
-                    }
-                )
-
-                // پاپ‌آپ تبلیغات آنلاین از بالای صفحه
-                AdvertiseTopPopup(
-                    advertise = homeChromeState.activeAdvertise,
-                    visible = homeChromeState.isAdvertiseVisible,
-                    onDismiss = { viewModel.dismissAdvertise() }
-                )
-
-                // بنر اعلان نسخه جدید در بالای صفحه
-                AppUpdateTopBanner(
-                    visible = homeChromeState.isUpdateAvailable,
-                    versionText = homeChromeState.remoteVersionText,
-                    updateUrl = homeChromeState.updateUrl,
-                    onDismiss = { viewModel.dismissUpdateDialog() }
-                )
-
-                if (homePdfExportController.isExporting) {
-                    com.example.data.util.DocumentExportProgressBanner(
-                        controller = homePdfExportController,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                     )
                 }
 
-                Spacer(modifier = Modifier.height(2.dp))
-
-                val configuration = androidx.compose.ui.platform.LocalConfiguration.current
-                val isLandscape = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-                val isLandscapeTablet = isLandscape && configuration.screenWidthDp >= 600
-
-                val onViewDetailsClick = remember(viewModel) { { viewModel.setDetailsSheetOpen(true) } }
-                val onAddToWalletClick = remember(viewModel) { { viewModel.saveCurrentCalculationToHistory() } }
-
-                if (isLandscapeTablet) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .height(IntrinsicSize.Min),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Box(modifier = Modifier.weight(1.22f).fillMaxHeight()) {
-                            CalculationInputCardSection(
-                                viewModel = viewModel,
-                                isScrollingState = isMainScrollingState,
-                                onRequestChangeInvoiceMode = onRequestChangeInvoiceMode,
-                                onAddGoldToInvoiceClick = onAddGoldToInvoiceClick,
-                                isLandscapeTablet = true,
-                                modifier = Modifier.fillMaxHeight()
-                            )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(mainScrollState)
+                ) {
+                    // Top Header Section
+                    AppHeader(
+                        activeAlertsCount = activeAlertsCount,
+                        showLeadingBranding = !isLandscape,
+                        leadingLandscapeContent = if (isLandscape) {
+                            {
+                                com.example.ui.components.DailyStoreSummaryStripContainer(
+                                    viewModel = viewModel,
+                                    isCollectionActive = !sheetFlags.isAnySheetOpen,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onNewsClick = {
+                            viewModel.setNewsSheetOpen(true)
+                        },
+                        onEconomicCalendarClick = {
+                            viewModel.setEconomicCalendarSheetOpen(true)
+                        },
+                        onLearningIdeasClick = {
+                            viewModel.setLearningIdeasOpen(true)
+                        },
+                        onNotificationClick = {
+                            viewModel.setAlertsSheetOpen(true)
+                        },
+                        onChatClick = {
+                            viewModel.setChatSheetOpen(true)
+                        },
+                        onAvatarClick = {
+                            viewModel.setProfileSheetOpen(true)
+                        },
+                        onMenuClick = {
+                            viewModel.setSettingsSheetOpen(true)
+                        },
+                        onOpenProfile = { viewModel.setProfileSheetOpen(true) },
+                        onOpenAlerts = { viewModel.setAlertsSheetOpen(true) },
+                        onOpenMarketStatus = { viewModel.setMarketStatusSheetOpen(true) },
+                        onOpenSettings = { viewModel.setSettingsSheetOpen(true) },
+                        onOpenBankCalc = { viewModel.setBankCalculatorSheetOpen(true) },
+                        onOpenWallet = onOpenProtectedWallet,
+                        onOpenHelpGuide = { viewModel.setHelpGuideOpen(true) },
+                        onOpenContactUs = { viewModel.setContactUsOpen(true) },
+                        onOpenRating = {
+                            openBazaarRatingPage(context)
+                            viewModel.confirmRateInBazaar()
                         }
+                    )
 
-                        Box(modifier = Modifier.weight(0.78f).fillMaxHeight()) {
-                            CalculationResultsCardSection(
-                                viewModel = viewModel,
-                                onViewDetailsClick = onViewDetailsClick,
-                                onAddToWalletClick = onAddToWalletClick,
-                                onAddGoldItemClick = onAddGoldToInvoiceClick,
-                                onViewInvoiceClick = onViewInvoiceClick,
-                                onExportPdfClick = launchHomeCalculationPdfExport,
-                                onIssueInvoiceClick = onIssueInvoiceClick,
-                                isLandscapeTablet = true,
-                                modifier = Modifier.fillMaxHeight()
-                            )
-                        }
+                    // پاپ‌آپ تبلیغات آنلاین از بالای صفحه
+                    AdvertiseTopPopup(
+                        advertise = homeChromeState.activeAdvertise,
+                        visible = homeChromeState.isAdvertiseVisible,
+                        onDismiss = { viewModel.dismissAdvertise() }
+                    )
+
+                    // بنر اعلان نسخه جدید در بالای صفحه
+                    AppUpdateTopBanner(
+                        visible = homeChromeState.isUpdateAvailable,
+                        versionText = homeChromeState.remoteVersionText,
+                        updateUrl = homeChromeState.updateUrl,
+                        onDismiss = { viewModel.dismissUpdateDialog() }
+                    )
+
+                    if (homePdfExportController.isExporting) {
+                        com.example.data.util.DocumentExportProgressBanner(
+                            controller = homePdfExportController,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
                     }
-                } else {
-                    // Card 1: اطلاعات محاسبه (Calculation Info Card)
-                    CalculationInputCardSection(
+
+                    Spacer(modifier = Modifier.height(2.dp))
+
+                    val onViewDetailsClick = remember(viewModel) { { viewModel.setDetailsSheetOpen(true) } }
+                    val onAddToWalletClick = remember(viewModel) { { viewModel.saveCurrentCalculationToHistory() } }
+
+                    if (isLandscapeTablet) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp)
+                                .height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Box(modifier = Modifier.weight(1.34f).fillMaxHeight()) {
+                                CalculationInputCardSection(
+                                    viewModel = viewModel,
+                                    isScrollingState = isMainScrollingState,
+                                    onRequestChangeInvoiceMode = onRequestChangeInvoiceMode,
+                                    onAddGoldToInvoiceClick = onAddGoldToInvoiceClick,
+                                    isLandscapeTablet = true,
+                                    modifier = Modifier.fillMaxHeight()
+                                )
+                            }
+
+                            Box(modifier = Modifier.weight(0.66f).fillMaxHeight()) {
+                                CalculationResultsCardSection(
+                                    viewModel = viewModel,
+                                    onViewDetailsClick = onViewDetailsClick,
+                                    onAddToWalletClick = onAddToWalletClick,
+                                    onAddGoldItemClick = onAddGoldToInvoiceClick,
+                                    onViewInvoiceClick = onViewInvoiceClick,
+                                    onExportPdfClick = launchHomeCalculationPdfExport,
+                                    onIssueInvoiceClick = onIssueInvoiceClick,
+                                    isLandscapeTablet = true,
+                                    showTabletLandscapeInvoiceItems = isStrictTabletLandscape,
+                                    modifier = Modifier.fillMaxHeight()
+                                )
+                            }
+                        }
+                    } else {
+                        // Card 1: اطلاعات محاسبه (Calculation Info Card)
+                        CalculationInputCardSection(
+                            viewModel = viewModel,
+                            isScrollingState = isMainScrollingState,
+                            onRequestChangeInvoiceMode = onRequestChangeInvoiceMode,
+                            onAddGoldToInvoiceClick = onAddGoldToInvoiceClick
+                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // Card 2: نتایج محاسبه (Calculation Results Card)
+                        CalculationResultsCardSection(
+                            viewModel = viewModel,
+                            onViewDetailsClick = onViewDetailsClick,
+                            onAddToWalletClick = onAddToWalletClick,
+                            onAddGoldItemClick = onAddGoldToInvoiceClick,
+                            onViewInvoiceClick = onViewInvoiceClick,
+                            onExportPdfClick = launchHomeCalculationPdfExport,
+                            onIssueInvoiceClick = onIssueInvoiceClick
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(26.dp))
+
+                    // Card 3: داشبورد بازار (Market Dashboard Section)
+                    MarketDashboardSection(
                         viewModel = viewModel,
+                        activeAlertCount = activeAlertsCount,
+                        isPaused = homeChromeState.showWelcomeDialog,
                         isScrollingState = isMainScrollingState,
-                        onRequestChangeInvoiceMode = onRequestChangeInvoiceMode,
-                        onAddGoldToInvoiceClick = onAddGoldToInvoiceClick
+                        isLandscape = isLandscape
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Card 2: نتایج محاسبه (Calculation Results Card)
-                    CalculationResultsCardSection(
-                        viewModel = viewModel,
-                        onViewDetailsClick = onViewDetailsClick,
-                        onAddToWalletClick = onAddToWalletClick,
-                        onAddGoldItemClick = onAddGoldToInvoiceClick,
-                        onViewInvoiceClick = onViewInvoiceClick,
-                        onExportPdfClick = launchHomeCalculationPdfExport,
-                        onIssueInvoiceClick = onIssueInvoiceClick
+                    // Quick Action Center (5 circular luxury buttons)
+                    QuickActionCenterSection(
+                        onChequeManagementClick = { viewModel.setChequeManagementSheetOpen(true) },
+                        onYieldCalculatorClick = { viewModel.setYieldCalculatorSheetOpen(true) },
+                        onBankCalculatorClick = { viewModel.setBankCalculatorSheetOpen(true) },
+                        onPredictionClick = { viewModel.setPredictionSheetOpen(true) },
+                        onCurrencyConvertClick = { viewModel.setCurrencyConvertSheetOpen(true) }
                     )
+
+                    Spacer(modifier = Modifier.height(20.dp))
                 }
-
-                Spacer(modifier = Modifier.height(26.dp))
-
-                // Card 3: داشبورد بازار (Market Dashboard Section)
-                MarketDashboardSection(
-                    viewModel = viewModel,
-                    activeAlertCount = activeAlertsCount,
-                    isPaused = homeChromeState.showWelcomeDialog,
-                    isScrollingState = isMainScrollingState
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // Quick Action Center (5 circular luxury buttons)
-                QuickActionCenterSection(
-                    onChequeManagementClick = { viewModel.setChequeManagementSheetOpen(true) },
-                    onYieldCalculatorClick = { viewModel.setYieldCalculatorSheetOpen(true) },
-                    onBankCalculatorClick = { viewModel.setBankCalculatorSheetOpen(true) },
-                    onPredictionClick = { viewModel.setPredictionSheetOpen(true) },
-                    onCurrencyConvertClick = { viewModel.setCurrencyConvertSheetOpen(true) }
-                )
-
-                Spacer(modifier = Modifier.height(20.dp))
             }
         }
         }
@@ -2175,7 +2234,7 @@ private fun CalculationInputCardSection(
             if (showTax) {
                 inputItems.add { mod ->
                     GoldInputField(
-                        label = "ارزش افزوده",
+                        label = "ارزش افزوده (%)",
                         value = uiState.taxPercentInput,
                         onValueChange = { viewModel.onTaxPercentChanged(it) },
                         trailingIcon = Icons.Default.Receipt,
@@ -2192,7 +2251,7 @@ private fun CalculationInputCardSection(
             if (showStoneDeduction) {
                 inputItems.add { mod ->
                     GoldInputField(
-                        label = "کسر سنگ",
+                        label = "کسر سنگ (گرم)",
                         value = uiState.stoneDeductionInput,
                         onValueChange = { viewModel.onStoneDeductionChanged(it) },
                         trailingIcon = Icons.Default.Scale,
@@ -2209,7 +2268,7 @@ private fun CalculationInputCardSection(
             if (showAccessories) {
                 inputItems.add { mod ->
                     GoldInputField(
-                        label = "متعلقات",
+                        label = "متعلقات (تومان)",
                         value = uiState.accessoriesPriceInput,
                         onValueChange = { viewModel.onAccessoriesPriceChanged(it) },
                         trailingIcon = Icons.Default.MonetizationOn,
@@ -2579,6 +2638,7 @@ private fun CalculationResultsCardSection(
     onExportPdfClick: () -> Unit,
     onIssueInvoiceClick: () -> Unit = {},
     isLandscapeTablet: Boolean = false,
+    showTabletLandscapeInvoiceItems: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.calcResultUiState.collectAsStateWithLifecycle()
@@ -2994,7 +3054,17 @@ private fun CalculationResultsCardSection(
                 }
             }
 
-            if (isLandscapeTablet) {
+            if (isLandscapeTablet && showTabletLandscapeInvoiceItems && isStoreModeLayout) {
+                TabletLandscapeInvoiceItemsBox(
+                    invoiceGoldItems = uiState.invoiceGoldItems,
+                    isBuyMode = isBuyMode,
+                    onRemoveItem = { itemId -> viewModel.removeGoldItemFromInvoice(itemId) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .ignoreIntrinsicHeight()
+                )
+            } else if (isLandscapeTablet) {
                 Spacer(modifier = Modifier.weight(1f))
             } else {
                 Spacer(modifier = Modifier.height(2.dp))
@@ -3096,7 +3166,9 @@ private fun CalculationResultsCardSection(
                             text = "جزئیات",
                             color = if (colors.isDark) Color(0xFF00E5B8) else Color(0xFF059669),
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                         Icon(
                             imageVector = Icons.Default.FormatListNumbered,
@@ -3287,7 +3359,9 @@ private fun CalculationResultsCardSection(
                                 if (colors.isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
                             },
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                         Icon(
                             imageVector = if (isSeller) {
@@ -3410,6 +3484,7 @@ private fun MarketDashboardSection(
     activeAlertCount: Int = 0,
     isPaused: Boolean = false,
     isScrollingState: State<Boolean>? = null,
+    isLandscape: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.marketDashboardUiState.collectAsStateWithLifecycle()
@@ -3470,6 +3545,123 @@ private fun MarketDashboardSection(
     }
 
     val colors = LocalAppColors.current
+    val alarmShape = remember { RoundedCornerShape(10.dp) }
+
+    val alarmAndSearchControls: @Composable () -> Unit = {
+        // Button to open alert manager
+        Box(
+            modifier = Modifier
+                .height(36.dp)
+                .testTag("market_alarm_button")
+                .clip(alarmShape)
+                .then(
+                    if (colors.isGlass) {
+                        Modifier
+                            .background(colors.glassCardBrush())
+                            .border(1.dp, colors.glassBorderBrush(), alarmShape)
+                    } else {
+                        Modifier
+                            .background(colors.cardElevated)
+                            .border(
+                                1.dp,
+                                if (activeAlertCount > 0) (if (colors.isDark) EmeraldGlow else Color(0xFF059669)) else colors.cardBorder,
+                                alarmShape
+                            )
+                    }
+                )
+                .clickable(onClick = onAlertClick)
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Notifications,
+                    contentDescription = "آلارم‌ها",
+                    tint = if (activeAlertCount > 0) GoldLight else colors.textSecondary,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = if (activeAlertCount > 0) "آلارم (${PersianFormatters.toPersianDigits(activeAlertCount.toString())})" else "آلارم",
+                    color = if (activeAlertCount > 0) (if (colors.isDark) EmeraldGlow else Color(0xFF047857)) else colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        // Search box
+        Box(
+            modifier = Modifier
+                .width(135.dp)
+                .height(36.dp)
+                .testTag("market_search_box")
+                .clip(alarmShape)
+                .then(
+                    if (colors.isGlass) {
+                        Modifier
+                            .background(colors.glassCardBrush())
+                            .border(1.dp, colors.glassBorderBrush(), alarmShape)
+                    } else {
+                        Modifier
+                            .background(colors.inputBackground)
+                            .border(1.dp, colors.inputBorder, alarmShape)
+                    }
+                )
+                .padding(horizontal = 6.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = "جستجو",
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+
+                BasicTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchQueryChange,
+                    textStyle = TextStyle(
+                        color = colors.textPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Start
+                    ),
+                    singleLine = true,
+                    cursorBrush = SolidColor(if (colors.isDark) EmeraldGlow else Color(0xFF059669)),
+                    modifier = Modifier.weight(1f),
+                    decorationBox = { innerTextField ->
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "جستجوی نماد...",
+                                color = colors.textSecondary.copy(alpha = 0.6f),
+                                fontSize = 10.5.sp
+                            )
+                        }
+                        innerTextField()
+                    }
+                )
+
+                if (searchQuery.isNotEmpty()) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "پاک کردن",
+                        tint = colors.textSecondary,
+                        modifier = Modifier
+                            .size(13.dp)
+                            .clickable { onSearchQueryChange("") }
+                    )
+                }
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -3477,7 +3669,7 @@ private fun MarketDashboardSection(
             .padding(horizontal = 16.dp)
             .graphicsLayer()
     ) {
-        // Section Header Row: داشبورد بازار (Right) & دکمه مدیریت آلارم + باکس جستجو
+        // Section Header Row: داشبورد بازار (Right) & در حالت عمودی دکمه مدیریت آلارم + باکس جستجو
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -3506,123 +3698,13 @@ private fun MarketDashboardSection(
                 )
             }
 
-            // Left in RTL: Alarm button & Search box
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                // Button to open alert manager
-                val alarmShape = remember { RoundedCornerShape(10.dp) }
-                Box(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .clip(alarmShape)
-                        .then(
-                            if (colors.isGlass) {
-                                Modifier
-                                    .background(colors.glassCardBrush())
-                                    .border(1.dp, colors.glassBorderBrush(), alarmShape)
-                            } else {
-                                Modifier
-                                    .background(colors.cardElevated)
-                                    .border(
-                                        1.dp,
-                                        if (activeAlertCount > 0) (if (colors.isDark) EmeraldGlow else Color(0xFF059669)) else colors.cardBorder,
-                                        alarmShape
-                                    )
-                            }
-                        )
-                        .clickable(onClick = onAlertClick)
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center
+            // Left in RTL (فقط در حالت عمودی): Alarm button & Search box
+            if (!isLandscape) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Notifications,
-                            contentDescription = "آلارم‌ها",
-                            tint = if (activeAlertCount > 0) GoldLight else colors.textSecondary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = if (activeAlertCount > 0) "آلارم (${PersianFormatters.toPersianDigits(activeAlertCount.toString())})" else "آلارم",
-                            color = if (activeAlertCount > 0) (if (colors.isDark) EmeraldGlow else Color(0xFF047857)) else colors.textSecondary,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-
-                // Search box
-                val searchShape = alarmShape
-                Box(
-                    modifier = Modifier
-                        .width(135.dp)
-                        .height(36.dp)
-                        .clip(searchShape)
-                        .then(
-                            if (colors.isGlass) {
-                                Modifier
-                                    .background(colors.glassCardBrush())
-                                    .border(1.dp, colors.glassBorderBrush(), searchShape)
-                            } else {
-                                Modifier
-                                    .background(colors.inputBackground)
-                                    .border(1.dp, colors.inputBorder, searchShape)
-                            }
-                        )
-                        .padding(horizontal = 6.dp),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = "جستجو",
-                            tint = colors.textSecondary,
-                            modifier = Modifier.size(14.dp)
-                        )
-
-                        BasicTextField(
-                            value = searchQuery,
-                            onValueChange = onSearchQueryChange,
-                            textStyle = TextStyle(
-                                color = colors.textPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                textAlign = TextAlign.Start
-                            ),
-                            singleLine = true,
-                            cursorBrush = SolidColor(if (colors.isDark) EmeraldGlow else Color(0xFF059669)),
-                            modifier = Modifier.weight(1f),
-                            decorationBox = { innerTextField ->
-                                if (searchQuery.isEmpty()) {
-                                    Text(
-                                        text = "جستجوی نماد...",
-                                        color = colors.textSecondary.copy(alpha = 0.6f),
-                                        fontSize = 10.5.sp
-                                    )
-                                }
-                                innerTextField()
-                            }
-                        )
-
-                        if (searchQuery.isNotEmpty()) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "پاک کردن",
-                                tint = colors.textSecondary,
-                                modifier = Modifier
-                                    .size(13.dp)
-                                    .clickable { onSearchQueryChange("") }
-                            )
-                        }
-                    }
+                    alarmAndSearchControls()
                 }
             }
         }
@@ -3813,46 +3895,56 @@ private fun MarketDashboardSection(
                     SolidColor(statusBorder)
                 }
             }
-            Box(
-                modifier = Modifier
-                    .clip(statusShape)
-                    .background(statusBgBrush)
-                    .border(
-                        1.dp,
-                        statusBorderBrush,
-                        statusShape
-                    )
-                    .clickable(onClick = onRefreshClick)
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                Box(
+                    modifier = Modifier
+                        .testTag("market_status_date_time_badge")
+                        .clip(statusShape)
+                        .background(statusBgBrush)
+                        .border(
+                            1.dp,
+                            statusBorderBrush,
+                            statusShape
+                        )
+                        .clickable(onClick = onRefreshClick)
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .background(statusColor, CircleShape)
-                    )
-                    val displayDate = uiState.lastMarketUpdateDateLabel.ifBlank { todayDateFormatted }
-                    Text(
-                        text = when {
-                            uiState.isMarketUpdating -> "در حال دریافت..."
-                            isOnlineLive -> " $displayDate - $timeDisplay"
-                            uiState.hasCachedMarketPrices && timeDisplay.isNotEmpty() -> "آفلاین • کش: $displayDate - $timeDisplay"
-                            uiState.hasCachedMarketPrices -> "آفلاین • کش: $displayDate"
-                            else -> "آفلاین (به‌روزرسانی: $displayDate)"
-                        },
-                        color = statusColor,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = "بروزرسانی قیمت‌ها",
-                        tint = statusColor,
-                        modifier = Modifier.size(11.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .background(statusColor, CircleShape)
+                        )
+                        val displayDate = uiState.lastMarketUpdateDateLabel.ifBlank { todayDateFormatted }
+                        Text(
+                            text = when {
+                                uiState.isMarketUpdating -> "در حال دریافت..."
+                                isOnlineLive -> " $displayDate - $timeDisplay"
+                                uiState.hasCachedMarketPrices && timeDisplay.isNotEmpty() -> "آفلاین • کش: $displayDate - $timeDisplay"
+                                uiState.hasCachedMarketPrices -> "آفلاین • کش: $displayDate"
+                                else -> "آفلاین (به‌روزرسانی: $displayDate)"
+                            },
+                            color = statusColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "بروزرسانی قیمت‌ها",
+                            tint = statusColor,
+                            modifier = Modifier.size(11.dp)
+                        )
+                    }
+                }
+
+                if (isLandscape) {
+                    alarmAndSearchControls()
                 }
             }
         }

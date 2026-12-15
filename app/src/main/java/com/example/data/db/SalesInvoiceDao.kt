@@ -328,9 +328,71 @@ interface SalesInvoiceDao {
     @Update
     suspend fun updateInvoice(invoice: SalesInvoiceEntity)
 
+    @Query(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN finalPrice ELSE 0 END), 0) AS activeSellRevenue,
+            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN netGoldWeight ELSE 0.0 END), 0.0) AS activeSellNetWeight,
+            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN profitAmount ELSE 0 END), 0) AS activeSellProfit,
+            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN wageAmount ELSE 0 END), 0) AS activeSellWage,
+            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN accessoriesPrice ELSE 0 END), 0) AS activeSellAccessories,
+            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN discountAmount ELSE 0 END), 0) AS activeSellDiscount,
+            COALESCE(SUM(CASE WHEN invoiceType = 'BUY' AND isVoided = 0 THEN finalPrice ELSE 0 END), 0) AS activeBuyAmount,
+            COALESCE(SUM(CASE WHEN invoiceType = 'BUY' AND isVoided = 0 THEN netGoldWeight ELSE 0.0 END), 0.0) AS activeBuyNetWeight,
+            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND replacedByInvoiceNumber = '' AND returnedItemsJson != '' THEN 1 ELSE 0 END), 0) AS legacyPartialReturnCount
+        FROM sales_invoices
+        WHERE timestamp >= :startOfTodayMs AND timestamp < :startOfTomorrowMs
+        """
+    )
+    suspend fun getDailySummaryInvoiceAggregates(
+        startOfTodayMs: Long,
+        startOfTomorrowMs: Long
+    ): DailyInvoiceSummaryAggregateRow
+
+    @Query(
+        """
+        SELECT id, isVoided, finalPrice, netGoldWeight, profitAmount, wageAmount, accessoriesPrice, discountAmount, itemsJson, returnedItemsJson
+        FROM sales_invoices
+        WHERE timestamp >= :startOfTodayMs
+          AND timestamp < :startOfTomorrowMs
+          AND invoiceType != 'BUY'
+          AND replacedByInvoiceNumber = ''
+          AND returnedItemsJson != ''
+        """
+    )
+    suspend fun getDailyLegacyPartialReturnRows(
+        startOfTodayMs: Long,
+        startOfTomorrowMs: Long
+    ): List<DailyLegacyPartialReturnRow>
+
     @Delete
     suspend fun deleteInvoice(invoice: SalesInvoiceEntity)
 }
+
+data class DailyInvoiceSummaryAggregateRow(
+    val activeSellRevenue: Long = 0L,
+    val activeSellNetWeight: Double = 0.0,
+    val activeSellProfit: Long = 0L,
+    val activeSellWage: Long = 0L,
+    val activeSellAccessories: Long = 0L,
+    val activeSellDiscount: Long = 0L,
+    val activeBuyAmount: Long = 0L,
+    val activeBuyNetWeight: Double = 0.0,
+    val legacyPartialReturnCount: Int = 0
+)
+
+data class DailyLegacyPartialReturnRow(
+    val id: Long,
+    val isVoided: Boolean,
+    val finalPrice: Long,
+    val netGoldWeight: Double,
+    val profitAmount: Long,
+    val wageAmount: Long,
+    val accessoriesPrice: Long,
+    val discountAmount: Long,
+    val itemsJson: String,
+    val returnedItemsJson: String
+)
 
 data class InvoiceTabCounts(
     val totalCount: Int = 0,

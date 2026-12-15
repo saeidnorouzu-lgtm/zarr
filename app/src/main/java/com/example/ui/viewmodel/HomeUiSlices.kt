@@ -87,7 +87,8 @@ data class CalcResultUiSlice(
     val result: GoldCalculationResult? = null,
     val isSellerMode: Boolean = false,
     val invoiceMode: InvoiceMode = InvoiceMode.SELL,
-    val invoiceGoldItemsCount: Int = 0
+    val invoiceGoldItemsCount: Int = 0,
+    val invoiceGoldItems: List<InvoiceGoldItem> = emptyList()
 )
 
 @Immutable
@@ -134,6 +135,60 @@ data class HomeSheetFlagsSlice(
     val preSelectedAlertSymbolKey: String? = null,
     val selectedPredictionSymbol: String = "bitcoin",
     val selectedMarketItemForChart: MarketItem? = null
+) {
+    val isAnySheetOpen: Boolean
+        get() = isDetailsSheetOpen ||
+            isHistoryOpen ||
+            isChartOpen ||
+            isMarketStatusOpen ||
+            isBankCalculatorOpen ||
+            isScannerOpen ||
+            isCurrencyConvertOpen ||
+            isWalletOpen ||
+            isProfileOpen ||
+            isSettingsOpen ||
+            isYieldCalculatorOpen ||
+            isPredictionSheetOpen ||
+            isAlertsSheetOpen ||
+            isChatSheetOpen ||
+            isNewsSheetOpen ||
+            isEconomicCalendarOpen ||
+            isLearningIdeasOpen ||
+            isHelpGuideOpen ||
+            isContactUsOpen ||
+            isIssueInvoiceSheetOpen ||
+            isSellerInvoicesSheetOpen ||
+            isCustomersSheetOpen ||
+            isInventorySheetOpen ||
+            isChequeManagementOpen
+}
+
+@Immutable
+sealed interface DailyStoreSummaryLoadState {
+    @Immutable
+    data object Loading : DailyStoreSummaryLoadState
+
+    @Immutable
+    data class Ready(
+        val salesWeightGrams: Double,
+        val salesAmountToman: Long,
+        val purchaseWeightGrams: Double,
+        val purchaseAmountToman: Long,
+        val netProfitOrLossToman: Long,
+        val upcomingChequesCount: Int,
+        val dayStartMillis: Long
+    ) : DailyStoreSummaryLoadState
+
+    @Immutable
+    data class Error(
+        val message: String = "خطا در بارگذاری خلاصه روزانه"
+    ) : DailyStoreSummaryLoadState
+}
+
+@Immutable
+data class DailyStoreSummaryUiState(
+    val loadState: DailyStoreSummaryLoadState = DailyStoreSummaryLoadState.Loading,
+    val isNumbersHidden: Boolean = false
 )
 
 fun CalculatorUiState.toThemeUiState(): ThemeUiState = ThemeUiState(
@@ -195,7 +250,8 @@ fun CalculatorUiState.toCalcResultUiSlice(): CalcResultUiSlice = CalcResultUiSli
     result = result,
     isSellerMode = isSellerMode,
     invoiceMode = invoiceMode,
-    invoiceGoldItemsCount = invoiceGoldItems.size
+    invoiceGoldItemsCount = invoiceGoldItems.size,
+    invoiceGoldItems = invoiceGoldItems
 )
 
 fun CalculatorUiState.toMarketDashboardUiSlice(): MarketDashboardUiSlice = MarketDashboardUiSlice(

@@ -420,6 +420,35 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, _uiState.value.toHomeSheetFlagsSlice())
 
+    private val _isDailySummaryNumbersHidden = MutableStateFlow(false)
+    val isDailySummaryNumbersHidden: StateFlow<Boolean> = _isDailySummaryNumbersHidden.asStateFlow()
+
+    fun toggleDailySummaryNumbersVisibility() {
+        _isDailySummaryNumbersHidden.update { !it }
+    }
+
+    @Volatile
+    @androidx.annotation.VisibleForTesting
+    internal var dailySummaryNowMillisProvider: () -> Long = System::currentTimeMillis
+
+    @Volatile
+    @androidx.annotation.VisibleForTesting
+    internal var dailySummaryTimeZoneProvider: () -> java.util.TimeZone = java.util.TimeZone::getDefault
+
+    /**
+     * جریان سرد (Cold Flow) خلاصه روزانه فروشگاه برای نوار مدیریتی حالت Landscape.
+     * در حالت Portrait یا پیش از StartupState.Ready هیچ Collector یا کوئری اجرا نمی‌شود.
+     */
+    val dailyStoreSummaryFlow: Flow<DailyStoreSummaryLoadState> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        com.example.data.db.DailyStoreSummaryRepository.observeDailySummary(
+            appContext = getApplication(),
+            ensureDbCompatible = { ensureDbCompatible() },
+            dbProvider = { db },
+            nowMillisProvider = { dailySummaryNowMillisProvider() },
+            timeZoneProvider = { dailySummaryTimeZoneProvider() }
+        )
+    }
+
     private val _matchedScannedInventoryItem = MutableStateFlow<com.example.data.db.GoldItemEntity?>(null)
     val matchedScannedInventoryItem: StateFlow<com.example.data.db.GoldItemEntity?> = _matchedScannedInventoryItem.asStateFlow()
 

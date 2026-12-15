@@ -52,9 +52,33 @@ interface MeltBatchDao {
     @Query("DELETE FROM melt_batches WHERE abshodehFamilyId = :familyId")
     suspend fun deleteByFamilyId(familyId: Long)
 
+    @Query(
+        """
+        SELECT weightDiff750Eq, weightedAvgPurchasePricePerGram, totalValueDropToman, netMeltProfitOrLoss
+        FROM melt_batches
+        WHERE status = :completedStatus
+          AND (
+              (completedAt > 0 AND completedAt >= :startOfTodayMs AND completedAt < :startOfTomorrowMs)
+              OR (completedAt = 0 AND sentAt >= :startOfTodayMs AND sentAt < :startOfTomorrowMs)
+          )
+        """
+    )
+    suspend fun getCompletedMeltBatchesForDailySummary(
+        startOfTodayMs: Long,
+        startOfTomorrowMs: Long,
+        completedStatus: String = MeltBatchEntity.STATUS_COMPLETED
+    ): List<DailyMeltPnLRow>
+
     @Query("DELETE FROM melt_batches")
     suspend fun deleteAll()
 }
+
+data class DailyMeltPnLRow(
+    val weightDiff750Eq: Double,
+    val weightedAvgPurchasePricePerGram: Long,
+    val totalValueDropToman: Long,
+    val netMeltProfitOrLoss: Long
+)
 
 data class MeltMergeRef(
     val abshodehBarcode: String,

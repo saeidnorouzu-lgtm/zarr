@@ -261,6 +261,430 @@ fun ModernMenuDivider(
  * Top Bar with User Avatar, Title, Notification Bell and Hamburger Menu
  */
 @Composable
+fun AppHamburgerMenuButton(
+    onNotificationClick: () -> Unit,
+    onAvatarClick: () -> Unit,
+    onMenuClick: () -> Unit,
+    onNewsClick: (() -> Unit)? = null,
+    onEconomicCalendarClick: (() -> Unit)? = null,
+    onLearningIdeasClick: (() -> Unit)? = null,
+    onChatClick: (() -> Unit)? = null,
+    onOpenProfile: (() -> Unit)? = null,
+    onOpenAlerts: (() -> Unit)? = null,
+    onOpenMarketStatus: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
+    onOpenBankCalc: (() -> Unit)? = null,
+    onOpenWallet: (() -> Unit)? = null,
+    onOpenHelpGuide: (() -> Unit)? = null,
+    onOpenContactUs: (() -> Unit)? = null,
+    onOpenRating: (() -> Unit)? = null,
+    userInitials: String? = null,
+    modifier: Modifier = Modifier
+) {
+    var isMenuOpen by remember { mutableStateOf(false) }
+    val colors = LocalAppColors.current
+    val context = LocalContext.current
+    val resolvedInitials = if (userInitials != null) {
+        userInitials
+    } else {
+        val prefs = remember { context.getSharedPreferences("prediction_user_prefs", Context.MODE_PRIVATE) }
+        var localInitials by remember {
+            val name = prefs.getString("pref_user_name", null)
+            mutableStateOf(UserInitialsUtil.computeUserInitials(name))
+        }
+        DisposableEffect(prefs) {
+            val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == "pref_user_name" || key == "pref_user_initials") {
+                    val name = prefs.getString("pref_user_name", null)
+                    localInitials = UserInitialsUtil.computeUserInitials(name)
+                }
+            }
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            onDispose {
+                prefs.unregisterOnSharedPreferenceChangeListener(listener)
+            }
+        }
+        localInitials
+    }
+
+    Box(modifier = modifier) {
+        IconButton(
+            onClick = { isMenuOpen = true },
+            modifier = Modifier
+                .size(36.dp)
+                .testTag("hamburger_menu_button")
+                .clip(CircleShape)
+                .background(colors.cardElevated)
+                .border(1.dp, colors.cardBorder, CircleShape)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Menu,
+                contentDescription = "منوی اصلی",
+                tint = colors.textPrimary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        DropdownMenu(
+            expanded = isMenuOpen,
+            onDismissRequest = { isMenuOpen = false },
+            modifier = Modifier
+                .widthIn(min = 285.dp)
+                .background(colors.cardBackground)
+                .border(1.2.dp, colors.cardBorder, RoundedCornerShape(16.dp))
+                .padding(vertical = 4.dp)
+        ) {
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(EmeraldGlow.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.AccountCircle, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857), modifier = Modifier.size(18.dp))
+                        }
+                        Text("پروفایل و اطلاعات کاربری ($resolvedInitials)", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onOpenProfile?.invoke() ?: onAvatarClick()
+                }
+            )
+
+            ModernMenuDivider(accentColor = GoldLight)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(GoldLight.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.MenuBook, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
+                        }
+                        Text("راهنمای جامع و آموزش برنامه", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onOpenHelpGuide?.invoke()
+                }
+            )
+
+            ModernMenuDivider(accentColor = EmeraldGlow)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(EmeraldGlow.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.DateRange, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857), modifier = Modifier.size(18.dp))
+                        }
+                        Text("تقویم رویدادهای اقتصادی", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onEconomicCalendarClick?.invoke()
+                }
+            )
+
+            ModernMenuDivider(accentColor = GoldLight)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(GoldLight.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Lightbulb, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
+                        }
+                        Text("ایده‌های یادگیری و تحلیل بازار", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onLearningIdeasClick?.invoke()
+                }
+            )
+
+            ModernMenuDivider(accentColor = GoldLight)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(GoldLight.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Newspaper, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
+                        }
+                        Text("اخبار و تحلیل‌های هوش مصنوعی بازار", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onNewsClick?.invoke()
+                }
+            )
+
+            ModernMenuDivider(accentColor = CyanAccent)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CyanAccent.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Forum, contentDescription = null, tint = if (colors.isDark) CyanAccent else Color(0xFF0284C7), modifier = Modifier.size(18.dp))
+                        }
+                        Text("اتاق گفتگو و تبادل نظر بازار", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onChatClick?.invoke()
+                }
+            )
+
+            ModernMenuDivider(accentColor = GoldLight)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(GoldLight.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Notifications, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
+                        }
+                        Text("مدیریت آلارم‌ها و هشدارهای قیمت", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onOpenAlerts?.invoke() ?: onNotificationClick()
+                }
+            )
+
+            ModernMenuDivider(accentColor = EmeraldGlow)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(EmeraldGlow.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Timeline, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857), modifier = Modifier.size(18.dp))
+                        }
+                        Text("تحلیل وضعیت و داشبورد بازار", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onOpenMarketStatus?.invoke()
+                }
+            )
+
+            ModernMenuDivider(accentColor = CyanAccent)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CyanAccent.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Calculate, contentDescription = null, tint = if (colors.isDark) CyanAccent else Color(0xFF0284C7), modifier = Modifier.size(18.dp))
+                        }
+                        Text("ماشین حساب وام و اقساط بانکی", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onOpenBankCalc?.invoke()
+                }
+            )
+
+            ModernMenuDivider(accentColor = EmeraldGlow)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(EmeraldGlow.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857), modifier = Modifier.size(18.dp))
+                        }
+                        Text("کیف دارایی و تاریخچه محاسبات", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onOpenWallet?.invoke()
+                }
+            )
+
+            ModernMenuDivider(accentColor = EmeraldPrimary)
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(EmeraldGlow.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.ContactMail, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else EmeraldPrimary, modifier = Modifier.size(18.dp))
+                        }
+                        Text("ارتباط با ما", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onOpenContactUs?.invoke()
+                }
+            )
+
+            val isInstalledFromStore = remember(context) {
+                com.example.data.util.StoreDetectionManager.isInstalledFromBazaarOrMyket(context)
+            }
+
+            if (isInstalledFromStore) {
+                ModernMenuDivider(accentColor = GoldLight)
+
+                DropdownMenuItem(
+                    text = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(GoldLight.copy(alpha = 0.15f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Star,
+                                    contentDescription = null,
+                                    tint = GoldLight,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Text("ثبت نظر و امتیاز (ستاره)", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    },
+                    onClick = {
+                        isMenuOpen = false
+                        onOpenRating?.invoke()
+                    }
+                )
+            }
+
+            ModernMenuDivider(accentColor = Color(0xFF94A3B8))
+
+            DropdownMenuItem(
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF94A3B8).copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Settings, contentDescription = null, tint = if (colors.isDark) Color(0xFFCBD5E1) else Color(0xFF475569), modifier = Modifier.size(18.dp))
+                        }
+                        Text("تنظیمات و سفارشی‌سازی", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
+                onClick = {
+                    isMenuOpen = false
+                    onOpenSettings?.invoke() ?: onMenuClick()
+                }
+            )
+        }
+    }
+}
+
+@Composable
 fun AppHeader(
     onNotificationClick: () -> Unit,
     onAvatarClick: () -> Unit,
@@ -279,9 +703,10 @@ fun AppHeader(
     onOpenHelpGuide: (() -> Unit)? = null,
     onOpenContactUs: (() -> Unit)? = null,
     onOpenRating: (() -> Unit)? = null,
+    showLeadingBranding: Boolean = true,
+    leadingLandscapeContent: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    var isMenuOpen by remember { mutableStateOf(false) }
     val colors = LocalAppColors.current
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("prediction_user_prefs", Context.MODE_PRIVATE) }
@@ -308,404 +733,57 @@ fun AppHeader(
             .fillMaxWidth()
             .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = if (showLeadingBranding || leadingLandscapeContent != null) {
+            Arrangement.SpaceBetween
+        } else {
+            Arrangement.End
+        }
     ) {
-        // Start side (Right in RTL): Hamburger Menu Button + App Title
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            // Hamburger menu icon with popup menu
-            Box {
-                IconButton(
-                    onClick = { isMenuOpen = true },
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.cardElevated)
-                        .border(1.dp, colors.cardBorder, CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Menu,
-                        contentDescription = "منوی اصلی",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = isMenuOpen,
-                    onDismissRequest = { isMenuOpen = false },
-                    modifier = Modifier
-                        .widthIn(min = 285.dp)
-                        .background(colors.cardBackground)
-                        .border(1.2.dp, colors.cardBorder, RoundedCornerShape(16.dp))
-                        .padding(vertical = 4.dp)
-                ) {
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(EmeraldGlow.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.AccountCircle, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857), modifier = Modifier.size(18.dp))
-                                }
-                                Text("پروفایل و اطلاعات کاربری ($userInitials)", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onOpenProfile?.invoke() ?: onAvatarClick()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = GoldLight)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(GoldLight.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.MenuBook, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
-                                }
-                                Text("راهنمای جامع و آموزش برنامه", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onOpenHelpGuide?.invoke()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = EmeraldGlow)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(EmeraldGlow.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.DateRange, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857), modifier = Modifier.size(18.dp))
-                                }
-                                Text("تقویم رویدادهای اقتصادی", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onEconomicCalendarClick?.invoke()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = GoldLight)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(GoldLight.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.Lightbulb, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
-                                }
-                                Text("ایده‌های یادگیری و تحلیل بازار", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onLearningIdeasClick?.invoke()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = GoldLight)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(GoldLight.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.Newspaper, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
-                                }
-                                Text("اخبار و تحلیل‌های هوش مصنوعی بازار", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onNewsClick?.invoke()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = CyanAccent)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(CyanAccent.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.Forum, contentDescription = null, tint = if (colors.isDark) CyanAccent else Color(0xFF0284C7), modifier = Modifier.size(18.dp))
-                                }
-                                Text("اتاق گفتگو و تبادل نظر بازار", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onChatClick?.invoke()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = GoldLight)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(GoldLight.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.Notifications, contentDescription = null, tint = GoldLight, modifier = Modifier.size(18.dp))
-                                }
-                                Text("مدیریت آلارم‌ها و هشدارهای قیمت", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onOpenAlerts?.invoke() ?: onNotificationClick()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = EmeraldGlow)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(EmeraldGlow.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.Timeline, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857), modifier = Modifier.size(18.dp))
-                                }
-                                Text("تحلیل وضعیت و داشبورد بازار", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onOpenMarketStatus?.invoke()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = CyanAccent)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(CyanAccent.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.Calculate, contentDescription = null, tint = if (colors.isDark) CyanAccent else Color(0xFF0284C7), modifier = Modifier.size(18.dp))
-                                }
-                                Text("ماشین حساب وام و اقساط بانکی", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onOpenBankCalc?.invoke()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = EmeraldGlow)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(EmeraldGlow.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857), modifier = Modifier.size(18.dp))
-                                }
-                                Text("کیف دارایی و تاریخچه محاسبات", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onOpenWallet?.invoke()
-                        }
-                    )
-
-                    ModernMenuDivider(accentColor = EmeraldPrimary)
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(EmeraldGlow.copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.ContactMail, contentDescription = null, tint = if (colors.isDark) EmeraldGlow else EmeraldPrimary, modifier = Modifier.size(18.dp))
-                                }
-                                Text("ارتباط با ما", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onOpenContactUs?.invoke()
-                        }
-                    )
-
-                    val isInstalledFromStore = remember(context) {
-                        com.example.data.util.StoreDetectionManager.isInstalledFromBazaarOrMyket(context)
-                    }
-
-                    if (isInstalledFromStore) {
-                        ModernMenuDivider(accentColor = GoldLight)
-
-                        DropdownMenuItem(
-                            text = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(GoldLight.copy(alpha = 0.15f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Star,
-                                            contentDescription = null,
-                                            tint = GoldLight,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                    Text("ثبت نظر و امتیاز (ستاره)", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                }
-                            },
-                            onClick = {
-                                isMenuOpen = false
-                                onOpenRating?.invoke()
-                            }
-                        )
-                    }
-
-                    ModernMenuDivider(accentColor = Color(0xFF94A3B8))
-
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(Color(0xFF94A3B8).copy(alpha = 0.15f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.Settings, contentDescription = null, tint = if (colors.isDark) Color(0xFFCBD5E1) else Color(0xFF475569), modifier = Modifier.size(18.dp))
-                                }
-                                Text("تنظیمات و سفارشی‌سازی", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        },
-                        onClick = {
-                            isMenuOpen = false
-                            onOpenSettings?.invoke() ?: onMenuClick()
-                        }
-                    )
-                }
-            }
-
-            // Title & Subtitle with Luxury Zarnegar Branded Badge (matching user image.png)
-            Column(
-                horizontalAlignment = Alignment.Start,
-                verticalArrangement = Arrangement.Center
+        if (showLeadingBranding) {
+            // Start side (Right in RTL): Hamburger Menu Button + App Title
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                ZarnegarBrandedLogoBadge()
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "اخبار اقتصادی و نبض بازار",
-                    color = colors.textSecondary.copy(alpha = 0.85f),
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(start = 2.dp)
+                AppHamburgerMenuButton(
+                    onNotificationClick = onNotificationClick,
+                    onAvatarClick = onAvatarClick,
+                    onMenuClick = onMenuClick,
+                    onNewsClick = onNewsClick,
+                    onEconomicCalendarClick = onEconomicCalendarClick,
+                    onLearningIdeasClick = onLearningIdeasClick,
+                    onChatClick = onChatClick,
+                    onOpenProfile = onOpenProfile,
+                    onOpenAlerts = onOpenAlerts,
+                    onOpenMarketStatus = onOpenMarketStatus,
+                    onOpenSettings = onOpenSettings,
+                    onOpenBankCalc = onOpenBankCalc,
+                    onOpenWallet = onOpenWallet,
+                    onOpenHelpGuide = onOpenHelpGuide,
+                    onOpenContactUs = onOpenContactUs,
+                    onOpenRating = onOpenRating,
+                    userInitials = userInitials
                 )
+
+                // Title & Subtitle with Luxury Zarnegar Branded Badge (matching user image.png)
+                Column(
+                    horizontalAlignment = Alignment.Start,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    ZarnegarBrandedLogoBadge()
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "اخبار اقتصادی و نبض بازار",
+                        color = colors.textSecondary.copy(alpha = 0.85f),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(start = 2.dp)
+                    )
+                }
             }
+        } else if (leadingLandscapeContent != null) {
+            leadingLandscapeContent()
+            Spacer(modifier = Modifier.width(8.dp))
         }
 
         // End side (Left in RTL): Action buttons (Notification, News, Chat, Avatar)

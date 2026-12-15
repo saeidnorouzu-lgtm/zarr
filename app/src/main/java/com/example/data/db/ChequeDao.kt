@@ -59,6 +59,21 @@ interface ChequeDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCheques(cheques: List<ChequeEntity>): List<Long>
 
+    @Query(
+        """
+        SELECT COUNT(*)
+        FROM cheques
+        WHERE dueTimestamp >= :startOfTodayMs
+          AND dueTimestamp < :endOfNext7DaysExclusiveMs
+          AND status = :inProgressStatus
+        """
+    )
+    suspend fun countUpcomingDueCheques(
+        startOfTodayMs: Long,
+        endOfNext7DaysExclusiveMs: Long,
+        inProgressStatus: String = ChequeEntity.STATUS_IN_PROGRESS
+    ): Int
+
     @Query("DELETE FROM cheques")
     suspend fun deleteAllCheques()
 }
