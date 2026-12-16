@@ -19,9 +19,12 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -82,10 +85,12 @@ import com.example.data.backup.StreamingBackupRestoreEngine
 import com.example.data.model.CoinType
 import com.example.ui.components.DAILY_SUMMARY_MIN_READABLE_FONT_SP
 import com.example.ui.components.DailySummaryLayoutProbe
+import com.example.ui.components.DailySummaryPlacement
 import com.example.ui.components.DailySummarySpacingTier
 import com.example.ui.components.DailySummaryStripLayoutMetrics
 import com.example.ui.components.LocalDailySummaryLayoutProbe
 import com.example.ui.components.calculateGoldBalance
+import com.example.ui.components.computeDailySummaryAdaptivePlacement
 import com.example.ui.components.computeDailySummaryStripLayout
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1090,7 +1095,7 @@ class ZarNegarDailyStoreSummaryTest {
     @Config(qualifiers = "w1280dp-h800dp-xxhdpi")
     fun t13_realAppHeaderReadabilityAndTextLayoutOverflowMatrix() {
         // درج داده واقعی امروز در دیتابیس تا HomeScreen واقعی با AppHeader، منوی کناری، ۴ آیکون هدر
-        // و فونت واقعی Vazirmatn روی نمایشگرهای کوچک، متوسط و بزرگ Landscape و FontScaleهای مختلف اندازه‌گیری شود.
+        // و فونت واقعی Vazirmatn روی نمایشگرهای 640 تا 1280dp و FontScaleهای 1.0 تا 1.30 اندازه‌گیری شود.
         runBlocking {
             val db = AppDatabase.getInstance(app)
             val now = System.currentTimeMillis()
@@ -1128,11 +1133,7 @@ class ZarNegarDailyStoreSummaryTest {
             )
         }
 
-        // همچنین تست اولویت فشرده‌سازی فاصله‌ها پیش از کوچک‌شدن فونت:
-        // در density=1f، برای عرض کل 600px:
-        // COMFORTABLE chrome = 16 + 28 + 3 + 49 + 2 = 98px -> avail = 502px
-        // COMPACT chrome     = 10 + 28 + 3 + 28 + 2 = 71px -> avail = 529px
-        // با متن 520px در 11.5sp -> باید بدون کوچک‌شدن فونت، به COMPACT منتقل شود!
+        // ۱. تست اولویت فشرده‌سازی فاصله‌ها پیش از کوچک‌شدن فونت
         val spacingFirstLayout = computeDailySummaryStripLayout(
             stripTotalWidthPx = 600f,
             densityPxPerDp = 1f,
@@ -1145,6 +1146,37 @@ class ZarNegarDailyStoreSummaryTest {
         assertEquals(11.5f, spacingFirstLayout.fontSizeSp, 0.001f)
         assertTrue(spacingFirstLayout.fitsWithoutOverflow)
 
+        // ۲. تست واحد تصمیم تطبیقی مبتنی بر اندازه‌گیری واقعی (بدون Breakpoint ثابت عرض نمایشگر):
+        // همان عرض 500px هدر با متن کوتاه -> INLINE_IN_HEADER؛ با متن بلندتر -> BELOW_HEADER؛ با متن خیلی بلند -> BELOW_HEADER_SCROLLABLE
+        val adaptiveInline = computeDailySummaryAdaptivePlacement(
+            inlineStripWidthPx = 500f,
+            belowHeaderStripWidthPx = 680f,
+            densityPxPerDp = 1f,
+            measurePlacementWidthAtSp = { sp -> (sp / 8.5f) * 400f }
+        )
+        assertEquals(DailySummaryPlacement.INLINE_IN_HEADER, adaptiveInline.placement)
+        assertFalse(adaptiveInline.isHorizontallyScrollable)
+
+        val adaptiveBelow = computeDailySummaryAdaptivePlacement(
+            inlineStripWidthPx = 500f,
+            belowHeaderStripWidthPx = 680f,
+            densityPxPerDp = 1f,
+            measurePlacementWidthAtSp = { sp -> (sp / 8.5f) * 500f }
+        )
+        assertEquals(DailySummaryPlacement.BELOW_HEADER, adaptiveBelow.placement)
+        assertFalse(adaptiveBelow.isHorizontallyScrollable)
+        assertTrue(adaptiveBelow.fitsWithoutOverflow)
+
+        val adaptiveScrollable = computeDailySummaryAdaptivePlacement(
+            inlineStripWidthPx = 500f,
+            belowHeaderStripWidthPx = 680f,
+            densityPxPerDp = 1f,
+            measurePlacementWidthAtSp = { sp -> (sp / 8.5f) * 700f }
+        )
+        assertEquals(DailySummaryPlacement.BELOW_HEADER_SCROLLABLE, adaptiveScrollable.placement)
+        assertTrue(adaptiveScrollable.isHorizontallyScrollable)
+        assertEquals(DAILY_SUMMARY_MIN_READABLE_FONT_SP, adaptiveScrollable.fontSizeSp, 0.001f)
+
         val vm = GoldCalculatorViewModel(app)
         try {
             waitForViewModelReady(vm)
@@ -1153,21 +1185,28 @@ class ZarNegarDailyStoreSummaryTest {
 
             val viewports = listOf(
                 ViewportSpec("Small-640dp", 640, 360, 1.0f),
+                ViewportSpec("Small-640dp-FS1.15", 640, 360, 1.15f),
+                ViewportSpec("Small-640dp-FS1.30", 640, 360, 1.30f),
                 ViewportSpec("Small-720dp", 720, 411, 1.0f),
+                ViewportSpec("Small-720dp-FS1.15", 720, 411, 1.15f),
+                ViewportSpec("Small-720dp-FS1.30", 720, 411, 1.30f),
                 ViewportSpec("Medium-840dp", 840, 411, 1.0f),
+                ViewportSpec("Medium-840dp-FS1.15", 840, 411, 1.15f),
+                ViewportSpec("Medium-840dp-FS1.30", 840, 411, 1.30f),
                 ViewportSpec("Medium-915dp", 915, 411, 1.0f),
-                ViewportSpec("Large-1024dp", 1024, 640, 1.0f),
-                ViewportSpec("Large-1280dp", 1280, 800, 1.0f),
                 ViewportSpec("Medium-915dp-FS1.15", 915, 411, 1.15f),
+                ViewportSpec("Medium-915dp-FS1.30", 915, 411, 1.30f),
+                ViewportSpec("Large-1024dp", 1024, 640, 1.0f),
                 ViewportSpec("Large-1024dp-FS1.15", 1024, 640, 1.15f),
                 ViewportSpec("Large-1024dp-FS1.30", 1024, 640, 1.30f),
+                ViewportSpec("Large-1280dp", 1280, 800, 1.0f),
                 ViewportSpec("Large-1280dp-FS1.30", 1280, 800, 1.30f)
             )
 
             var activeViewport by mutableStateOf(viewports.first())
-            var viewportPass by mutableStateOf(0)
             val metricsRef = AtomicReference<DailySummaryStripLayoutMetrics?>(null)
             val textLayouts = ConcurrentHashMap<String, TextLayoutResult>()
+            val scrollMaxRef = AtomicInteger(0)
             val probe = object : DailySummaryLayoutProbe {
                 override fun onLayoutComputed(metrics: DailySummaryStripLayoutMetrics) {
                     metricsRef.set(metrics)
@@ -1175,62 +1214,86 @@ class ZarNegarDailyStoreSummaryTest {
                 override fun onLabelTextLayout(labelTag: String, result: TextLayoutResult) {
                     textLayouts[labelTag] = result
                 }
+                override fun onHorizontalScrollBounds(maxScrollPx: Int, currentScrollPx: Int) {
+                    scrollMaxRef.set(maxScrollPx)
+                }
             }
 
+            // بدون key(pass): همان HomeScreen زنده باقی می‌ماند تا جابه‌جایی بین ردیف هدر و زیر هدر
+            // بدون ایجاد Collector تکراری یا کوئری SQL اضافه اثبات شود!
             composeTestRule.setContent {
                 val vp = activeViewport
-                val pass = viewportPass
                 val cfg = makeConfig(Configuration.ORIENTATION_LANDSCAPE, vp.widthDp, vp.heightDp, vp.heightDp).apply {
                     fontScale = vp.fontScale
                 }
                 val baseDensity = LocalDensity.current
-                key(pass) {
-                    CompositionLocalProvider(
-                        LocalConfiguration provides cfg,
-                        LocalDensity provides Density(baseDensity.density, fontScale = vp.fontScale),
-                        LocalDailySummaryLayoutProbe provides probe
-                    ) {
-                        Box(modifier = Modifier.width(vp.widthDp.dp)) {
-                            MyApplicationTheme(darkTheme = false) {
-                                HomeScreen(viewModel = vm)
-                            }
+                CompositionLocalProvider(
+                    LocalConfiguration provides cfg,
+                    LocalDensity provides Density(baseDensity.density, fontScale = vp.fontScale),
+                    LocalDailySummaryLayoutProbe provides probe
+                ) {
+                    Box(modifier = Modifier.width(vp.widthDp.dp)) {
+                        MyApplicationTheme(darkTheme = false) {
+                            HomeScreen(viewModel = vm)
                         }
                     }
                 }
             }
 
-            pumpUntil {
-                DailyStoreSummaryRepository.refreshInvocationCounter.get() >= 1 &&
-                    metricsRef.get() != null
+            pumpUntil(timeoutMs = 5000L) {
+                val salesTl = textLayouts["daily_summary_sales_label"]
+                DailyStoreSummaryRepository.activeCollectorCounter.get() == 1 &&
+                    DailyStoreSummaryRepository.refreshInvocationCounter.get() >= 1 &&
+                    metricsRef.get() != null &&
+                    salesTl != null &&
+                    salesTl.layoutInput.text.text.contains("۱۴۶٬۲۵۰٬۰۰۰")
             }
+            composeTestRule.waitForIdle()
 
+            val baselineSqlQueriesAfterInitialLoad = DailyStoreSummaryRepository.sqlQueryExecutionCounter.get()
             val labelTags = listOf(
                 "daily_summary_sales_label",
                 "daily_summary_purchase_label",
                 "daily_summary_profit_label",
                 "daily_summary_cheques_label"
             )
+            var observedInlinePlacement = false
+            var observedBelowHeaderPlacement = false
+            var observedScrollableFallback = false
+            var placementAt840Fs100: DailySummaryPlacement? = null
+            var placementAt840Fs115: DailySummaryPlacement? = null
 
             println("=== DAILY_SUMMARY_READABILITY_MATRIX_START ===")
             for (vp in viewports) {
-                textLayouts.clear()
-                metricsRef.set(null)
+                scrollMaxRef.set(0)
                 composeTestRule.runOnIdle {
                     activeViewport = vp
-                    viewportPass++
                 }
+                val densityPx = app.resources.displayMetrics.density
+                val expectedContentWidthDp = vp.widthDp - 106f // پس از کسر عرض منوی کناری 106dp
                 pumpUntil(timeoutMs = 3000L) {
-                    val salesTl = textLayouts["daily_summary_sales_label"]
-                    metricsRef.get() != null &&
-                        textLayouts.size == 4 &&
-                        salesTl != null &&
-                        salesTl.layoutInput.text.text.contains("۱۴۶٬۲۵۰٬۰۰۰")
+                    val m = metricsRef.get() ?: return@pumpUntil false
+                    val actualStripDp = m.stripTotalWidthPx / densityPx
+                    val expectedStripDp = if (m.placement == DailySummaryPlacement.INLINE_IN_HEADER) {
+                        expectedContentWidthDp - 206f
+                    } else {
+                        expectedContentWidthDp - 24f
+                    }
+                    val widthMatches = kotlin.math.abs(actualStripDp - expectedStripDp) <= 6f
+                    val allTextsUpdated = labelTags.all { tag ->
+                        val tl = textLayouts[tag] ?: return@all false
+                        kotlin.math.abs(tl.layoutInput.density.fontScale - vp.fontScale) < 0.01f &&
+                            kotlin.math.abs(tl.layoutInput.style.fontSize.value - m.fontSizeSp) < 0.01f
+                    }
+                    val salesReady = textLayouts["daily_summary_sales_label"]
+                        ?.layoutInput?.text?.text?.contains("۱۴۶٬۲۵۰٬۰۰۰") == true
+                    widthMatches && allTextsUpdated && salesReady
                 }
                 composeTestRule.waitForIdle()
 
                 val m = metricsRef.get()!!
-                val densityPx = app.resources.displayMetrics.density
                 val stripWidthDp = m.stripTotalWidthPx / densityPx
+                val inlineAvailDp = m.inlineAvailableWidthPx / densityPx
                 val labelsWidthDp = m.availableTextWidthPx / densityPx
                 val requiredAtSelectedDp = m.requiredTextWidthPx / densityPx
 
@@ -1252,12 +1315,16 @@ class ZarNegarDailyStoreSummaryTest {
                 println(
                     String.format(
                         Locale.US,
-                        "READABILITY_MATRIX[%s | %dx%ddp | fs=%.2f]: chars=%d strip=%.1fdp labelsArea=%.1fdp req=%.1fdp tier=%s fontSp=%.2f fits=%b anyVisualOverflow=%b allSingleLine=%b | %s",
+                        "READABILITY_MATRIX[%s | %dx%ddp | fs=%.2f]: placement=%s scroll=%b(max=%dpx) chars=%d inlineAvail=%.1fdp strip=%.1fdp labelsArea=%.1fdp req=%.1fdp tier=%s fontSp=%.2f fits=%b anyVisualOverflow=%b allSingleLine=%b | %s",
                         vp.label,
                         vp.widthDp,
                         vp.heightDp,
                         vp.fontScale,
+                        m.placement.name,
+                        m.isHorizontallyScrollable,
+                        scrollMaxRef.get(),
                         totalChars,
+                        inlineAvailDp,
                         stripWidthDp,
                         labelsWidthDp,
                         requiredAtSelectedDp,
@@ -1270,14 +1337,67 @@ class ZarNegarDailyStoreSummaryTest {
                     )
                 )
 
-                // کف خوانایی 8.5sp هرگز نباید شکسته شود
+                // ۱. کف خوانایی 8.5sp و تک‌خطی بودن و صفر برش متنی واقعی در تمام نمایشگرها و FontScaleها
                 assertTrue(
                     "Viewport ${vp.label}: fontSizeSp=${m.fontSizeSp} dropped below readable floor $DAILY_SUMMARY_MIN_READABLE_FONT_SP",
                     m.fontSizeSp >= DAILY_SUMMARY_MIN_READABLE_FONT_SP
                 )
                 assertTrue("Viewport ${vp.label}: all labels must remain single line", allSingleLine)
+                assertFalse(
+                    "Viewport ${vp.label} (${m.placement}): must have ZERO internal TextLayoutResult.hasVisualOverflow",
+                    anyVisualOverflow
+                )
 
-                // هر چهار لیبل باید غیرقابل کلیک باقی بمانند و دکمه مخفی‌سازی نمایش داده شود
+                // ۲. تأیید هندسه واقعی در صفحه (کنار آیکون‌های هدر یا در ردیف مستقل بلافاصله زیر هدر)
+                val bellBounds = composeTestRule.onNodeWithContentDescription("مدیریت هشدارها", useUnmergedTree = true)
+                    .fetchSemanticsNode().boundsInRoot
+                val stripBounds = composeTestRule.onNodeWithTag("daily_store_summary_strip", useUnmergedTree = true)
+                    .fetchSemanticsNode().boundsInRoot
+
+                when (m.placement) {
+                    DailySummaryPlacement.INLINE_IN_HEADER -> {
+                        observedInlinePlacement = true
+                        val stripCenterY = (stripBounds.top + stripBounds.bottom) / 2f
+                        assertTrue(
+                            "Viewport ${vp.label}: INLINE strip centerY=$stripCenterY must align with AppHeader bell [${bellBounds.top}..${bellBounds.bottom}]",
+                            stripCenterY in (bellBounds.top - 6f)..(bellBounds.bottom + 6f)
+                        )
+                        assertFalse(m.isHorizontallyScrollable)
+                    }
+                    DailySummaryPlacement.BELOW_HEADER -> {
+                        observedBelowHeaderPlacement = true
+                        assertTrue(
+                            "Viewport ${vp.label}: BELOW_HEADER strip top=${stripBounds.top} must be below AppHeader bell bottom=${bellBounds.bottom}",
+                            stripBounds.top >= bellBounds.bottom - 1f
+                        )
+                        assertTrue(
+                            "Viewport ${vp.label}: BELOW_HEADER strip width=${stripBounds.width} must exceed inline width=${m.inlineAvailableWidthPx}",
+                            stripBounds.width > m.inlineAvailableWidthPx + 40f
+                        )
+                        assertFalse(m.isHorizontallyScrollable)
+                    }
+                    DailySummaryPlacement.BELOW_HEADER_SCROLLABLE -> {
+                        observedScrollableFallback = true
+                        assertTrue(
+                            "Viewport ${vp.label}: BELOW_HEADER_SCROLLABLE strip top=${stripBounds.top} must be below AppHeader bell bottom=${bellBounds.bottom}",
+                            stripBounds.top >= bellBounds.bottom - 1f
+                        )
+                        assertTrue(m.isHorizontallyScrollable)
+                        assertTrue("Viewport ${vp.label}: scroll maxValue must be > 0", scrollMaxRef.get() > 0)
+                        // اسکرول دستی به سمت لیبل چهارم (سررسید چک‌ها) و اثبات دسترسی کامل بدون برش
+                        composeTestRule.onNodeWithTag("daily_summary_horizontal_scroll", useUnmergedTree = true)
+                            .performScrollToNode(hasTestTag("daily_summary_cheques_label"))
+                        composeTestRule.waitForIdle()
+                        composeTestRule.onNodeWithTag("daily_summary_cheques_label", useUnmergedTree = true)
+                            .assertIsDisplayed()
+                            .assertTextContains("۱ فقره", substring = true)
+                    }
+                }
+
+                if (vp.label == "Medium-840dp") placementAt840Fs100 = m.placement
+                if (vp.label == "Medium-840dp-FS1.15") placementAt840Fs115 = m.placement
+
+                // ۳. هر چهار لیبل غیرقابل کلیک باقی می‌مانند و دکمه مخفی‌سازی همیشه در دسترس است
                 for (tag in labelTags) {
                     val node = composeTestRule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode()
                     assertFalse("Label $tag must remain non-clickable", hasClickAction().matches(node))
@@ -1285,16 +1405,57 @@ class ZarNegarDailyStoreSummaryTest {
                 composeTestRule.onNodeWithTag("daily_summary_privacy_toggle", useUnmergedTree = true)
                     .assertIsDisplayed()
 
-                // روی نمایشگرهای بزرگ (1024dp و 1280dp با فونت استاندارد) باید بدون هیچ سرریز بصری واقعی رندر شود
-                if (vp.widthDp >= 1024 && vp.fontScale <= 1.01f) {
-                    assertFalse(
-                        "Viewport ${vp.label} must have ZERO real TextLayoutResult.hasVisualOverflow",
-                        anyVisualOverflow
-                    )
-                    assertTrue("Viewport ${vp.label} must report fitsWithoutOverflow=true", m.fitsWithoutOverflow)
-                }
+                // ۴. هیچ Collector تکراری یا کوئری SQL اضافه‌ای هنگام تغییر جایگاه نباید رخ دهد
+                assertEquals(
+                    "Viewport ${vp.label}: activeCollectorCounter must stay strictly 1 across placement transitions",
+                    1,
+                    DailyStoreSummaryRepository.activeCollectorCounter.get()
+                )
+                assertEquals(
+                    "Viewport ${vp.label}: switching placement must execute ZERO extra SQL queries",
+                    baselineSqlQueriesAfterInitialLoad,
+                    DailyStoreSummaryRepository.sqlQueryExecutionCounter.get()
+                )
             }
             println("=== DAILY_SUMMARY_READABILITY_MATRIX_END ===")
+
+            // اثبات پوشش کامل هر ۳ حالت واقعی + تصمیم‌گیری مبتنی بر FontScale روی عرض ثابت 840dp (نه Breakpoint ثابت)
+            assertTrue("Expected INLINE_IN_HEADER to be exercised on larger viewports", observedInlinePlacement)
+            assertTrue("Expected BELOW_HEADER to be exercised on smaller viewports", observedBelowHeaderPlacement)
+            assertTrue("Expected BELOW_HEADER_SCROLLABLE fallback to be exercised on tight small+high-fontScale viewports", observedScrollableFallback)
+            assertEquals(
+                "At 840dp fs=1.00, strip must stay INLINE_IN_HEADER",
+                DailySummaryPlacement.INLINE_IN_HEADER,
+                placementAt840Fs100
+            )
+            assertEquals(
+                "At same 840dp width with fs=1.15, real measurement must move strip to BELOW_HEADER (not a fixed width breakpoint)",
+                DailySummaryPlacement.BELOW_HEADER,
+                placementAt840Fs115
+            )
+
+            // ۵. ثبات جایگاه هنگام مخفی/نمایش کردن اعداد در گوشی کوچک (640dp): دکمه زیر انگشت کاربر نپرد
+            composeTestRule.runOnIdle { activeViewport = viewports.first() } // Small-640dp (BELOW_HEADER)
+            pumpUntil(timeoutMs = 3000L) {
+                metricsRef.get()?.placement == DailySummaryPlacement.BELOW_HEADER &&
+                    metricsRef.get()?.stripTotalWidthPx?.let { kotlin.math.abs(it / app.resources.displayMetrics.density - (640f - 106f - 24f)) <= 6f } == true
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("daily_summary_privacy_toggle", useUnmergedTree = true).performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(
+                "Hiding numbers on 640dp must keep strip stably in BELOW_HEADER without jumping",
+                DailySummaryPlacement.BELOW_HEADER,
+                metricsRef.get()?.placement
+            )
+            composeTestRule.onNodeWithTag("daily_summary_sales_label", useUnmergedTree = true)
+                .assertTextContains("••••", substring = true)
+            composeTestRule.onNodeWithTag("daily_summary_privacy_toggle", useUnmergedTree = true).performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(DailySummaryPlacement.BELOW_HEADER, metricsRef.get()?.placement)
+            composeTestRule.onNodeWithTag("daily_summary_sales_label", useUnmergedTree = true)
+                .assertTextContains("۱۴۶٬۲۵۰٬۰۰۰", substring = true)
+            assertEquals(baselineSqlQueriesAfterInitialLoad, DailyStoreSummaryRepository.sqlQueryExecutionCounter.get())
         } finally {
             clearViewModel(vm)
         }

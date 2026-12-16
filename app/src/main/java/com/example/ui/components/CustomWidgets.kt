@@ -705,6 +705,7 @@ fun AppHeader(
     onOpenRating: (() -> Unit)? = null,
     showLeadingBranding: Boolean = true,
     leadingLandscapeContent: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
+    onTrailingActionsWidthChanged: ((Int) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalAppColors.current
@@ -788,6 +789,11 @@ fun AppHeader(
 
         // End side (Left in RTL): Action buttons (Notification, News, Chat, Avatar)
         Row(
+            modifier = if (onTrailingActionsWidthChanged != null) {
+                Modifier.onSizeChanged { onTrailingActionsWidthChanged(it.width) }
+            } else {
+                Modifier
+            },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {

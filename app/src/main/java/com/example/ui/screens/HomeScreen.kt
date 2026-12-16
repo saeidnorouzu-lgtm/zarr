@@ -626,54 +626,63 @@ fun HomeScreen(
                         .verticalScroll(mainScrollState)
                 ) {
                     // Top Header Section
-                    AppHeader(
-                        activeAlertsCount = activeAlertsCount,
-                        showLeadingBranding = !isLandscape,
-                        leadingLandscapeContent = if (isLandscape) {
-                            {
-                                com.example.ui.components.DailyStoreSummaryStripContainer(
-                                    viewModel = viewModel,
-                                    isCollectionActive = !sheetFlags.isAnySheetOpen,
-                                    modifier = Modifier.weight(1f)
-                                )
+                    val renderAppHeader: @Composable (
+                        showLeadingBranding: Boolean,
+                        leadingLandscapeContent: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)?,
+                        onTrailingActionsWidthChanged: ((Int) -> Unit)?
+                    ) -> Unit = { showBranding, leadingContent, onTrailingMeasured ->
+                        AppHeader(
+                            activeAlertsCount = activeAlertsCount,
+                            showLeadingBranding = showBranding,
+                            leadingLandscapeContent = leadingContent,
+                            onTrailingActionsWidthChanged = onTrailingMeasured,
+                            onNewsClick = {
+                                viewModel.setNewsSheetOpen(true)
+                            },
+                            onEconomicCalendarClick = {
+                                viewModel.setEconomicCalendarSheetOpen(true)
+                            },
+                            onLearningIdeasClick = {
+                                viewModel.setLearningIdeasOpen(true)
+                            },
+                            onNotificationClick = {
+                                viewModel.setAlertsSheetOpen(true)
+                            },
+                            onChatClick = {
+                                viewModel.setChatSheetOpen(true)
+                            },
+                            onAvatarClick = {
+                                viewModel.setProfileSheetOpen(true)
+                            },
+                            onMenuClick = {
+                                viewModel.setSettingsSheetOpen(true)
+                            },
+                            onOpenProfile = { viewModel.setProfileSheetOpen(true) },
+                            onOpenAlerts = { viewModel.setAlertsSheetOpen(true) },
+                            onOpenMarketStatus = { viewModel.setMarketStatusSheetOpen(true) },
+                            onOpenSettings = { viewModel.setSettingsSheetOpen(true) },
+                            onOpenBankCalc = { viewModel.setBankCalculatorSheetOpen(true) },
+                            onOpenWallet = onOpenProtectedWallet,
+                            onOpenHelpGuide = { viewModel.setHelpGuideOpen(true) },
+                            onOpenContactUs = { viewModel.setContactUsOpen(true) },
+                            onOpenRating = {
+                                openBazaarRatingPage(context)
+                                viewModel.confirmRateInBazaar()
                             }
-                        } else {
-                            null
-                        },
-                        onNewsClick = {
-                            viewModel.setNewsSheetOpen(true)
-                        },
-                        onEconomicCalendarClick = {
-                            viewModel.setEconomicCalendarSheetOpen(true)
-                        },
-                        onLearningIdeasClick = {
-                            viewModel.setLearningIdeasOpen(true)
-                        },
-                        onNotificationClick = {
-                            viewModel.setAlertsSheetOpen(true)
-                        },
-                        onChatClick = {
-                            viewModel.setChatSheetOpen(true)
-                        },
-                        onAvatarClick = {
-                            viewModel.setProfileSheetOpen(true)
-                        },
-                        onMenuClick = {
-                            viewModel.setSettingsSheetOpen(true)
-                        },
-                        onOpenProfile = { viewModel.setProfileSheetOpen(true) },
-                        onOpenAlerts = { viewModel.setAlertsSheetOpen(true) },
-                        onOpenMarketStatus = { viewModel.setMarketStatusSheetOpen(true) },
-                        onOpenSettings = { viewModel.setSettingsSheetOpen(true) },
-                        onOpenBankCalc = { viewModel.setBankCalculatorSheetOpen(true) },
-                        onOpenWallet = onOpenProtectedWallet,
-                        onOpenHelpGuide = { viewModel.setHelpGuideOpen(true) },
-                        onOpenContactUs = { viewModel.setContactUsOpen(true) },
-                        onOpenRating = {
-                            openBazaarRatingPage(context)
-                            viewModel.confirmRateInBazaar()
-                        }
-                    )
+                        )
+                    }
+
+                    if (isLandscape) {
+                        com.example.ui.components.LandscapeAppHeaderWithDailySummary(
+                            viewModel = viewModel,
+                            isCollectionActive = !sheetFlags.isAnySheetOpen,
+                            header = { inlineSummaryContent, onTrailingMeasured ->
+                                renderAppHeader(false, inlineSummaryContent, onTrailingMeasured)
+                            }
+                        )
+                    } else {
+                        renderAppHeader(true, null, null)
+                    }
 
                     // پاپ‌آپ تبلیغات آنلاین از بالای صفحه
                     AdvertiseTopPopup(
