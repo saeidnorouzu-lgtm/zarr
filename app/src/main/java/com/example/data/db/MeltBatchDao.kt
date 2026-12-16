@@ -69,6 +69,23 @@ interface MeltBatchDao {
         completedStatus: String = MeltBatchEntity.STATUS_COMPLETED
     ): List<DailyMeltPnLRow>
 
+    @Query(
+        """
+        SELECT weightDiff750Eq, weightedAvgPurchasePricePerGram, totalValueDropToman, netMeltProfitOrLoss
+        FROM melt_batches
+        WHERE status = :completedStatus
+          AND (
+              (completedAt > 0 AND completedAt >= :startOfTodayMs AND completedAt < :startOfTomorrowMs)
+              OR (completedAt = 0 AND sentAt >= :startOfTodayMs AND sentAt < :startOfTomorrowMs)
+          )
+        """
+    )
+    fun getCompletedMeltBatchesForDailySummarySync(
+        startOfTodayMs: Long,
+        startOfTomorrowMs: Long,
+        completedStatus: String = MeltBatchEntity.STATUS_COMPLETED
+    ): List<DailyMeltPnLRow>
+
     @Query("DELETE FROM melt_batches")
     suspend fun deleteAll()
 }

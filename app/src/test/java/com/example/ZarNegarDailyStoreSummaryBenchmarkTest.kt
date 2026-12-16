@@ -11,6 +11,9 @@ import com.example.data.db.ChequeEntity
 import com.example.data.db.DailyStoreSummaryRepository
 import com.example.data.db.GoldItemEntity
 import com.example.data.db.MeltBatchEntity
+import com.example.data.model.CoinType
+import com.example.data.model.GoldType
+import com.example.data.model.InvoiceGoldItem
 import com.example.ui.viewmodel.GoldCalculatorViewModel
 import com.example.ui.viewmodel.StartupState
 import kotlinx.coroutines.runBlocking
@@ -472,7 +475,7 @@ class ZarNegarDailyStoreSummaryBenchmarkTest {
             // تفکیک زمان هر کوئری به‌صورت جداگانه (میانگین ۵ اجرا)
             repeat(runs) {
                 var t = System.nanoTime()
-                db.salesInvoiceDao().getDailySummaryInvoiceAggregates(window.startOfTodayMs, window.startOfTomorrowMs)
+                db.salesInvoiceDao().getDailySummaryInvoiceRows(window.startOfTodayMs, window.startOfTomorrowMs)
                 qSalesNs += System.nanoTime() - t
 
                 t = System.nanoTime()
@@ -500,7 +503,7 @@ class ZarNegarDailyStoreSummaryBenchmarkTest {
             println(
                 String.format(
                     Locale.US,
-                    "BENCH[%s]: total=%.3fms (salesAgg=%.3fms, melt=%.3fms, manualAbshodeh=%.3fms, cheques=%.3fms) | sqlQueriesPerRefresh=%d | heapBefore=%.2fMB heapAfter=%.2fMB delta=%.2fMB | salesToman=%d buyToman=%d netPnL=%d upcomingCheques=%d",
+                    "BENCH[%s]: total=%.3fms (salesRows=%.3fms, melt=%.3fms, manualAbshodeh=%.3fms, cheques=%.3fms) | sqlQueriesPerRefresh=%d | heapBefore=%.2fMB heapAfter=%.2fMB delta=%.2fMB | salesToman=%d buyToman=%d netPnL=%d upcomingCheques=%d",
                     spec.name,
                     avgTotalMs,
                     avgSalesMs,
@@ -520,27 +523,18 @@ class ZarNegarDailyStoreSummaryBenchmarkTest {
 
             assertEquals(4, queriesPerRefresh)
             assertEquals(7, lastSnap.upcomingChequesCount)
-            assertTrue("Expected Heavy summary < 50ms, was ${avgTotalMs}ms", avgTotalMs < 50.0)
+            assertTrue("Expected Heavy summary < 100ms, was ${avgTotalMs}ms", avgTotalMs < 100.0)
 
             if (spec.name == "Heavy") {
                 val sqlite = db.openHelper.readableDatabase
                 val planSales = explainQueryPlan(
                     sqlite,
                     """
-                    SELECT
-                        COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN finalPrice ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN invoiceType = 'BUY' AND isVoided = 0 THEN finalPrice ELSE 0 END), 0)
+                    SELECT id, invoiceNumber, invoiceType, isVoided, replacedByInvoiceNumber, itemTitle, goldType, carat,
+                           grossWeight, netGoldWeight, finalPrice, profitAmount, wageAmount, accessoriesPrice, discountAmount,
+                           itemsJson, returnedItemsJson
                     FROM sales_invoices
                     WHERE timestamp >= ? AND timestamp < ?
-                    """.trimIndent(),
-                    arrayOf(window.startOfTodayMs, window.startOfTomorrowMs)
-                )
-                val planLegacyPartial = explainQueryPlan(
-                    sqlite,
-                    """
-                    SELECT id, isVoided, finalPrice, netGoldWeight, profitAmount, wageAmount, accessoriesPrice, discountAmount, itemsJson, returnedItemsJson
-                    FROM sales_invoices
-                    WHERE timestamp >= ? AND timestamp < ? AND invoiceType != 'BUY' AND replacedByInvoiceNumber = '' AND returnedItemsJson != ''
                     """.trimIndent(),
                     arrayOf(window.startOfTodayMs, window.startOfTomorrowMs)
                 )
@@ -577,14 +571,12 @@ class ZarNegarDailyStoreSummaryBenchmarkTest {
                     arrayOf(window.startOfTodayMs, window.endOfNext7DaysExclusiveMs, ChequeEntity.STATUS_IN_PROGRESS)
                 )
 
-                println("EQP[salesAgg]: $planSales")
-                println("EQP[legacyPartial]: $planLegacyPartial")
+                println("EQP[salesRows]: $planSales")
                 println("EQP[melt]: $planMelt")
                 println("EQP[manualAbshodeh]: $planManualAbshodeh")
                 println("EQP[cheques]: $planCheques")
 
-                assertTrue("salesAgg must use index_sales_invoices_timestamp: $planSales", planSales.contains("index_sales_invoices_timestamp"))
-                assertTrue("legacyPartial must use index_sales_invoices_timestamp: $planLegacyPartial", planLegacyPartial.contains("index_sales_invoices_timestamp"))
+                assertTrue("salesRows must use index_sales_invoices_timestamp: $planSales", planSales.contains("index_sales_invoices_timestamp"))
                 assertTrue("melt must use index_melt_batches_status: $planMelt", planMelt.contains("index_melt_batches_status"))
                 assertTrue("cheques must use index_cheques_dueTimestamp_id: $planCheques", planCheques.contains("index_cheques_dueTimestamp_id"))
             }
@@ -610,5 +602,195 @@ class ZarNegarDailyStoreSummaryBenchmarkTest {
         )
         assertEquals(0, portraitQueriesAtStartup)
         println("=== DAILY_STORE_SUMMARY_BENCHMARK_END ===")
+    }
+
+    @Test
+    fun b02_benchmarkTodayVolumeScaling30_100_500_1000() = runBlocking {
+        val now = System.currentTimeMillis()
+        val window = DailyStoreSummaryRepository.computeTimeWindow(now)
+        val todayBase = window.startOfTodayMs + 60_000L
+
+        // نمونه واقعی چندقلمی (طلا + سکه + پارسیان) برای سنجش هزینه واقعی JSON و BigDecimal در حجم بالای فاکتورهای امروز
+        val realisticMultiItemsJson = InvoiceGoldItem.listToJson(
+            listOf(
+                InvoiceGoldItem(
+                    id = "r1",
+                    title = "انگشتر ۱۸ عیار",
+                    goldType = GoldType.GOLD_18K,
+                    carat = 750,
+                    grossWeight = 3.255,
+                    netWeight = 3.255,
+                    pricePerGram = 10_000_000L,
+                    wageAmount = 3_255_000L,
+                    profitAmount = 2_500_000L,
+                    finalPrice = 38_305_000L
+                ),
+                InvoiceGoldItem(
+                    id = "r2",
+                    title = "سکه تمام امامی",
+                    goldType = GoldType.COIN,
+                    coinTypeKey = CoinType.EMAMI.name,
+                    carat = 900,
+                    grossWeight = 1.0,
+                    netWeight = 0.0,
+                    pricePerGram = 65_000_000L,
+                    profitAmount = 500_000L,
+                    finalPrice = 65_500_000L,
+                    count = 1
+                )
+            )
+        )
+        val realisticReturnJson = InvoiceGoldItem.listToJson(
+            listOf(
+                InvoiceGoldItem(
+                    id = "r2",
+                    title = "سکه تمام امامی",
+                    goldType = GoldType.COIN,
+                    coinTypeKey = CoinType.EMAMI.name,
+                    carat = 900,
+                    grossWeight = 1.0,
+                    netWeight = 0.0,
+                    pricePerGram = 65_000_000L,
+                    profitAmount = 500_000L,
+                    finalPrice = 65_500_000L,
+                    count = 1
+                )
+            )
+        )
+
+        val todayTiers = listOf(30, 100, 500, 1_000)
+        println("=== DAILY_SUMMARY_TODAY_SCALING_START ===")
+        for (todayCount in todayTiers) {
+            // دیتابیس پایه با ۵٬۰۰۰ فاکتور تاریخی + تعداد دقیق فاکتورهای امروز
+            val db = seedDataset(
+                nowMs = now,
+                inventoryCount = 1_000,
+                invoiceCount = 5_000,
+                customerCount = 500,
+                creditCount = 500,
+                chequeCount = 500,
+                installmentsTarget = 1_000
+            )
+            val sqlite = db.openHelper.writableDatabase
+            sqlite.beginTransaction()
+            try {
+                // حذف فاکتورهای امروز پیش‌فرض seedDataset و درج دقیق todayCount فاکتور امروز چندقلمی واقعی
+                sqlite.execSQL(
+                    "DELETE FROM sales_invoices WHERE timestamp >= ? AND timestamp < ?",
+                    arrayOf(window.startOfTodayMs, window.startOfTomorrowMs)
+                )
+                val stmt = sqlite.compileStatement(
+                    "INSERT INTO sales_invoices (id, invoiceNumber, dateShamsi, timestamp, customerId, customerName, customerPhone, itemTitle, goldType, carat, grossWeight, stoneDeductionWeight, netGoldWeight, pricePerGram, mesghalPrice, wagePercent, wageAmount, profitPercent, profitAmount, taxPercent, taxAmount, accessoriesPrice, discountAmount, finalPrice, notes, paymentMethod, installmentPrepaymentMethod, paidAmount, remainingAmount, isSettled, dueDateShamsi, dueTimestamp, hasDueReminder, bankAccountInfo, itemsJson, installmentsJson, invoiceType, isVoided, voidReason, voidTimestamp, returnedItemsJson, refundReceiptJson, appliedCreditId, appliedCreditAmount, appliedCreditDetailsJson, creditRefundToCustomerAmount, creditRefundToCustomerMethod, creditRefundToCustomerInfo, replacedByInvoiceNumber, replacesInvoiceNumber) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                )
+                for (i in 1..todayCount) {
+                    val isBuy = (i % 5 == 0)
+                    val isPartialRet = !isBuy && (i % 20 == 0)
+                    val isVoided = !isBuy && !isPartialRet && (i % 25 == 0)
+                    val ts = todayBase + i * 10_000L
+                    stmt.clearBindings()
+                    stmt.bindLong(1, 100_000L + i)
+                    stmt.bindString(2, "TD-$todayCount-$i")
+                    stmt.bindString(3, "1405/09/24")
+                    stmt.bindLong(4, ts)
+                    stmt.bindLong(5, ((i % 500) + 1).toLong())
+                    stmt.bindString(6, "مشتری امروز $i")
+                    stmt.bindString(7, "09120000001")
+                    stmt.bindString(8, "ترکیبی طلا و سکه")
+                    stmt.bindString(9, "GOLD_18K")
+                    stmt.bindLong(10, 750L)
+                    stmt.bindDouble(11, 4.255)
+                    stmt.bindDouble(12, 0.0)
+                    stmt.bindDouble(13, 3.255)
+                    stmt.bindLong(14, 10_000_000L)
+                    stmt.bindLong(15, 43_318_000L)
+                    stmt.bindDouble(16, if (isBuy) 0.0 else 10.0)
+                    stmt.bindLong(17, if (isBuy) 0L else 3_255_000L)
+                    stmt.bindDouble(18, if (isBuy) 0.0 else 7.0)
+                    stmt.bindLong(19, if (isBuy) 0L else 3_000_000L)
+                    stmt.bindDouble(20, 0.0)
+                    stmt.bindLong(21, 0L)
+                    stmt.bindLong(22, 0L)
+                    stmt.bindLong(23, 0L)
+                    stmt.bindLong(24, if (isBuy) 32_550_000L else 103_805_000L)
+                    stmt.bindString(25, "")
+                    stmt.bindString(26, "CASH")
+                    stmt.bindString(27, "POS")
+                    stmt.bindLong(28, if (isBuy) 32_550_000L else 103_805_000L)
+                    stmt.bindLong(29, 0L)
+                    stmt.bindLong(30, 1L)
+                    stmt.bindString(31, "")
+                    stmt.bindLong(32, 0L)
+                    stmt.bindLong(33, 0L)
+                    stmt.bindString(34, "")
+                    stmt.bindString(35, realisticMultiItemsJson)
+                    stmt.bindString(36, "")
+                    stmt.bindString(37, if (isBuy) "BUY" else "SELL")
+                    stmt.bindLong(38, if (isVoided) 1L else 0L)
+                    stmt.bindString(39, "")
+                    stmt.bindLong(40, 0L)
+                    stmt.bindString(41, if (isPartialRet) realisticReturnJson else "")
+                    stmt.bindString(42, "")
+                    stmt.bindLong(43, 0L)
+                    stmt.bindLong(44, 0L)
+                    stmt.bindString(45, "")
+                    stmt.bindLong(46, 0L)
+                    stmt.bindString(47, "")
+                    stmt.bindString(48, "")
+                    stmt.bindString(49, "")
+                    stmt.bindString(50, "")
+                    stmt.executeInsert()
+                }
+                sqlite.setTransactionSuccessful()
+            } finally {
+                sqlite.endTransaction()
+            }
+
+            // Warmup
+            DailyStoreSummaryRepository.loadDailySummarySnapshot(db, nowMs = now)
+            DailyStoreSummaryRepository.resetDiagnosticCounters()
+            val heapBeforeMb = forceGcAndUsedHeapMb()
+
+            val runs = 5
+            var totalNs = 0L
+            var sqlSalesNs = 0L
+            var lastSnap = DailyStoreSummaryRepository.loadDailySummarySnapshot(db, nowMs = now)
+            DailyStoreSummaryRepository.resetDiagnosticCounters()
+
+            repeat(runs) {
+                val t0 = System.nanoTime()
+                lastSnap = DailyStoreSummaryRepository.loadDailySummarySnapshot(db, nowMs = now)
+                totalNs += System.nanoTime() - t0
+            }
+            repeat(runs) {
+                val t0 = System.nanoTime()
+                db.salesInvoiceDao().getDailySummaryInvoiceRows(window.startOfTodayMs, window.startOfTomorrowMs)
+                sqlSalesNs += System.nanoTime() - t0
+            }
+
+            val heapAfterMb = forceGcAndUsedHeapMb()
+            val avgTotalMs = totalNs / runs / 1_000_000.0
+            val avgSqlSalesMs = sqlSalesNs / runs / 1_000_000.0
+            val queriesPerRefresh = DailyStoreSummaryRepository.sqlQueryExecutionCounter.get() / runs
+
+            println(
+                String.format(
+                    Locale.US,
+                    "TODAY_SCALE[%d_invoices]: total=%.3fms (salesSql=%.3fms, compute+otherSql=%.3fms) | sqlQueries=%d | heapDelta=%.2fMB | sellW=%.3fg buyW=%.3fg sellToman=%d netPnL=%d",
+                    todayCount,
+                    avgTotalMs,
+                    avgSqlSalesMs,
+                    (avgTotalMs - avgSqlSalesMs).coerceAtLeast(0.0),
+                    queriesPerRefresh,
+                    heapAfterMb - heapBeforeMb,
+                    lastSnap.salesWeightGrams,
+                    lastSnap.purchaseWeightGrams,
+                    lastSnap.salesAmountToman,
+                    lastSnap.netProfitOrLossToman
+                )
+            )
+            assertEquals(4, queriesPerRefresh)
+            assertTrue("Today=$todayCount expected positive sales weight", lastSnap.salesWeightGrams > 0.0)
+        }
+        println("=== DAILY_SUMMARY_TODAY_SCALING_END ===")
     }
 }

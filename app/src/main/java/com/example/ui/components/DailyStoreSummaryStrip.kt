@@ -18,12 +18,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,6 +34,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -84,12 +87,47 @@ internal object DailyStoreSummaryFormatter {
     }
 }
 
+internal const val DAILY_SUMMARY_BASE_FONT_SP: Float = 11.5f
+internal const val DAILY_SUMMARY_MIN_READABLE_FONT_SP: Float = 8.5f
+internal const val DAILY_SUMMARY_FONT_STEP_SP: Float = 0.25f
+internal const val DAILY_SUMMARY_TOGGLE_BUTTON_DP: Float = 28f
+
+internal enum class DailySummarySpacingTier(
+    val horizontalPaddingDp: Float,
+    val itemGapDp: Float,
+    val dividerWidthDp: Float
+) {
+    COMFORTABLE(horizontalPaddingDp = 8f, itemGapDp = 7f, dividerWidthDp = 1f),
+    COMPACT(horizontalPaddingDp = 5f, itemGapDp = 4f, dividerWidthDp = 1f),
+    TIGHT(horizontalPaddingDp = 3f, itemGapDp = 2.5f, dividerWidthDp = 0.75f)
+}
+
+internal data class DailySummaryStripLayoutMetrics(
+    val fontSizeSp: Float,
+    val spacingTier: DailySummarySpacingTier,
+    val stripTotalWidthPx: Float,
+    val availableTextWidthPx: Float,
+    val requiredTextWidthPx: Float,
+    val fitsWithoutOverflow: Boolean
+)
+
+/**
+ * پروب غیرتهاجمی برای تست‌های خودکار جهت بررسی واقعی [TextLayoutResult.hasVisualOverflow]
+ * و عرض محاسبه‌شده در هدر واقعی بدون هیچ بار اضافی در نسخه تولید (پیش‌فرض null).
+ */
+internal interface DailySummaryLayoutProbe {
+    fun onLayoutComputed(metrics: DailySummaryStripLayoutMetrics) {}
+    fun onLabelTextLayout(labelTag: String, result: TextLayoutResult) {}
+}
+
+internal val LocalDailySummaryLayoutProbe = staticCompositionLocalOf<DailySummaryLayoutProbe?> { null }
+
 internal fun computeDailySummaryStripFontSizeSp(
     availableWidthPx: Float,
-    baseSp: Float = 11.5f,
-    minSp: Float = 5.5f,
-    stepSp: Float = 0.25f,
-    fillThresholdFraction: Float = 0.985f,
+    baseSp: Float = DAILY_SUMMARY_BASE_FONT_SP,
+    minSp: Float = DAILY_SUMMARY_MIN_READABLE_FONT_SP,
+    stepSp: Float = DAILY_SUMMARY_FONT_STEP_SP,
+    fillThresholdFraction: Float = 0.99f,
     measureTotalWidthAtSp: (Float) -> Float
 ): Float {
     if (availableWidthPx <= 0f || availableWidthPx.isInfinite() || availableWidthPx.isNaN()) {
@@ -122,10 +160,86 @@ internal fun computeDailySummaryStripFontSizeSp(
 }
 
 /**
+ * الگوریتم دومرحله‌ای چیدمان نوار خلاصه روزانه:
+ * ۱. ابتدا برای حفظ خوانایی حداکثری در اندازه فونت پایه ([baseSp])، فاصله‌ها و Padding اضافی را
+ *    از سطح COMFORTABLE به COMPACT و سپس TIGHT کاهش می‌دهد.
+ * ۲. در صورت ادامه کمبود فضا، اندازه فونت را گام‌به‌گام تا کف خوانا ([minSp] = 8.5sp) کاهش می‌دهد
+ *    و هرگز به اندازه‌های غیرخوانا (مانند 5.5sp) سقوط نمی‌کند و هیچ متن یا عددی را حذف/خلاصه نمی‌کند.
+ */
+internal fun computeDailySummaryStripLayout(
+    stripTotalWidthPx: Float,
+    densityPxPerDp: Float,
+    baseSp: Float = DAILY_SUMMARY_BASE_FONT_SP,
+    minSp: Float = DAILY_SUMMARY_MIN_READABLE_FONT_SP,
+    stepSp: Float = DAILY_SUMMARY_FONT_STEP_SP,
+    toggleButtonDp: Float = DAILY_SUMMARY_TOGGLE_BUTTON_DP,
+    measureTotalWidthAtSp: (Float) -> Float
+): DailySummaryStripLayoutMetrics {
+    if (stripTotalWidthPx <= 0f || stripTotalWidthPx.isInfinite() || stripTotalWidthPx.isNaN() || densityPxPerDp <= 0f) {
+        val baseWidth = measureTotalWidthAtSp(baseSp)
+        return DailySummaryStripLayoutMetrics(
+            fontSizeSp = baseSp,
+            spacingTier = DailySummarySpacingTier.COMFORTABLE,
+            stripTotalWidthPx = stripTotalWidthPx,
+            availableTextWidthPx = stripTotalWidthPx,
+            requiredTextWidthPx = baseWidth,
+            fitsWithoutOverflow = true
+        )
+    }
+
+    fun availableTextPxFor(tier: DailySummarySpacingTier): Float {
+        // 8 فرزند در Row: [Toggle] [L1] [Div] [L2] [Div] [L3] [Div] [L4] -> 7 فاصله بین‌فرزندی + 2 پدینگ افقی + 2dp حاشیه اطمینان زیرپیکسلی
+        val chromeDp = (tier.horizontalPaddingDp * 2f) +
+            toggleButtonDp +
+            (tier.dividerWidthDp * 3f) +
+            (tier.itemGapDp * 7f) +
+            2f
+        return (stripTotalWidthPx - chromeDp * densityPxPerDp).coerceAtLeast(1f)
+    }
+
+    val baseMeasured = measureTotalWidthAtSp(baseSp)
+    for (tier in DailySummarySpacingTier.entries) {
+        val availPx = availableTextPxFor(tier)
+        if (baseMeasured <= availPx) {
+            return DailySummaryStripLayoutMetrics(
+                fontSizeSp = baseSp,
+                spacingTier = tier,
+                stripTotalWidthPx = stripTotalWidthPx,
+                availableTextWidthPx = availPx,
+                requiredTextWidthPx = baseMeasured,
+                fitsWithoutOverflow = true
+            )
+        }
+    }
+
+    // تمام سطوح فاصله در فونت پایه پر شدند؛ کاهش تدریجی فونت تا کف خوانا (8.5sp) با فشرده‌ترین فاصله‌ها (TIGHT)
+    val tightTier = DailySummarySpacingTier.TIGHT
+    val tightAvailPx = availableTextPxFor(tightTier)
+    val fittedSp = computeDailySummaryStripFontSizeSp(
+        availableWidthPx = tightAvailPx,
+        baseSp = baseSp,
+        minSp = minSp,
+        stepSp = stepSp,
+        fillThresholdFraction = 0.99f,
+        measureTotalWidthAtSp = measureTotalWidthAtSp
+    )
+    val finalMeasured = measureTotalWidthAtSp(fittedSp)
+    return DailySummaryStripLayoutMetrics(
+        fontSizeSp = fittedSp,
+        spacingTier = tightTier,
+        stripTotalWidthPx = stripTotalWidthPx,
+        availableTextWidthPx = tightAvailPx,
+        requiredTextWidthPx = finalMeasured,
+        fitsWithoutOverflow = finalMeasured <= tightAvailPx
+    )
+}
+
+/**
  * ظرف ایزوله‌شده برای اتصال نوار خلاصه روزانه به ViewModel فقط در حالت Landscape.
  * - کل uiState را جمع‌آوری نمی‌کند (فقط dailyStoreSummaryFlow و isDailySummaryNumbersHidden).
  * - با collectAsStateWithLifecycle هنگام ON_STOP و بسته شدن یا رفتن به Portrait به‌طور کامل متوقف می‌شود.
- * - هنگام باز بودن Sheet/Dialog روی صفحه اصلی، جمع‌آوری جدید متوقف می‌ماند و آخرین وضعیت معتبر حفظ می‌شود.
+ * - هنگام باز بودن Sheet/Dialog روی صفحه اصلی، جمع‌آوری جدید متوقف می‌ماند و آخرین وضعیت معتبر حفظ می‌شود؛
+ *   پس از بسته شدن Sheet یا بازگشت از ON_STOP، جمع‌آوری سرد مجدداً آغاز و نوار بلافاصله تازه‌سازی می‌شود.
  */
 @Composable
 fun DailyStoreSummaryStripContainer(
@@ -169,8 +283,8 @@ fun DailyStoreSummaryStripContainer(
 /**
  * نوار بسیار سبک، مینیمال و غیرتعاملی خلاصه روزانه فروشگاه (فقط برای Landscape در کنار آلارم اخبار).
  *
- * چهار لیبل غیرقابل کلیک در یک ردیف افقی با تنظیم داینامیک اندازه فونت بدون Ellipsis یا برش متن،
- * به همراه یک دکمه مخفی/نمایش اعداد.
+ * چهار لیبل غیرقابل کلیک در یک ردیف افقی با کاهش مرحله‌ای فاصله‌ها و سپس تنظیم داینامیک اندازه فونت
+ * در بازه خوانا (11.5sp تا 8.5sp)، به همراه دکمه مخفی/نمایش اعداد.
  */
 @Composable
 fun DailyStoreSummaryStrip(
@@ -183,6 +297,8 @@ fun DailyStoreSummaryStrip(
 
     val colors = LocalAppColors.current
     val density = LocalDensity.current
+    val baseLocalTextStyle = LocalTextStyle.current
+    val layoutProbe = LocalDailySummaryLayoutProbe.current
     val textMeasurer = rememberTextMeasurer()
 
     val titleColor = colors.textSecondary
@@ -295,40 +411,32 @@ fun DailyStoreSummaryStrip(
             .testTag("daily_store_summary_strip")
             .clip(stripShape)
             .background(stripBg)
-            .border(0.75.dp, stripBorder, stripShape)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .border(0.75.dp, stripBorder, stripShape),
         contentAlignment = Alignment.CenterStart
     ) {
-        val maxWidthPx = with(density) { maxWidth.toPx() }
-        val compactSpacing = maxWidth < 560.dp
-        val itemGapDp = if (compactSpacing) 5.dp else 7.dp
-        val toggleButtonSizeDp = 28.dp
-        val dividerWidthDp = 1.dp
+        val stripTotalWidthPx = with(density) { maxWidth.toPx() }
+        val toggleButtonSizeDp = DAILY_SUMMARY_TOGGLE_BUTTON_DP.dp
 
-        // فضای خالص موجود برای ۴ متن پس از کسر دکمه چشم، ۳ جداکننده و فواصل افقی
-        val reservedChromePx = with(density) {
-            (toggleButtonSizeDp + (dividerWidthDp * 3) + (itemGapDp * 7) + 4.dp).toPx()
-        }
-        val availableTextWidthPx = (maxWidthPx - reservedChromePx).coerceAtLeast(1f)
-
-        val fittedFontSizeSp = remember(
+        val layoutMetrics = remember(
             salesAnnotated,
             purchaseAnnotated,
             profitAnnotated,
             chequesAnnotated,
-            availableTextWidthPx,
+            stripTotalWidthPx,
             density.density,
-            density.fontScale
+            density.fontScale,
+            baseLocalTextStyle.fontFamily
         ) {
             val segments = listOf(salesAnnotated, purchaseAnnotated, profitAnnotated, chequesAnnotated)
-            computeDailySummaryStripFontSizeSp(
-                availableWidthPx = availableTextWidthPx,
-                baseSp = 11.5f,
-                minSp = 5.5f,
-                stepSp = 0.25f,
-                fillThresholdFraction = 0.98f
+            computeDailySummaryStripLayout(
+                stripTotalWidthPx = stripTotalWidthPx,
+                densityPxPerDp = density.density,
+                baseSp = DAILY_SUMMARY_BASE_FONT_SP,
+                minSp = DAILY_SUMMARY_MIN_READABLE_FONT_SP,
+                stepSp = DAILY_SUMMARY_FONT_STEP_SP,
+                toggleButtonDp = DAILY_SUMMARY_TOGGLE_BUTTON_DP
             ) { candidateSp ->
-                val style = TextStyle(
+                val style = baseLocalTextStyle.copy(
                     fontSize = candidateSp.sp,
                     textDirection = TextDirection.ContentOrRtl
                 )
@@ -339,15 +447,18 @@ fun DailyStoreSummaryStrip(
                         style = style,
                         maxLines = 1,
                         softWrap = false,
-                        overflow = TextOverflow.Visible
+                        overflow = TextOverflow.Clip
                     ).size.width.toFloat()
                 }
                 totalPx
             }
         }
+        layoutProbe?.onLayoutComputed(layoutMetrics)
 
-        val labelTextStyle = remember(fittedFontSizeSp) {
-            TextStyle(
+        val tier = layoutMetrics.spacingTier
+        val fittedFontSizeSp = layoutMetrics.fontSizeSp
+        val labelTextStyle = remember(fittedFontSizeSp, baseLocalTextStyle.fontFamily) {
+            baseLocalTextStyle.copy(
                 fontSize = fittedFontSizeSp.sp,
                 lineHeight = (fittedFontSizeSp * 1.25f).sp,
                 textDirection = TextDirection.ContentOrRtl
@@ -355,11 +466,13 @@ fun DailyStoreSummaryStrip(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = tier.horizontalPaddingDp.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(itemGapDp)
+            horizontalArrangement = Arrangement.spacedBy(tier.itemGapDp.dp)
         ) {
-            // تنها عنصر تعاملی نوار: دکمه مینیمال مخفی/نمایش اعداد
+            // تنها عنصر تعاملی نوار: دکمه مینیمال مخفی/نمایش اعداد (بدون تغییر اندازه یا ساختار)
             Box(
                 modifier = Modifier
                     .size(toggleButtonSizeDp)
@@ -384,40 +497,44 @@ fun DailyStoreSummaryStrip(
                 style = labelTextStyle,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Visible,
+                overflow = TextOverflow.Clip,
+                onTextLayout = { result -> layoutProbe?.onLabelTextLayout("daily_summary_sales_label", result) },
                 modifier = Modifier.testTag("daily_summary_sales_label")
             )
 
-            SummaryHairlineDivider(color = dividerColor)
+            SummaryHairlineDivider(color = dividerColor, widthDp = tier.dividerWidthDp)
 
             Text(
                 text = purchaseAnnotated,
                 style = labelTextStyle,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Visible,
+                overflow = TextOverflow.Clip,
+                onTextLayout = { result -> layoutProbe?.onLabelTextLayout("daily_summary_purchase_label", result) },
                 modifier = Modifier.testTag("daily_summary_purchase_label")
             )
 
-            SummaryHairlineDivider(color = dividerColor)
+            SummaryHairlineDivider(color = dividerColor, widthDp = tier.dividerWidthDp)
 
             Text(
                 text = profitAnnotated,
                 style = labelTextStyle,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Visible,
+                overflow = TextOverflow.Clip,
+                onTextLayout = { result -> layoutProbe?.onLabelTextLayout("daily_summary_profit_label", result) },
                 modifier = Modifier.testTag("daily_summary_profit_label")
             )
 
-            SummaryHairlineDivider(color = dividerColor)
+            SummaryHairlineDivider(color = dividerColor, widthDp = tier.dividerWidthDp)
 
             Text(
                 text = chequesAnnotated,
                 style = labelTextStyle,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Visible,
+                overflow = TextOverflow.Clip,
+                onTextLayout = { result -> layoutProbe?.onLabelTextLayout("daily_summary_cheques_label", result) },
                 modifier = Modifier.testTag("daily_summary_cheques_label")
             )
         }
@@ -439,10 +556,10 @@ private fun buildSummarySegment(
 }
 
 @Composable
-private fun SummaryHairlineDivider(color: Color) {
+private fun SummaryHairlineDivider(color: Color, widthDp: Float = 1f) {
     Box(
         modifier = Modifier
-            .width(1.dp)
+            .width(widthDp.dp)
             .height(13.dp)
             .background(color)
     )

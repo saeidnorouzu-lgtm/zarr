@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -66,10 +67,38 @@ import org.junit.runners.MethodSorters
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.util.Calendar
 import java.util.TimeZone
+import android.content.Intent
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.withTransaction
+import com.example.data.backup.DataBackupManager
+import com.example.data.backup.StreamingBackupRestoreEngine
+import com.example.data.model.CoinType
+import com.example.ui.components.DAILY_SUMMARY_MIN_READABLE_FONT_SP
+import com.example.ui.components.DailySummaryLayoutProbe
+import com.example.ui.components.DailySummarySpacingTier
+import com.example.ui.components.DailySummaryStripLayoutMetrics
+import com.example.ui.components.LocalDailySummaryLayoutProbe
+import com.example.ui.components.calculateGoldBalance
+import com.example.ui.components.computeDailySummaryStripLayout
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeout
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * تست‌های اختصاصی جامع برای نوار خلاصه روزانه فروشگاه (فقط Landscape):
@@ -812,16 +841,22 @@ class ZarNegarDailyStoreSummaryTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w1024dp-h640dp-xxhdpi")
     fun t08_hugeAmountsAutoFitSingleLineWithoutEllipsisOrClipping() {
-        // تست مستقیم الگوریتم تنظیم داینامیک اندازه فونت
-        val fittedForHuge = computeDailySummaryStripFontSizeSp(
-            availableWidthPx = 420f,
+        // تست مستقیم الگوریتم تنظیم داینامیک با اولویت فشرده‌سازی فاصله‌ها و کف خوانایی 8.5sp
+        val fittedLayout = computeDailySummaryStripLayout(
+            stripTotalWidthPx = 680f,
+            densityPxPerDp = 1f,
             baseSp = 11.5f,
-            minSp = 5.5f,
-            stepSp = 0.25f
-        ) { sp -> sp * 60f } // 11.5 * 60 = 690 > 420 -> باید کوچک شود تا در 420 جا بگیرد
-        assertTrue("Expected font size to shrink below baseSp", fittedForHuge < 11.5f)
-        assertTrue("Expected fitted text width <= available width", fittedForHuge * 60f <= 420f)
+            minSp = DAILY_SUMMARY_MIN_READABLE_FONT_SP,
+            stepSp = 0.25f,
+            measureTotalWidthAtSp = { sp -> sp * 58f } // در 11.5sp -> 667px > TIGHT avail (~625px) -> کاهش فونت تا ~10.75sp
+        )
+        assertEquals(DailySummarySpacingTier.TIGHT, fittedLayout.spacingTier)
+        assertTrue("Expected font size to shrink below baseSp", fittedLayout.fontSizeSp < 11.5f)
+        assertTrue("Expected font size >= readable floor 8.5sp", fittedLayout.fontSizeSp >= DAILY_SUMMARY_MIN_READABLE_FONT_SP)
+        assertTrue("Expected content to fit within stripTotalWidthPx", fittedLayout.fitsWithoutOverflow)
 
         val hugeReady = DailyStoreSummaryLoadState.Ready(
             salesWeightGrams = 9_876.543,
@@ -833,10 +868,24 @@ class ZarNegarDailyStoreSummaryTest {
             dayStartMillis = 1_700_000_000_000L
         )
 
+        val capturedMetrics = AtomicReference<DailySummaryStripLayoutMetrics?>(null)
+        val capturedTextLayouts = ConcurrentHashMap<String, TextLayoutResult>()
+        val probe = object : DailySummaryLayoutProbe {
+            override fun onLayoutComputed(metrics: DailySummaryStripLayoutMetrics) {
+                capturedMetrics.set(metrics)
+            }
+            override fun onLabelTextLayout(labelTag: String, result: TextLayoutResult) {
+                capturedTextLayouts[labelTag] = result
+            }
+        }
+
         composeTestRule.setContent {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            CompositionLocalProvider(
+                LocalLayoutDirection provides LayoutDirection.Rtl,
+                LocalDailySummaryLayoutProbe provides probe
+            ) {
                 MyApplicationTheme(darkTheme = true) {
-                    Box(modifier = Modifier.width(620.dp)) {
+                    Box(modifier = Modifier.width(860.dp)) {
                         DailyStoreSummaryStrip(
                             uiState = DailyStoreSummaryUiState(loadState = hugeReady),
                             onToggleHideNumbers = {}
@@ -847,6 +896,13 @@ class ZarNegarDailyStoreSummaryTest {
         }
         composeTestRule.waitForIdle()
 
+        val metrics = capturedMetrics.get()
+        assertTrue("Expected layout metrics from probe", metrics != null)
+        assertTrue(
+            "Expected fontSize >= ${DAILY_SUMMARY_MIN_READABLE_FONT_SP}sp, was ${metrics!!.fontSizeSp}sp",
+            metrics.fontSizeSp >= DAILY_SUMMARY_MIN_READABLE_FONT_SP
+        )
+
         val stripBounds = composeTestRule.onNodeWithTag("daily_store_summary_strip").fetchSemanticsNode().boundsInRoot
         val labelTags = listOf(
             "daily_summary_sales_label",
@@ -856,7 +912,10 @@ class ZarNegarDailyStoreSummaryTest {
         )
         for (tag in labelTags) {
             val node = composeTestRule.onNodeWithTag(tag).assertIsDisplayed().fetchSemanticsNode()
-            // تمام لیبل‌ها باید درون عرض نوار باشند و هیچ کاراکتر Ellipsis در متن نباشد
+            val textLayout = capturedTextLayouts[tag]
+            assertTrue("Expected real TextLayoutResult for $tag", textLayout != null)
+            assertEquals("Label $tag must be single line", 1, textLayout!!.lineCount)
+            assertFalse("Label $tag must NOT visually overflow on 860dp strip", textLayout.hasVisualOverflow)
             assertTrue("Label $tag right edge overflows strip", node.boundsInRoot.right <= stripBounds.right + 2f)
             assertTrue("Label $tag left edge overflows strip", node.boundsInRoot.left >= stripBounds.left - 2f)
         }
@@ -1024,5 +1083,995 @@ class ZarNegarDailyStoreSummaryTest {
         summaryState = summaryState.copy(isNumbersHidden = true)
         composeTestRule.waitForIdle()
         assertEquals(initialCount + 1, recompositions.get())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w1280dp-h800dp-xxhdpi")
+    fun t13_realAppHeaderReadabilityAndTextLayoutOverflowMatrix() {
+        // درج داده واقعی امروز در دیتابیس تا HomeScreen واقعی با AppHeader، منوی کناری، ۴ آیکون هدر
+        // و فونت واقعی Vazirmatn روی نمایشگرهای کوچک، متوسط و بزرگ Landscape و FontScaleهای مختلف اندازه‌گیری شود.
+        runBlocking {
+            val db = AppDatabase.getInstance(app)
+            val now = System.currentTimeMillis()
+            val sellItem = makeSellItem("MAT-1", "سرویس ۱۸ عیار", 12.5, 10_000_000L, 12_500_000L, 8_750_000L, 0L, 0L, 146_250_000L)
+            db.salesInvoiceDao().insertInvoice(makeSellInvoice("INV-MAT-1", now, listOf(sellItem)))
+            db.salesInvoiceDao().insertInvoice(
+                SalesInvoiceEntity(
+                    invoiceNumber = "BUY-MAT-1",
+                    dateShamsi = "1405/09/24",
+                    timestamp = now,
+                    customerName = "فروشنده",
+                    customerPhone = "09120000010",
+                    itemTitle = "طلای متفرقه",
+                    goldType = "GOLD_NO_WAGE",
+                    carat = 750,
+                    grossWeight = 4.2,
+                    netGoldWeight = 4.2,
+                    pricePerGram = 9_800_000L,
+                    finalPrice = 41_160_000L,
+                    invoiceType = "BUY"
+                )
+            )
+            db.chequeDao().insertCheque(
+                ChequeEntity(
+                    type = ChequeEntity.TYPE_RECEIVABLE,
+                    chequeNumber = "CHQ-MAT-1",
+                    bankName = "ملی",
+                    accountHolder = "مشتری",
+                    amount = 20_000_000L,
+                    issueDateShamsi = "1405/09/01",
+                    dueDateShamsi = "1405/09/25",
+                    dueTimestamp = now + 86_400_000L,
+                    status = ChequeEntity.STATUS_IN_PROGRESS
+                )
+            )
+        }
+
+        // همچنین تست اولویت فشرده‌سازی فاصله‌ها پیش از کوچک‌شدن فونت:
+        // در density=1f، برای عرض کل 600px:
+        // COMFORTABLE chrome = 16 + 28 + 3 + 49 + 2 = 98px -> avail = 502px
+        // COMPACT chrome     = 10 + 28 + 3 + 28 + 2 = 71px -> avail = 529px
+        // با متن 520px در 11.5sp -> باید بدون کوچک‌شدن فونت، به COMPACT منتقل شود!
+        val spacingFirstLayout = computeDailySummaryStripLayout(
+            stripTotalWidthPx = 600f,
+            densityPxPerDp = 1f,
+            baseSp = 11.5f,
+            minSp = DAILY_SUMMARY_MIN_READABLE_FONT_SP,
+            stepSp = 0.25f,
+            measureTotalWidthAtSp = { sp -> (sp / 11.5f) * 520f }
+        )
+        assertEquals(DailySummarySpacingTier.COMPACT, spacingFirstLayout.spacingTier)
+        assertEquals(11.5f, spacingFirstLayout.fontSizeSp, 0.001f)
+        assertTrue(spacingFirstLayout.fitsWithoutOverflow)
+
+        val vm = GoldCalculatorViewModel(app)
+        try {
+            waitForViewModelReady(vm)
+
+            data class ViewportSpec(val label: String, val widthDp: Int, val heightDp: Int, val fontScale: Float)
+
+            val viewports = listOf(
+                ViewportSpec("Small-640dp", 640, 360, 1.0f),
+                ViewportSpec("Small-720dp", 720, 411, 1.0f),
+                ViewportSpec("Medium-840dp", 840, 411, 1.0f),
+                ViewportSpec("Medium-915dp", 915, 411, 1.0f),
+                ViewportSpec("Large-1024dp", 1024, 640, 1.0f),
+                ViewportSpec("Large-1280dp", 1280, 800, 1.0f),
+                ViewportSpec("Medium-915dp-FS1.15", 915, 411, 1.15f),
+                ViewportSpec("Large-1024dp-FS1.15", 1024, 640, 1.15f),
+                ViewportSpec("Large-1024dp-FS1.30", 1024, 640, 1.30f),
+                ViewportSpec("Large-1280dp-FS1.30", 1280, 800, 1.30f)
+            )
+
+            var activeViewport by mutableStateOf(viewports.first())
+            var viewportPass by mutableStateOf(0)
+            val metricsRef = AtomicReference<DailySummaryStripLayoutMetrics?>(null)
+            val textLayouts = ConcurrentHashMap<String, TextLayoutResult>()
+            val probe = object : DailySummaryLayoutProbe {
+                override fun onLayoutComputed(metrics: DailySummaryStripLayoutMetrics) {
+                    metricsRef.set(metrics)
+                }
+                override fun onLabelTextLayout(labelTag: String, result: TextLayoutResult) {
+                    textLayouts[labelTag] = result
+                }
+            }
+
+            composeTestRule.setContent {
+                val vp = activeViewport
+                val pass = viewportPass
+                val cfg = makeConfig(Configuration.ORIENTATION_LANDSCAPE, vp.widthDp, vp.heightDp, vp.heightDp).apply {
+                    fontScale = vp.fontScale
+                }
+                val baseDensity = LocalDensity.current
+                key(pass) {
+                    CompositionLocalProvider(
+                        LocalConfiguration provides cfg,
+                        LocalDensity provides Density(baseDensity.density, fontScale = vp.fontScale),
+                        LocalDailySummaryLayoutProbe provides probe
+                    ) {
+                        Box(modifier = Modifier.width(vp.widthDp.dp)) {
+                            MyApplicationTheme(darkTheme = false) {
+                                HomeScreen(viewModel = vm)
+                            }
+                        }
+                    }
+                }
+            }
+
+            pumpUntil {
+                DailyStoreSummaryRepository.refreshInvocationCounter.get() >= 1 &&
+                    metricsRef.get() != null
+            }
+
+            val labelTags = listOf(
+                "daily_summary_sales_label",
+                "daily_summary_purchase_label",
+                "daily_summary_profit_label",
+                "daily_summary_cheques_label"
+            )
+
+            println("=== DAILY_SUMMARY_READABILITY_MATRIX_START ===")
+            for (vp in viewports) {
+                textLayouts.clear()
+                metricsRef.set(null)
+                composeTestRule.runOnIdle {
+                    activeViewport = vp
+                    viewportPass++
+                }
+                pumpUntil(timeoutMs = 3000L) {
+                    val salesTl = textLayouts["daily_summary_sales_label"]
+                    metricsRef.get() != null &&
+                        textLayouts.size == 4 &&
+                        salesTl != null &&
+                        salesTl.layoutInput.text.text.contains("۱۴۶٬۲۵۰٬۰۰۰")
+                }
+                composeTestRule.waitForIdle()
+
+                val m = metricsRef.get()!!
+                val densityPx = app.resources.displayMetrics.density
+                val stripWidthDp = m.stripTotalWidthPx / densityPx
+                val labelsWidthDp = m.availableTextWidthPx / densityPx
+                val requiredAtSelectedDp = m.requiredTextWidthPx / densityPx
+
+                var anyVisualOverflow = false
+                var allSingleLine = true
+                var totalChars = 0
+                val labelWidthsSummary = labelTags.joinToString(", ") { tag ->
+                    val tl = textLayouts[tag]
+                    val ov = tl?.hasVisualOverflow ?: true
+                    val lines = tl?.lineCount ?: 0
+                    val chars = tl?.layoutInput?.text?.text?.length ?: 0
+                    totalChars += chars
+                    if (ov) anyVisualOverflow = true
+                    if (lines != 1) allSingleLine = false
+                    val wDp = (tl?.size?.width ?: 0) / densityPx
+                    "${tag.removePrefix("daily_summary_")}:ch=$chars/w=${String.format(Locale.US, "%.1f", wDp)}dp/ov=$ov/l=$lines"
+                }
+
+                println(
+                    String.format(
+                        Locale.US,
+                        "READABILITY_MATRIX[%s | %dx%ddp | fs=%.2f]: chars=%d strip=%.1fdp labelsArea=%.1fdp req=%.1fdp tier=%s fontSp=%.2f fits=%b anyVisualOverflow=%b allSingleLine=%b | %s",
+                        vp.label,
+                        vp.widthDp,
+                        vp.heightDp,
+                        vp.fontScale,
+                        totalChars,
+                        stripWidthDp,
+                        labelsWidthDp,
+                        requiredAtSelectedDp,
+                        m.spacingTier.name,
+                        m.fontSizeSp,
+                        m.fitsWithoutOverflow,
+                        anyVisualOverflow,
+                        allSingleLine,
+                        labelWidthsSummary
+                    )
+                )
+
+                // کف خوانایی 8.5sp هرگز نباید شکسته شود
+                assertTrue(
+                    "Viewport ${vp.label}: fontSizeSp=${m.fontSizeSp} dropped below readable floor $DAILY_SUMMARY_MIN_READABLE_FONT_SP",
+                    m.fontSizeSp >= DAILY_SUMMARY_MIN_READABLE_FONT_SP
+                )
+                assertTrue("Viewport ${vp.label}: all labels must remain single line", allSingleLine)
+
+                // هر چهار لیبل باید غیرقابل کلیک باقی بمانند و دکمه مخفی‌سازی نمایش داده شود
+                for (tag in labelTags) {
+                    val node = composeTestRule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode()
+                    assertFalse("Label $tag must remain non-clickable", hasClickAction().matches(node))
+                }
+                composeTestRule.onNodeWithTag("daily_summary_privacy_toggle", useUnmergedTree = true)
+                    .assertIsDisplayed()
+
+                // روی نمایشگرهای بزرگ (1024dp و 1280dp با فونت استاندارد) باید بدون هیچ سرریز بصری واقعی رندر شود
+                if (vp.widthDp >= 1024 && vp.fontScale <= 1.01f) {
+                    assertFalse(
+                        "Viewport ${vp.label} must have ZERO real TextLayoutResult.hasVisualOverflow",
+                        anyVisualOverflow
+                    )
+                    assertTrue("Viewport ${vp.label} must report fitsWithoutOverflow=true", m.fitsWithoutOverflow)
+                }
+            }
+            println("=== DAILY_SUMMARY_READABILITY_MATRIX_END ===")
+        } finally {
+            clearViewModel(vm)
+        }
+    }
+
+    @Test
+    fun t14_consistentReadOnlyRoomSnapshotWithConcurrentInvoiceAndChequeWrite() = runBlocking {
+        // استفاده از دیتابیس واقعی فایل‌محور با WAL دقیقاً مشابه محیط تولید برای اثبات MVCC Read Snapshot بدون قفل نوشتن
+        val walDbName = "daily_summary_wal_concurrency_test.db"
+        app.deleteDatabase(walDbName)
+        val walDb = Room.databaseBuilder(app, AppDatabase::class.java, walDbName)
+            .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+            .build()
+        try {
+            val now = System.currentTimeMillis()
+            val initialItem = makeSellItem("CON-1", "دستبند اولیه", 2.0, 10_000_000L, 2_000_000L, 1_500_000L, 0L, 0L, 23_500_000L)
+            walDb.salesInvoiceDao().insertInvoice(makeSellInvoice("INV-CON-1", now, listOf(initialItem)))
+            walDb.chequeDao().insertCheque(
+                ChequeEntity(
+                    type = ChequeEntity.TYPE_RECEIVABLE,
+                    chequeNumber = "CHQ-CON-1",
+                    bankName = "ملت",
+                    accountHolder = "مشتری ۱",
+                    amount = 10_000_000L,
+                    issueDateShamsi = "1405/09/01",
+                    dueDateShamsi = "1405/09/25",
+                    dueTimestamp = now + 86_400_000L,
+                    status = ChequeEntity.STATUS_IN_PROGRESS
+                )
+            )
+
+            val readerReachedMidSnapshot = CompletableDeferred<Unit>()
+            val writerCommittedLatch = CountDownLatch(1)
+
+            DailyStoreSummaryRepository.onAfterInvoiceQueryInsideSnapshotForTesting = {
+                readerReachedMidSnapshot.complete(Unit)
+                // منتظر می‌مانیم تا نویسنده همزمان تراکنش خود را روی همان دیتابیس WAL کامیت کند؛
+                // اگر Snapshot خواندنی قفل نوشتن گرفته بود، اینجا Timeout/Deadlock رخ می‌داد!
+                assertTrue(
+                    "Concurrent writer must commit without being blocked by read-only snapshot",
+                    writerCommittedLatch.await(5L, TimeUnit.SECONDS)
+                )
+            }
+
+            val readerDeferred = async(Dispatchers.IO) {
+                DailyStoreSummaryRepository.loadDailySummarySnapshot(walDb, nowMs = now)
+            }
+
+            // صبر تا پایان کوئری ۱ درون deferredTransaction
+            withTimeout(5000L) { readerReachedMidSnapshot.await() }
+
+            // اجرای همزمان نوشتن اتمیک فاکتور جدید + چک جدید در میانه خواندن Snapshot
+            val writerJob = async(Dispatchers.IO) {
+                walDb.withTransaction {
+                    val concurrentItem = makeSellItem("CON-2", "گردنبند همزمان", 5.0, 10_000_000L, 5_000_000L, 3_500_000L, 0L, 0L, 58_500_000L)
+                    walDb.salesInvoiceDao().insertInvoice(makeSellInvoice("INV-CON-2", now + 1000L, listOf(concurrentItem)))
+                    walDb.chequeDao().insertCheque(
+                        ChequeEntity(
+                            type = ChequeEntity.TYPE_RECEIVABLE,
+                            chequeNumber = "CHQ-CON-2",
+                            bankName = "صادرات",
+                            accountHolder = "مشتری ۲",
+                            amount = 30_000_000L,
+                            issueDateShamsi = "1405/09/01",
+                            dueDateShamsi = "1405/09/26",
+                            dueTimestamp = now + 2 * 86_400_000L,
+                            status = ChequeEntity.STATUS_IN_PROGRESS
+                        )
+                    )
+                }
+                writerCommittedLatch.countDown()
+            }
+
+            withTimeout(5000L) { writerJob.await() }
+            val midReadSnapshot = withTimeout(5000L) { readerDeferred.await() }
+
+            // اثبات ۱: کوئری‌ها واقعاً درون تراکنش خواندنی Room اجرا شده‌اند
+            assertTrue(
+                "loadDailySummarySnapshot must execute inside a Room read-only transaction",
+                DailyStoreSummaryRepository.lastSnapshotRanInsideReadTransaction.get()
+            )
+            // اثبات ۲: هیچ Torn Read رخ نداده است (هم فاکتور و هم چک مربوط به Snapshot پیش از Commit هستند)
+            assertEquals(23_500_000L, midReadSnapshot.salesAmountToman)
+            assertEquals(2.0, midReadSnapshot.salesWeightGrams, 0.0001)
+            assertEquals(1, midReadSnapshot.upcomingChequesCount)
+
+            // خواندن بعدی پس از Commit باید هر دو تغییر را به‌صورت کامل ببیند
+            DailyStoreSummaryRepository.onAfterInvoiceQueryInsideSnapshotForTesting = null
+            val postCommitSnapshot = DailyStoreSummaryRepository.loadDailySummarySnapshot(walDb, nowMs = now)
+            assertEquals(82_000_000L, postCommitSnapshot.salesAmountToman)
+            assertEquals(7.0, postCommitSnapshot.salesWeightGrams, 0.0001)
+            assertEquals(2, postCommitSnapshot.upcomingChequesCount)
+        } finally {
+            DailyStoreSummaryRepository.onAfterInvoiceQueryInsideSnapshotForTesting = null
+            walDb.close()
+            app.deleteDatabase(walDbName)
+        }
+    }
+
+    @Test
+    fun t15_concurrentBackupRestoreAndSummarySnapshotHasNoErrorsOrTornReads() = runBlocking {
+        val walDbName = "daily_summary_wal_restore_test.db"
+        app.deleteDatabase(walDbName)
+        val walDb = Room.databaseBuilder(app, AppDatabase::class.java, walDbName)
+            .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+            .build()
+        try {
+            val now = System.currentTimeMillis()
+            // وضعیت A پیش از بازیابی: فروش ۱۰۰ میلیون تومان + ۱ چک
+            val itemA = makeSellItem("RST-A", "طلای وضعیت A", 10.0, 9_000_000L, 6_000_000L, 4_000_000L, 0L, 0L, 100_000_000L)
+            walDb.salesInvoiceDao().insertInvoice(makeSellInvoice("INV-RST-A", now, listOf(itemA)))
+            walDb.chequeDao().insertCheque(
+                ChequeEntity(
+                    type = ChequeEntity.TYPE_RECEIVABLE,
+                    chequeNumber = "CHQ-RST-A",
+                    bankName = "ملی",
+                    accountHolder = "حساب A",
+                    amount = 15_000_000L,
+                    issueDateShamsi = "1405/09/01",
+                    dueDateShamsi = "1405/09/25",
+                    dueTimestamp = now + 86_400_000L,
+                    status = ChequeEntity.STATUS_IN_PROGRESS
+                )
+            )
+
+            // وضعیت B درون بکاپ: فروش ۳۵۰ میلیون تومان + ۴ چک
+            val itemB = makeSellItem("RST-B", "طلای وضعیت B", 35.0, 9_000_000L, 20_000_000L, 15_000_000L, 0L, 0L, 350_000_000L)
+            val restorePayload = DataBackupManager.BackupPayload(
+                version = 3,
+                createdAtShamsi = "1405/09/24",
+                timestamp = now,
+                customers = emptyList(),
+                invoices = listOf(makeSellInvoice("INV-RST-B", now, listOf(itemB))),
+                cheques = (1..4).map { idx ->
+                    ChequeEntity(
+                        type = ChequeEntity.TYPE_RECEIVABLE,
+                        chequeNumber = "CHQ-RST-B-$idx",
+                        bankName = "تجارت",
+                        accountHolder = "حساب B-$idx",
+                        amount = 20_000_000L,
+                        issueDateShamsi = "1405/09/01",
+                        dueDateShamsi = "1405/09/26",
+                        dueTimestamp = now + idx * 86_400_000L,
+                        status = ChequeEntity.STATUS_IN_PROGRESS
+                    )
+                }
+            )
+
+            val keepReading = AtomicBoolean(true)
+            val observedSnapshots = mutableListOf<DailyStoreSummaryLoadState.Ready>()
+            val readerError = AtomicReference<Throwable?>(null)
+
+            val readerJob = launch(Dispatchers.IO) {
+                try {
+                    while (keepReading.get()) {
+                        val snap = DailyStoreSummaryRepository.loadDailySummarySnapshot(walDb, nowMs = now)
+                        synchronized(observedSnapshots) { observedSnapshots.add(snap) }
+                    }
+                } catch (t: Throwable) {
+                    readerError.set(t)
+                }
+            }
+
+            // اجرای همزمان Restore واقعی با وقفه کوچک پیش از Commit تا خواننده چندین بار در میانه تراکنش Restore اجرا شود
+            val restoreCommitSummary = StreamingBackupRestoreEngine.executeRestoreTransaction(
+                db = walDb,
+                replaceExisting = true,
+                stagedBackupJsonFile = null,
+                payloadFallback = restorePayload,
+                expectedTotalRecords = 5,
+                restoreCoroutineJob = null,
+                onJustBeforeCommit = { delay(80L) }
+            )
+            assertEquals(1, restoreCommitSummary.restoredInvoicesCount)
+            assertEquals(4, restoreCommitSummary.restoredChequesCount)
+
+            // اجازه به چند خواندن پس از Commit
+            delay(80L)
+            keepReading.set(false)
+            readerJob.join()
+
+            assertNull("Reader must throw ZERO exceptions during concurrent backup restore", readerError.get())
+            assertTrue("Expected multiple concurrent snapshot reads", observedSnapshots.size >= 3)
+
+            var sawStateA = false
+            var sawStateB = false
+            for (snap in observedSnapshots) {
+                val isStateA = snap.salesAmountToman == 100_000_000L && snap.upcomingChequesCount == 1
+                val isStateB = snap.salesAmountToman == 350_000_000L && snap.upcomingChequesCount == 4
+                assertTrue(
+                    "TORN READ DETECTED during backup restore: sales=${snap.salesAmountToman}, cheques=${snap.upcomingChequesCount}",
+                    isStateA || isStateB
+                )
+                if (isStateA) sawStateA = true
+                if (isStateB) sawStateB = true
+            }
+            assertTrue("Expected to observe post-restore State B", sawStateB)
+            // ثبت تعداد خواندن‌های سازگار برای شفافیت گزارش
+            println("CONCURRENT_RESTORE_SNAPSHOTS: total=${observedSnapshots.size}, stateA=$sawStateA, stateB=$sawStateB")
+        } finally {
+            walDb.close()
+            app.deleteDatabase(walDbName)
+        }
+    }
+
+    @Test
+    fun t16_exactAccountingParityWithGoldBalanceAndDetailedReportEdgeCases() = runBlocking {
+        val db = AppDatabase.getInstance(app)
+        val tz = TimeZone.getTimeZone("Asia/Tehran")
+        val todayNoon = Calendar.getInstance(tz).apply {
+            set(2026, Calendar.DECEMBER, 15, 13, 30, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val yesterdayNoon = todayNoon - 86_400_000L
+
+        // ۱. فاکتور ترکیبی طلا + سکه استاندارد (سکه نباید به وزن طلا اضافه شود، حتی با netWeight=0.00005، اما مبلغ و سود لحاظ می‌شوند)
+        val mixedRing = makeSellItem("MIX-1", "انگشتر ۱۸ عیار", 2.500, 10_000_000L, 2_500_000L, 1_925_000L, 200_000L, 100_000L, 29_525_000L)
+        val mixedStdCoin = InvoiceGoldItem(
+            id = "MIX-2",
+            title = "سکه تمام بهار آزادی امامی",
+            goldType = GoldType.COIN,
+            coinTypeKey = CoinType.EMAMI.name,
+            carat = 900,
+            grossWeight = 2.0,
+            netWeight = 0.00005, // <= 0.0001 -> استاندارد است و نباید به وزن خالص طلا اضافه شود
+            pricePerGram = 65_000_000L,
+            profitAmount = 1_000_000L,
+            finalPrice = 131_000_000L,
+            count = 2
+        )
+        val invMixedSell = SalesInvoiceEntity(
+            invoiceNumber = "PAR-MIX-SELL",
+            dateShamsi = "1405/09/24",
+            timestamp = todayNoon,
+            customerName = "مشتری ترکیبی",
+            customerPhone = "09120001001",
+            itemTitle = "ترکیبی",
+            goldType = "GOLD_18K",
+            carat = 750,
+            grossWeight = 4.5,
+            netGoldWeight = 2.500,
+            pricePerGram = 10_000_000L,
+            wageAmount = 2_500_000L,
+            profitAmount = 2_925_000L,
+            accessoriesPrice = 200_000L,
+            discountAmount = 100_000L,
+            finalPrice = 160_525_000L,
+            itemsJson = InvoiceGoldItem.listToJson(listOf(mixedRing, mixedStdCoin))
+        )
+
+        // ۲. فاکتور سکه پارسیان (باید در وزن طلای فروش محاسبه شود!)
+        val parsianItem = InvoiceGoldItem(
+            id = "PRS-1",
+            title = "سکه پارسیان ۵۰۰ سوتی",
+            goldType = GoldType.COIN,
+            coinTypeKey = CoinType.PARSIAN.name,
+            carat = 750,
+            grossWeight = 0.500,
+            netWeight = 0.500,
+            pricePerGram = 10_000_000L,
+            wageAmount = 150_000L,
+            profitAmount = 250_000L,
+            finalPrice = 5_400_000L,
+            count = 1
+        )
+        val invParsian = makeSellInvoice("PAR-PARSIAN", todayNoon + 1000L, listOf(parsianItem))
+
+        // ۳. فاکتور چندقلمی با مرزهای گردکردن وزن (1.0004 + 1.0004 + 0.1235 = 2.1243 -> 2.124 و جمع با 0.0005 + 0.0005)
+        val multiA = makeSellItem("MUL-1", "گوشواره A", 1.0004, 10_000_000L, 1_000_000L, 700_000L, 0L, 0L, 11_700_000L)
+        val multiB = makeSellItem("MUL-2", "گوشواره B", 1.0004, 10_000_000L, 1_000_000L, 700_000L, 0L, 0L, 11_700_000L)
+        val multiC = makeSellItem("MUL-3", "آویز C", 0.1235, 10_000_000L, 200_000L, 100_000L, 50_000L, 50_000L, 1_535_000L)
+        val invMulti = makeSellInvoice("PAR-MULTI", todayNoon + 2000L, listOf(multiA, multiB, multiC))
+
+        // ۴. فاکتورهای قدیمی با itemsJson خالی (طلای قدیمی + سکه استاندارد قدیمی + returnedItemsJson = "[]")
+        val invLegacyGold = SalesInvoiceEntity(
+            invoiceNumber = "PAR-LEG-GOLD",
+            dateShamsi = "1405/09/24",
+            timestamp = todayNoon + 3000L,
+            customerName = "مشتری قدیمی",
+            customerPhone = "09120001002",
+            itemTitle = "النگو قدیمی ۱۸ عیار",
+            goldType = "GOLD_18K",
+            carat = 750,
+            grossWeight = 3.1254,
+            netGoldWeight = 3.1254, // با 2.1243 قبلی می‌شود 5.2497 -> تست عدم خطای Double/پیش‌گردکردن!
+            pricePerGram = 10_000_000L,
+            wageAmount = 1_500_000L,
+            profitAmount = 1_000_000L,
+            finalPrice = 33_754_000L,
+            itemsJson = "",
+            returnedItemsJson = "[]" // رشته غیرخالی اما آرایه خالی -> باید فعال محسوب شود
+        )
+        val invLegacyStdCoin = SalesInvoiceEntity(
+            invoiceNumber = "PAR-LEG-COIN",
+            dateShamsi = "1405/09/24",
+            timestamp = todayNoon + 4000L,
+            customerName = "مشتری سکه قدیمی",
+            customerPhone = "09120001003",
+            itemTitle = "سکه امامی",
+            goldType = "COIN",
+            carat = 900,
+            grossWeight = 1.0,
+            netGoldWeight = 0.00005, // سکه استاندارد قدیمی -> نباید در وزن خالص طلا بیاید
+            pricePerGram = 65_000_000L,
+            profitAmount = 500_000L,
+            finalPrice = 65_500_000L,
+            itemsJson = ""
+        )
+
+        // ۵. مرجوعی کامل (باطل‌شده) + مرجوعی جزئی قدیمی
+        val fullVoidItem = makeSellItem("VOID-1", "سرویس باطلی", 10.0, 10_000_000L, 8_000_000L, 6_000_000L, 0L, 0L, 114_000_000L)
+        val invFullVoid = makeSellInvoice("PAR-VOID", todayNoon + 5000L, listOf(fullVoidItem), isVoided = true)
+
+        val partKeep = makeSellItem("PRT-KEEP", "پلاک سالم", 1.500, 10_000_000L, 1_500_000L, 1_000_000L, 100_000L, 50_000L, 17_550_000L)
+        val partRet = makeSellItem("PRT-RET", "زنجیر مرجوعی", 2.000, 10_000_000L, 2_000_000L, 1_400_000L, 0L, 0L, 23_400_000L)
+        val invLegacyPartial = makeSellInvoice(
+            number = "PAR-PARTIAL",
+            timestamp = todayNoon + 6000L,
+            items = listOf(partKeep, partRet),
+            isVoided = false,
+            returnedItems = listOf(partRet)
+        )
+
+        // ۶. جفت فاکتور جایگزین (اصل باطل‌شده با replacedBy + فاکتور جایگزین فعال با replaces)
+        val replKeep = makeSellItem("RPL-1", "دستبند جایگزین", 4.0005, 10_000_000L, 4_000_000L, 2_800_000L, 0L, 200_000L, 46_605_000L)
+        val replRet = makeSellItem("RPL-2", "انگشتر مرجوعی جایگزین", 3.000, 10_000_000L, 3_000_000L, 2_100_000L, 0L, 0L, 35_100_000L)
+        val invOrigReplaced = makeSellInvoice(
+            number = "PAR-ORIG",
+            timestamp = todayNoon + 7000L,
+            items = listOf(replKeep, replRet),
+            isVoided = true,
+            returnedItems = listOf(replRet),
+            replacedBy = "PAR-REPL"
+        )
+        val invReplacement = makeSellInvoice(
+            number = "PAR-REPL",
+            timestamp = todayNoon + 8000L,
+            items = listOf(replKeep)
+        ).copy(replacesInvoiceNumber = "PAR-ORIG")
+
+        // ۷. فاکتورهای خرید (ترکیبی طلا + سکه استاندارد + خرید باطل‌شده)
+        val buyGoldItem = makeSellItem("BG-1", "طلای دست‌دوم", 1.2504, 9_500_000L, 0L, 0L, 0L, 0L, 11_878_800L)
+        val buyStdCoin = InvoiceGoldItem(
+            id = "BC-1",
+            title = "نیم سکه بهار آزادی",
+            goldType = GoldType.COIN,
+            coinTypeKey = CoinType.HALF_COIN.name,
+            carat = 900,
+            grossWeight = 1.0,
+            netWeight = 0.0,
+            pricePerGram = 35_000_000L,
+            finalPrice = 35_000_000L,
+            count = 1
+        )
+        val invBuyMixed = SalesInvoiceEntity(
+            invoiceNumber = "PAR-BUY-MIX",
+            dateShamsi = "1405/09/24",
+            timestamp = todayNoon + 9000L,
+            customerName = "فروشنده ترکیبی",
+            customerPhone = "09120001004",
+            itemTitle = "خرید ترکیبی",
+            goldType = "GOLD_NO_WAGE",
+            carat = 750,
+            grossWeight = 2.2504,
+            netGoldWeight = 1.2504,
+            pricePerGram = 9_500_000L,
+            finalPrice = 46_878_800L,
+            itemsJson = InvoiceGoldItem.listToJson(listOf(buyGoldItem, buyStdCoin)),
+            invoiceType = "BUY"
+        )
+        val invBuyRound2 = SalesInvoiceEntity(
+            invoiceNumber = "PAR-BUY-2",
+            dateShamsi = "1405/09/24",
+            timestamp = todayNoon + 9500L,
+            customerName = "فروشنده دوم",
+            customerPhone = "09120001005",
+            itemTitle = "طلای متفرقه",
+            goldType = "GOLD_NO_WAGE",
+            carat = 750,
+            grossWeight = 1.2504,
+            netGoldWeight = 1.2504, // جمع با 1.2504 -> 2.5008 -> گردشده 2.501 (برخلاف 1.250 + 1.250 = 2.500!)
+            pricePerGram = 9_500_000L,
+            finalPrice = 11_878_800L,
+            invoiceType = "BUY"
+        )
+        val invBuyVoided = invBuyRound2.copy(invoiceNumber = "PAR-BUY-VOID", isVoided = true)
+
+        val todayInvoices = listOf(
+            invMixedSell, invParsian, invMulti, invLegacyGold, invLegacyStdCoin,
+            invFullVoid, invLegacyPartial, invOrigReplaced, invReplacement,
+            invBuyMixed, invBuyRound2, invBuyVoided
+        )
+        db.salesInvoiceDao().insertInvoices(todayInvoices)
+
+        // ۸. بوته‌های ذوب (تکمیل‌شده امروز با میانگین خرید > 0، تکمیل‌شده امروز با fallback=0، در حال ذوب امروز، تکمیل‌شده دیروز)
+        val meltTodayCalc = MeltBatchEntity(
+            abshodehFamilyId = 500L,
+            abshodehBarcode = "ZN-MLT-P1",
+            title = "بوته ۱",
+            status = MeltBatchEntity.STATUS_COMPLETED,
+            weightedAvgPurchasePricePerGram = 10_000_000L,
+            weightDiff750Eq = -0.125, // -1,250,000
+            totalValueDropToman = 350_000L, // -> net = -1,600,000
+            netMeltProfitOrLoss = -999_999L, // باید از فرمول weightedAvg حساب شود نه این فیلد
+            sentAt = todayNoon - 10_000L,
+            completedAt = todayNoon
+        )
+        val meltTodayFallback = MeltBatchEntity(
+            abshodehFamilyId = 501L,
+            abshodehBarcode = "ZN-MLT-P2",
+            title = "بوته ۲",
+            status = MeltBatchEntity.STATUS_COMPLETED,
+            weightedAvgPurchasePricePerGram = 0L,
+            netMeltProfitOrLoss = 450_000L,
+            sentAt = todayNoon,
+            completedAt = 0L // تاریخ fallback = sentAt
+        )
+        val meltInProgress = MeltBatchEntity(
+            abshodehFamilyId = 0L,
+            abshodehBarcode = "ZN-MLT-INP",
+            title = "بوته در حال ذوب",
+            status = MeltBatchEntity.STATUS_IN_MELTING,
+            weightedAvgPurchasePricePerGram = 10_000_000L,
+            weightDiff750Eq = -1.0,
+            totalValueDropToman = 5_000_000L,
+            sentAt = todayNoon
+        )
+        val meltYesterday = meltTodayCalc.copy(
+            abshodehFamilyId = 0L,
+            abshodehBarcode = "ZN-MLT-YEST",
+            sentAt = yesterdayNoon,
+            completedAt = yesterdayNoon
+        )
+        db.meltBatchDao().insertMeltBatches(listOf(meltTodayCalc, meltTodayFallback, meltInProgress, meltYesterday))
+
+        // ۹. آبشده دستی امروز (شامل) vs آبشده ناشی از بوته ذوب (حذف) vs شمش (حذف) vs دیروز (حذف)
+        val invManualToday = GoldItemEntity(
+            id = 600L,
+            barcode = "ZN-AB-MAN",
+            title = "آبشده دستی امروز",
+            goldType = "GOLD_MELTED",
+            weight = 10.0,
+            netWeight = 10.0,
+            meltingFee = 320_000L,
+            burnedExpense = 180_000L,
+            createdAt = todayNoon
+        )
+        val invMeltFamilyChild = GoldItemEntity(
+            id = 601L,
+            parentId = 500L, // عضو خانواده بوته ذوب -> نباید دوباره کسر شود
+            barcode = "ZN-AB-CHILD",
+            title = "آبشده بوته ذوب",
+            goldType = "GOLD_MELTED",
+            weight = 10.0,
+            netWeight = 10.0,
+            meltingFee = 900_000L,
+            burnedExpense = 400_000L,
+            createdAt = todayNoon
+        )
+        val invIngot = GoldItemEntity(
+            id = 602L,
+            barcode = "ZN-INGOT",
+            title = "شمش ۲۴ عیار",
+            goldType = "شمش",
+            weight = 5.0,
+            netWeight = 5.0,
+            meltingFee = 700_000L,
+            createdAt = todayNoon
+        )
+        val invManualYesterday = invManualToday.copy(id = 603L, barcode = "ZN-AB-YEST", createdAt = yesterdayNoon)
+        db.inventoryDao().insertItems(listOf(invManualToday, invMeltFamilyChild, invIngot, invManualYesterday))
+
+        val summary = DailyStoreSummaryRepository.loadDailySummarySnapshot(db = db, nowMs = todayNoon, timeZone = tz)
+
+        // مقایسه بیت‌به‌بیت با منابع رسمی ترازنامه و گزارش تفصیلی فروش
+        val window = DailyStoreSummaryRepository.computeTimeWindow(todayNoon, tz)
+        val goldBalance = computeGoldBalanceDialogSnapshot(
+            allInvoices = db.salesInvoiceDao().getAllInvoicesList(),
+            allMeltBatches = db.meltBatchDao().getAllMeltBatchesList(),
+            allInventory = db.inventoryDao().getAllInventoryList(),
+            allCustomerCredits = emptyList(),
+            selectedTimeframe = 1,
+            startOfTodayMs = window.startOfTodayMs,
+            startOf7DaysMs = window.startOfTodayMs - 7 * 86_400_000L,
+            startOf30DaysMs = window.startOfTodayMs - 30 * 86_400_000L,
+            startOf90DaysMs = window.startOfTodayMs - 90 * 86_400_000L,
+            includeWageInProfit = true,
+            includeMeltPnLInProfit = true,
+            fallback18kMarketPrice = 0L
+        ).calc
+
+        val todaySellInvoices = db.salesInvoiceDao().getAllInvoicesList()
+            .filter { it.timestamp >= window.startOfTodayMs && it.timestamp < window.startOfTomorrowMs }
+        val detailedReport = SalesDetailedReportSummary.calculate(
+            invoices = todaySellInvoices,
+            includeWageInProfit = true
+        )
+
+        assertEquals("Sales amount parity vs GoldBalance", goldBalance.totalRevenue, summary.salesAmountToman)
+        assertEquals("Sales amount parity vs DetailedReport", detailedReport.totalSales, summary.salesAmountToman)
+        assertEquals("Sales net weight parity vs GoldBalance", goldBalance.netGoldWeightTotal, summary.salesWeightGrams, 0.000001)
+        assertEquals("Sales net weight parity vs DetailedReport", detailedReport.totalNetWeightAll, summary.salesWeightGrams, 0.000001)
+        assertEquals("Net Profit/Loss parity vs GoldBalance", goldBalance.netOperatingProfit, summary.netProfitOrLossToman)
+
+        // بررسی دقیق خرید (1.2504 + 1.2504 = 2.5008 -> 2.501 گرم، بدون سکه استاندارد و بدون خرید باطلی)
+        assertEquals(2.501, summary.purchaseWeightGrams, 0.000001)
+        assertEquals(46_878_800L + 11_878_800L, summary.purchaseAmountToman)
+    }
+
+    @Test
+    fun t17_clockAndTimezoneBroadcastCancelsAndReschedulesMidnightRolloverImmediately() = runBlocking {
+        val db = AppDatabase.getInstance(app)
+        val tehranTz = TimeZone.getTimeZone("Asia/Tehran")
+        val utcTz = TimeZone.getTimeZone("UTC")
+
+        // ساعت اولیه: ۱۰:۰۰ صبح روز ۱۵ دسامبر (حدود ۱۴ ساعت تا نیمه‌شب!)
+        val morningMs = Calendar.getInstance(tehranTz).apply {
+            set(2026, Calendar.DECEMBER, 15, 10, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val justBeforeMidnightMs = Calendar.getInstance(tehranTz).apply {
+            set(2026, Calendar.DECEMBER, 15, 23, 59, 59)
+            set(Calendar.MILLISECOND, 850)
+        }.timeInMillis
+        val justAfterMidnightMs = justBeforeMidnightMs + 250L
+
+        val item = makeSellItem("CLK-1", "انگشتر تست ساعت", 2.0, 10_000_000L, 2_000_000L, 1_500_000L, 0L, 0L, 23_500_000L)
+        db.salesInvoiceDao().insertInvoice(makeSellInvoice("INV-CLK-1", morningMs + 1000L, listOf(item)))
+
+        val clockMs = AtomicLong(morningMs)
+        val activeTz = AtomicReference(tehranTz)
+        val emitted = mutableListOf<DailyStoreSummaryLoadState>()
+
+        DailyStoreSummaryRepository.resetDiagnosticCounters()
+        val collectJob = launch {
+            DailyStoreSummaryRepository.observeDailySummary(
+                appContext = app,
+                ensureDbCompatible = { true },
+                dbProvider = { db },
+                nowMillisProvider = { clockMs.get() },
+                timeZoneProvider = { activeTz.get() }
+            ).collect { synchronized(emitted) { emitted.add(it) } }
+        }
+
+        try {
+            // ۱. صبر برای بارگذاری اولیه و زمان‌بندی نیمه‌شب ~۱۴ ساعته
+            val startDeadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < startDeadline) {
+                val hasReady = synchronized(emitted) { emitted.any { it is DailyStoreSummaryLoadState.Ready } }
+                if (hasReady && DailyStoreSummaryRepository.midnightScheduleCounter.get() >= 1) break
+                delay(20L)
+            }
+            val initialScheduleCount = DailyStoreSummaryRepository.midnightScheduleCounter.get()
+            val initialWaitMs = DailyStoreSummaryRepository.lastScheduledMidnightWaitMs.get()
+            assertTrue("Expected initial midnight wait > 13h, was ${initialWaitMs}ms", initialWaitMs > 13L * 3_600_000L)
+            val initialReady = synchronized(emitted) { emitted.filterIsInstance<DailyStoreSummaryLoadState.Ready>().last() }
+            assertEquals(23_500_000L, initialReady.salesAmountToman)
+
+            // ۲. تغییر دستی ساعت گوشی به ۲۳:۵۹:۵۹.۸۵۰ و ارسال Broadcast رسمی ACTION_TIME_CHANGED
+            clockMs.set(justBeforeMidnightMs)
+            app.sendBroadcast(Intent(Intent.ACTION_TIME_CHANGED))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            // باید delay ۱۴ ساعته قبلی فوراً لغو و روی ~۲۰۰ms زمان‌بندی مجدد شود!
+            val rescheduleDeadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < rescheduleDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (DailyStoreSummaryRepository.midnightScheduleCounter.get() > initialScheduleCount &&
+                    DailyStoreSummaryRepository.lastScheduledMidnightWaitMs.get() < 1000L
+                ) {
+                    break
+                }
+                delay(20L)
+            }
+            assertTrue(
+                "Expected midnight delay to reschedule on ACTION_TIME_CHANGED",
+                DailyStoreSummaryRepository.midnightScheduleCounter.get() > initialScheduleCount
+            )
+            assertTrue(
+                "Expected new midnight wait < 1000ms after clock jump, was ${DailyStoreSummaryRepository.lastScheduledMidnightWaitMs.get()}ms",
+                DailyStoreSummaryRepository.lastScheduledMidnightWaitMs.get() < 1000L
+            )
+
+            // عبور ساعت از نیمه‌شب جدید -> باید بدون انتظار ۱۴ ساعته، بلافاصله Rollover انجام شود
+            clockMs.set(justAfterMidnightMs)
+            val rolloverDeadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < rolloverDeadline) {
+                val lastReady = synchronized(emitted) { emitted.filterIsInstance<DailyStoreSummaryLoadState.Ready>().lastOrNull() }
+                if (lastReady != null && lastReady.salesAmountToman == 0L) break
+                delay(25L)
+            }
+            val afterClockRollover = synchronized(emitted) { emitted.filterIsInstance<DailyStoreSummaryLoadState.Ready>().last() }
+            assertEquals(0L, afterClockRollover.salesAmountToman)
+
+            // ۳. تست تغییر منطقه زمانی (UTC 21:00 = ۱۵ دسامبر -> Asia/Tehran +03:30 = ۰۰:۳۰ روز ۱۶ دسامبر!)
+            val dec15Utc21 = Calendar.getInstance(utcTz).apply {
+                set(2026, Calendar.DECEMBER, 15, 21, 0, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            clockMs.set(dec15Utc21)
+            activeTz.set(utcTz)
+            val countBeforeTzChange = DailyStoreSummaryRepository.midnightScheduleCounter.get()
+            app.sendBroadcast(Intent(Intent.ACTION_TIMEZONE_CHANGED))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val utcDeadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < utcDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                val lastReady = synchronized(emitted) { emitted.filterIsInstance<DailyStoreSummaryLoadState.Ready>().lastOrNull() }
+                if (DailyStoreSummaryRepository.midnightScheduleCounter.get() > countBeforeTzChange &&
+                    lastReady != null && lastReady.salesAmountToman == 23_500_000L
+                ) break
+                delay(20L)
+            }
+            val readyInUtc = synchronized(emitted) { emitted.filterIsInstance<DailyStoreSummaryLoadState.Ready>().last() }
+            assertEquals(23_500_000L, readyInUtc.salesAmountToman)
+
+            // اکنون تغییر منطقه زمانی به Asia/Tehran (در همان لحظه UTC 21:00، در تهران ۰۰:۳۰ بامداد ۱۶ دسامبر است!)
+            val countBeforeTehran = DailyStoreSummaryRepository.midnightScheduleCounter.get()
+            activeTz.set(tehranTz)
+            app.sendBroadcast(Intent(Intent.ACTION_TIMEZONE_CHANGED))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val tehranDeadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < tehranDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                val lastReady = synchronized(emitted) { emitted.filterIsInstance<DailyStoreSummaryLoadState.Ready>().lastOrNull() }
+                if (DailyStoreSummaryRepository.midnightScheduleCounter.get() > countBeforeTehran &&
+                    lastReady != null && lastReady.salesAmountToman == 0L
+                ) break
+                delay(20L)
+            }
+            val readyInTehran = synchronized(emitted) { emitted.filterIsInstance<DailyStoreSummaryLoadState.Ready>().last() }
+            assertEquals(0L, readyInTehran.salesAmountToman)
+            assertTrue(DailyStoreSummaryRepository.midnightScheduleCounter.get() > countBeforeTehran)
+        } finally {
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w1024dp-h640dp-xxhdpi")
+    fun t18_sheetOpenPausesCollectionAndSheetCloseRefreshesImmediately() {
+        val vm = GoldCalculatorViewModel(app)
+        try {
+            waitForViewModelReady(vm)
+            val landscapeConfig = makeConfig(Configuration.ORIENTATION_LANDSCAPE, 1024, 640, 640)
+
+            composeTestRule.setContent {
+                CompositionLocalProvider(LocalConfiguration provides landscapeConfig) {
+                    MyApplicationTheme(darkTheme = false) {
+                        HomeScreen(viewModel = vm)
+                    }
+                }
+            }
+
+            pumpUntil {
+                DailyStoreSummaryRepository.activeCollectorCounter.get() == 1 &&
+                    DailyStoreSummaryRepository.refreshInvocationCounter.get() >= 1
+            }
+            composeTestRule.onNodeWithTag("daily_summary_sales_label", useUnmergedTree = true)
+                .assertTextContains("۰ گرم / ۰ تومان", substring = true)
+
+            // باز کردن Sheet روی صفحه اصلی -> Collector باید فوراً متوقف شود
+            composeTestRule.runOnIdle { vm.setSellerInvoicesSheetOpen(true) }
+            pumpUntil { DailyStoreSummaryRepository.activeCollectorCounter.get() == 0 }
+            val queriesWhileSheetOpenStart = DailyStoreSummaryRepository.sqlQueryExecutionCounter.get()
+
+            // ثبت فاکتور جدید هنگام باز بودن Sheet -> نباید هیچ کوئری برای نوار خلاصه اجرا شود
+            runBlocking {
+                val db = AppDatabase.getInstance(app)
+                val item = makeSellItem("SH-1", "انگشتر داخل شیت", 6.0, 10_000_000L, 6_000_000L, 4_200_000L, 0L, 0L, 70_200_000L)
+                db.salesInvoiceDao().insertInvoice(makeSellInvoice("INV-SH-1", System.currentTimeMillis(), listOf(item)))
+            }
+            Thread.sleep(200L)
+            composeTestRule.waitForIdle()
+            assertEquals(
+                "No summary queries should run while a Sheet is open",
+                queriesWhileSheetOpenStart,
+                DailyStoreSummaryRepository.sqlQueryExecutionCounter.get()
+            )
+
+            // بستن Sheet -> Collector باید مجدداً فعال و نوار بلافاصله با عدد جدید به‌روزرسانی شود
+            composeTestRule.runOnIdle { vm.setSellerInvoicesSheetOpen(false) }
+            pumpUntil {
+                DailyStoreSummaryRepository.activeCollectorCounter.get() == 1 &&
+                    DailyStoreSummaryRepository.sqlQueryExecutionCounter.get() >= queriesWhileSheetOpenStart + 4 &&
+                    runCatching {
+                        composeTestRule.onNodeWithTag("daily_summary_sales_label", useUnmergedTree = true)
+                            .assertTextContains("۷۰٬۲۰۰٬۰۰۰", substring = true)
+                        true
+                    }.getOrDefault(false)
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("daily_summary_sales_label", useUnmergedTree = true)
+                .assertTextContains("۶ گرم / ۷۰٬۲۰۰٬۰۰۰ تومان", substring = true)
+        } finally {
+            clearViewModel(vm)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w1024dp-h640dp-xxhdpi")
+    fun t19_onStopPausesCollectionAndOnStartRefreshesAfterDbChange() {
+        val vm = GoldCalculatorViewModel(app)
+        try {
+            waitForViewModelReady(vm)
+            val landscapeConfig = makeConfig(Configuration.ORIENTATION_LANDSCAPE, 1024, 640, 640)
+            val testOwner = object : LifecycleOwner {
+                val registry = LifecycleRegistry(this)
+                override val lifecycle: Lifecycle get() = registry
+            }
+            composeTestRule.runOnIdle { testOwner.registry.currentState = Lifecycle.State.RESUMED }
+
+            composeTestRule.setContent {
+                CompositionLocalProvider(
+                    LocalConfiguration provides landscapeConfig,
+                    LocalLifecycleOwner provides testOwner
+                ) {
+                    MyApplicationTheme(darkTheme = false) {
+                        HomeScreen(viewModel = vm)
+                    }
+                }
+            }
+
+            pumpUntil {
+                DailyStoreSummaryRepository.activeCollectorCounter.get() == 1 &&
+                    DailyStoreSummaryRepository.refreshInvocationCounter.get() >= 1
+            }
+
+            // ورود به ON_STOP -> Collector متوقف می‌شود
+            composeTestRule.runOnIdle { testOwner.registry.currentState = Lifecycle.State.CREATED }
+            pumpUntil { DailyStoreSummaryRepository.activeCollectorCounter.get() == 0 }
+            val queriesAtStop = DailyStoreSummaryRepository.sqlQueryExecutionCounter.get()
+
+            // تغییر دیتابیس در پس‌زمینه (ON_STOP) -> صفر کوئری
+            runBlocking {
+                val db = AppDatabase.getInstance(app)
+                val now = System.currentTimeMillis()
+                val item = makeSellItem("BG-1", "سرویس پس‌زمینه", 8.0, 10_000_000L, 8_000_000L, 5_600_000L, 0L, 0L, 93_600_000L)
+                db.salesInvoiceDao().insertInvoice(makeSellInvoice("INV-BG-1", now, listOf(item)))
+                db.chequeDao().insertCheque(
+                    ChequeEntity(
+                        type = ChequeEntity.TYPE_RECEIVABLE,
+                        chequeNumber = "CHQ-BG-1",
+                        bankName = "پارسیان",
+                        accountHolder = "مشتری",
+                        amount = 15_000_000L,
+                        issueDateShamsi = "1405/09/01",
+                        dueDateShamsi = "1405/09/25",
+                        dueTimestamp = now + 86_400_000L,
+                        status = ChequeEntity.STATUS_IN_PROGRESS
+                    )
+                )
+            }
+            Thread.sleep(200L)
+            composeTestRule.waitForIdle()
+            assertEquals(queriesAtStop, DailyStoreSummaryRepository.sqlQueryExecutionCounter.get())
+
+            // بازگشت به ON_START -> نوار بلافاصله تازه‌سازی می‌شود
+            composeTestRule.runOnIdle { testOwner.registry.currentState = Lifecycle.State.RESUMED }
+            pumpUntil {
+                DailyStoreSummaryRepository.activeCollectorCounter.get() == 1 &&
+                    DailyStoreSummaryRepository.sqlQueryExecutionCounter.get() >= queriesAtStop + 4 &&
+                    runCatching {
+                        composeTestRule.onNodeWithTag("daily_summary_sales_label", useUnmergedTree = true)
+                            .assertTextContains("۹۳٬۶۰۰٬۰۰۰", substring = true)
+                        true
+                    }.getOrDefault(false)
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("daily_summary_sales_label", useUnmergedTree = true)
+                .assertTextContains("۸ گرم / ۹۳٬۶۰۰٬۰۰۰ تومان", substring = true)
+            composeTestRule.onNodeWithTag("daily_summary_cheques_label", useUnmergedTree = true)
+                .assertTextContains("۱ فقره", substring = true)
+        } finally {
+            clearViewModel(vm)
+        }
     }
 }

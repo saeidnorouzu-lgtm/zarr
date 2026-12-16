@@ -331,61 +331,77 @@ interface SalesInvoiceDao {
     @Query(
         """
         SELECT
-            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN finalPrice ELSE 0 END), 0) AS activeSellRevenue,
-            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN netGoldWeight ELSE 0.0 END), 0.0) AS activeSellNetWeight,
-            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN profitAmount ELSE 0 END), 0) AS activeSellProfit,
-            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN wageAmount ELSE 0 END), 0) AS activeSellWage,
-            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN accessoriesPrice ELSE 0 END), 0) AS activeSellAccessories,
-            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND isVoided = 0 AND returnedItemsJson = '' THEN discountAmount ELSE 0 END), 0) AS activeSellDiscount,
-            COALESCE(SUM(CASE WHEN invoiceType = 'BUY' AND isVoided = 0 THEN finalPrice ELSE 0 END), 0) AS activeBuyAmount,
-            COALESCE(SUM(CASE WHEN invoiceType = 'BUY' AND isVoided = 0 THEN netGoldWeight ELSE 0.0 END), 0.0) AS activeBuyNetWeight,
-            COALESCE(SUM(CASE WHEN invoiceType != 'BUY' AND replacedByInvoiceNumber = '' AND returnedItemsJson != '' THEN 1 ELSE 0 END), 0) AS legacyPartialReturnCount
+            id,
+            invoiceNumber,
+            invoiceType,
+            isVoided,
+            replacedByInvoiceNumber,
+            itemTitle,
+            goldType,
+            carat,
+            grossWeight,
+            netGoldWeight,
+            finalPrice,
+            profitAmount,
+            wageAmount,
+            accessoriesPrice,
+            discountAmount,
+            itemsJson,
+            returnedItemsJson
         FROM sales_invoices
         WHERE timestamp >= :startOfTodayMs AND timestamp < :startOfTomorrowMs
         """
     )
-    suspend fun getDailySummaryInvoiceAggregates(
+    suspend fun getDailySummaryInvoiceRows(
         startOfTodayMs: Long,
         startOfTomorrowMs: Long
-    ): DailyInvoiceSummaryAggregateRow
+    ): List<DailySummaryInvoiceRow>
 
     @Query(
         """
-        SELECT id, isVoided, finalPrice, netGoldWeight, profitAmount, wageAmount, accessoriesPrice, discountAmount, itemsJson, returnedItemsJson
+        SELECT
+            id,
+            invoiceNumber,
+            invoiceType,
+            isVoided,
+            replacedByInvoiceNumber,
+            itemTitle,
+            goldType,
+            carat,
+            grossWeight,
+            netGoldWeight,
+            finalPrice,
+            profitAmount,
+            wageAmount,
+            accessoriesPrice,
+            discountAmount,
+            itemsJson,
+            returnedItemsJson
         FROM sales_invoices
-        WHERE timestamp >= :startOfTodayMs
-          AND timestamp < :startOfTomorrowMs
-          AND invoiceType != 'BUY'
-          AND replacedByInvoiceNumber = ''
-          AND returnedItemsJson != ''
+        WHERE timestamp >= :startOfTodayMs AND timestamp < :startOfTomorrowMs
         """
     )
-    suspend fun getDailyLegacyPartialReturnRows(
+    fun getDailySummaryInvoiceRowsSync(
         startOfTodayMs: Long,
         startOfTomorrowMs: Long
-    ): List<DailyLegacyPartialReturnRow>
+    ): List<DailySummaryInvoiceRow>
 
     @Delete
     suspend fun deleteInvoice(invoice: SalesInvoiceEntity)
 }
 
-data class DailyInvoiceSummaryAggregateRow(
-    val activeSellRevenue: Long = 0L,
-    val activeSellNetWeight: Double = 0.0,
-    val activeSellProfit: Long = 0L,
-    val activeSellWage: Long = 0L,
-    val activeSellAccessories: Long = 0L,
-    val activeSellDiscount: Long = 0L,
-    val activeBuyAmount: Long = 0L,
-    val activeBuyNetWeight: Double = 0.0,
-    val legacyPartialReturnCount: Int = 0
-)
-
-data class DailyLegacyPartialReturnRow(
+data class DailySummaryInvoiceRow(
     val id: Long,
+    val invoiceNumber: String,
+    val invoiceType: String,
     val isVoided: Boolean,
-    val finalPrice: Long,
+    val replacedByInvoiceNumber: String,
+    val itemTitle: String,
+    val goldType: String,
+    val carat: Int,
+    val grossWeight: Double,
     val netGoldWeight: Double,
+    val finalPrice: Long,
     val profitAmount: Long,
     val wageAmount: Long,
     val accessoriesPrice: Long,

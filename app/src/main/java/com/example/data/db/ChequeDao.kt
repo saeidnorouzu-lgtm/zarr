@@ -74,6 +74,21 @@ interface ChequeDao {
         inProgressStatus: String = ChequeEntity.STATUS_IN_PROGRESS
     ): Int
 
+    @Query(
+        """
+        SELECT COUNT(*)
+        FROM cheques
+        WHERE dueTimestamp >= :startOfTodayMs
+          AND dueTimestamp < :endOfNext7DaysExclusiveMs
+          AND status = :inProgressStatus
+        """
+    )
+    fun countUpcomingDueChequesSync(
+        startOfTodayMs: Long,
+        endOfNext7DaysExclusiveMs: Long,
+        inProgressStatus: String = ChequeEntity.STATUS_IN_PROGRESS
+    ): Int
+
     @Query("DELETE FROM cheques")
     suspend fun deleteAllCheques()
 }

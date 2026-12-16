@@ -181,6 +181,29 @@ interface InventoryDao {
         startOfTomorrowMs: Long
     ): Long
 
+    @Query(
+        """
+        SELECT COALESCE(SUM(
+            (CASE WHEN meltingFee > 0 THEN meltingFee ELSE 0 END) +
+            (CASE WHEN burnedExpense > 0 THEN burnedExpense ELSE 0 END)
+        ), 0)
+        FROM inventory
+        WHERE createdAt >= :startOfTodayMs
+          AND createdAt < :startOfTomorrowMs
+          AND (meltingFee > 0 OR burnedExpense > 0)
+          AND goldType != 'شمش'
+          AND title NOT LIKE 'شمش%'
+          AND (goldType IN ('GOLD_MELTED', 'MELTED', 'آبشده', 'طلا آبشده') OR title LIKE '%آبشده%')
+          AND (CASE WHEN parentId > 0 THEN parentId ELSE id END) NOT IN (
+              SELECT abshodehFamilyId FROM melt_batches WHERE abshodehFamilyId > 0
+          )
+        """
+    )
+    fun getManualAbshodehExpensesForDaySync(
+        startOfTodayMs: Long,
+        startOfTomorrowMs: Long
+    ): Long
+
     @Query("DELETE FROM inventory")
     suspend fun deleteAllInventory()
 }
