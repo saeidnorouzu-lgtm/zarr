@@ -1367,4 +1367,403 @@ class ZarNegarExternalBarcodeHardeningTest {
             controller.pause().stop().destroy()
         }
     }
+
+    // =========================================================================
+    // کمک‌کننده مشترک برای رندر TextField مالی واقعی دارای Focus و شبیه‌سازی دقیق dispatchKeyEvent
+    // =========================================================================
+    private fun mountFocusedFinancialField(
+        initialValue: String,
+        manager: ExternalBarcodeManager,
+        onUnconsumedKeyUp: (KeyEvent) -> Unit = {}
+    ): Pair<() -> String, (KeyEvent) -> Boolean> {
+        var fieldValue by mutableStateOf(initialValue)
+        val focusRequester = FocusRequester()
+        composeTestRule.setContent {
+            MyApplicationTheme(darkTheme = false) {
+                OutlinedTextField(
+                    value = fieldValue,
+                    onValueChange = { fieldValue = it },
+                    modifier = Modifier
+                        .focusRequester(focusRequester)
+                        .testTag("focused_financial_field")
+                )
+            }
+        }
+        composeTestRule.runOnIdle { focusRequester.requestFocus() }
+        composeTestRule.waitForIdle()
+
+        val dispatch: (KeyEvent) -> Boolean = { event ->
+            val consumed = manager.onKeyEvent(event)
+            if (!consumed) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    val ch = ExternalBarcodeManager.extractPrintableAsciiChar(event)
+                    if (ch != null) {
+                        fieldValue += ch
+                    }
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    onUnconsumedKeyUp(event)
+                }
+            }
+            consumed
+        }
+        return ({ fieldValue }) to dispatch
+    }
+
+    // =========================================================================
+    // HID-02 تکمیلی — تست ۱: Timeout زمان‌بندی‌شده (Callback واقعی پس از 450ms) + رسیدن اعداد باقی‌مانده و Enter
+    // =========================================================================
+    @Test
+    fun h10_hid02_scheduledTimeoutCallbackBlocksRemainingDigitsAndEnterFromFocusedFinancialField() {
+        val clock = AtomicLong(100_000L)
+        val scheduler = FakeTimeoutScheduler()
+        val received = CopyOnWriteArrayList<ExternalBarcodeScanEvent>()
+        val manager = createArmedManager(clock, scheduler = scheduler, received = received)
+        val leakedKeyUps = mutableListOf<Int>()
+        val (getFieldValue, dispatch) = mountFocusedFinancialField("12.50", manager) { ev ->
+            leakedKeyUps += ev.keyCode
+        }
+
+        try {
+            val valueBefore = getFieldValue()
+            assertEquals("12.50", valueBefore)
+
+            // شروع اسکن با F9 و دریافت چند کاراکتر
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            clock.addAndGet(15L)
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_R, metaState = KeyEvent.META_SHIFT_ON, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_R, metaState = KeyEvent.META_SHIFT_ON, deviceId = scannerA.deviceId)))
+            clock.addAndGet(15L)
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_G, metaState = KeyEvent.META_SHIFT_ON, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_G, metaState = KeyEvent.META_SHIFT_ON, deviceId = scannerA.deviceId)))
+            assertNotNull(scheduler.scheduledAction)
+
+            // اجرای واقعی Callback مربوط به Timeout پس از 450ms
+            clock.addAndGet(ExternalBarcodeManager.INTER_KEY_TIMEOUT_MS + 10L)
+            scheduler.fireNow()
+            assertTrue(manager.isBufferEmpty())
+            assertTrue("Post-timeout guard must stay active for registered scanner", manager.hasPostTimeoutTailGuard())
+            assertEquals(0, received.size)
+
+            // رسیدن اعداد باقی‌مانده همان اسکن و Enter پس از Timeout
+            for (ch in "98765") {
+                clock.addAndGet(10L)
+                val (kc, meta) = charToKeyPair(ch)
+                assertTrue("Remaining char '$ch' after scheduled timeout must be consumed", dispatch(keyDown(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                assertTrue(dispatch(keyUp(kc, metaState = meta, deviceId = scannerA.deviceId)))
+            }
+            clock.addAndGet(10L)
+            assertTrue("Trailing Enter after scheduled timeout must be consumed", dispatch(keyDown(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertTrue("Trailing Enter ACTION_UP must be consumed", dispatch(keyUp(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+
+            composeTestRule.waitForIdle()
+            assertEquals("Financial TextField must not change after scheduled timeout tail", valueBefore, getFieldValue())
+            assertTrue("No scanner KeyUp should leak to UI", leakedKeyUps.isEmpty())
+            assertEquals(0, received.size)
+            assertTrue(manager.isBufferEmpty())
+            assertFalse("Suffix must cleanly clear post-timeout guard", manager.hasPostTimeoutTailGuard())
+        } finally {
+            manager.release()
+        }
+    }
+
+    // =========================================================================
+    // HID-02 تکمیلی — تست ۲: Timeout با تشخیص interGap بدون اجرای Callback زمان‌بندی‌شده
+    // =========================================================================
+    @Test
+    fun h11_hid02_interGapTimeoutWithoutScheduledCallbackBlocksRemainingDigitsAndEnter() {
+        val clock = AtomicLong(110_000L)
+        val scheduler = FakeTimeoutScheduler()
+        val received = CopyOnWriteArrayList<ExternalBarcodeScanEvent>()
+        val manager = createArmedManager(clock, scheduler = scheduler, received = received)
+        val leakedKeyUps = mutableListOf<Int>()
+        val (getFieldValue, dispatch) = mountFocusedFinancialField("12.50", manager) { ev ->
+            leakedKeyUps += ev.keyCode
+        }
+
+        try {
+            val valueBefore = getFieldValue()
+
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            clock.addAndGet(12L)
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_C, metaState = KeyEvent.META_SHIFT_ON, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_C, metaState = KeyEvent.META_SHIFT_ON, deviceId = scannerA.deviceId)))
+
+            // بدون اجرای scheduler.fireNow()! صرفاً فاصله interGap > 450ms هنگام رسیدن کاراکتر بعدی
+            clock.addAndGet(ExternalBarcodeManager.INTER_KEY_TIMEOUT_MS + 35L)
+            for (ch in "43210") {
+                val (kc, meta) = charToKeyPair(ch)
+                assertTrue("Late char '$ch' detected via interGap must be consumed", dispatch(keyDown(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                assertTrue(dispatch(keyUp(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                clock.addAndGet(10L)
+            }
+            assertTrue(manager.isSuppressingTail())
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+
+            composeTestRule.waitForIdle()
+            assertEquals("Financial TextField must stay unchanged on interGap timeout", valueBefore, getFieldValue())
+            assertTrue(leakedKeyUps.isEmpty())
+            assertEquals(0, received.size)
+            assertTrue(manager.isBufferEmpty())
+            assertFalse(manager.hasPostTimeoutTailGuard())
+        } finally {
+            manager.release()
+        }
+    }
+
+    // =========================================================================
+    // HID-02 تکمیلی — تست ۳: رسیدن کاراکترهای دیررس پس از ورود به SUPPRESSING_TAIL و انقضای Timeout آن
+    // =========================================================================
+    @Test
+    fun h12_hid02_lateCharsAfterSuppressingTailTimeoutExpiresNeverLeakToFinancialField() {
+        val clock = AtomicLong(120_000L)
+        val scheduler = FakeTimeoutScheduler()
+        val received = CopyOnWriteArrayList<ExternalBarcodeScanEvent>()
+        val manager = createArmedManager(clock, scheduler = scheduler, received = received)
+        val leakedKeyUps = mutableListOf<Int>()
+        val (getFieldValue, dispatch) = mountFocusedFinancialField("12.50", manager) { ev ->
+            leakedKeyUps += ev.keyCode
+        }
+
+        try {
+            val valueBefore = getFieldValue()
+
+            // ورود به SUPPRESSING_TAIL بر اثر کاراکتر نامعتبر در میانه اسکن
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_1, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_F5, deviceId = scannerA.deviceId))) // نامعتبر -> SUPPRESSING_TAIL
+            assertTrue(manager.isSuppressingTail())
+
+            // انقضای Timeout مربوط به SUPPRESSING_TAIL پس از 450ms
+            clock.addAndGet(ExternalBarcodeManager.INTER_KEY_TIMEOUT_MS + 20L)
+            scheduler.fireNow()
+            assertTrue(manager.isBufferEmpty())
+            assertFalse(manager.isSuppressingTail())
+            assertTrue("Registered scanner post-timeout guard must survive SUPPRESSING_TAIL timeout", manager.hasPostTimeoutTailGuard())
+
+            // رسیدن کاراکترهای بسیار دیررس (700ms پس از انقضای SUPPRESSING_TAIL) از همان بارکدخوان ثبت‌شده
+            clock.addAndGet(700L)
+            for (ch in "99887") {
+                val (kc, meta) = charToKeyPair(ch)
+                assertTrue("Late char '$ch' after SUPPRESSING_TAIL expiry must not leak", dispatch(keyDown(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                assertTrue(dispatch(keyUp(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                clock.addAndGet(15L)
+            }
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+
+            composeTestRule.waitForIdle()
+            assertEquals("Financial TextField must stay completely unchanged", valueBefore, getFieldValue())
+            assertTrue(leakedKeyUps.isEmpty())
+            assertEquals(0, received.size)
+            assertTrue(manager.isBufferEmpty())
+            assertFalse(manager.hasPostTimeoutTailGuard())
+        } finally {
+            manager.release()
+        }
+    }
+
+    // =========================================================================
+    // HID-02 تکمیلی — تست ۴: گذارهای متوالی ON_PAUSE -> ON_STOP، تغییر Context/Prefix/Suffix و عدم نشت KeyUp
+    // =========================================================================
+    @Test
+    fun h13_hid02_onPauseThenOnStopAndSequentialTransitionsPreserveTailSuppressionAndAbsorbKeyUps() {
+        val clock = AtomicLong(130_000L)
+        val scheduler = FakeTimeoutScheduler()
+        val received = CopyOnWriteArrayList<ExternalBarcodeScanEvent>()
+        val manager = createArmedManager(clock, scheduler = scheduler, received = received)
+        val leakedKeyUps = mutableListOf<Int>()
+        val (getFieldValue, dispatch) = mountFocusedFinancialField("12.50", manager) { ev ->
+            leakedKeyUps += ev.keyCode
+        }
+
+        try {
+            val valueBefore = getFieldValue()
+
+            // ۱. شروع اسکن و سپس گذار متوالی ON_PAUSE -> ON_STOP پیش از رسیدن F9 ACTION_UP و بقیه کاراکترها
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            clock.addAndGet(10L)
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_R, metaState = KeyEvent.META_SHIFT_ON, deviceId = scannerA.deviceId)))
+
+            manager.onActivityPaused()
+            assertTrue("ON_PAUSE mid-scan must enter SUPPRESSING_TAIL", manager.isSuppressingTail())
+
+            // فراخوانی بلافاصله ON_STOP نباید SUPPRESSING_TAIL را زودهنگام پاک کند!
+            manager.stop()
+            assertTrue("ON_STOP immediately after ON_PAUSE must preserve SUPPRESSING_TAIL", manager.isSuppressingTail())
+            assertTrue("F9 ACTION_UP after ON_PAUSE->ON_STOP must be absorbed", dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+
+            // گذارهای متوالی اضافی (تغییر Context، تغییر Suffix به TAB، غیرفعال‌سازی) نیز نباید محافظت را حذف کنند
+            manager.updateRoutingContext(
+                ExternalBarcodeRoutingContext(
+                    destination = ExternalScanDestination.NONE,
+                    blockReason = ExternalBarcodeBlockReason.NOT_FOREGROUND,
+                    isSensitiveContext = false
+                )
+            )
+            manager.setSuffix(ExternalBarcodeSuffix.TAB)
+            manager.setPrefix(ExternalBarcodePrefix.F10)
+            manager.setEnabled(false)
+            assertTrue("Sequential transitions must keep SUPPRESSING_TAIL intact", manager.isSuppressingTail())
+
+            // باقی‌مانده اسکن (با پسوند قدیمی ENTER که هنگام شروع اسکن فعال بود!) باید کاملاً مهار شود
+            for (ch in "54321") {
+                clock.addAndGet(10L)
+                val (kc, meta) = charToKeyPair(ch)
+                assertTrue(dispatch(keyDown(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                assertTrue(dispatch(keyUp(kc, metaState = meta, deviceId = scannerA.deviceId)))
+            }
+            clock.addAndGet(10L)
+            assertTrue("Original ENTER suffix must terminate suppressed tail even after suffix changed to TAB", dispatch(keyDown(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertTrue("ENTER ACTION_UP must still be absorbed even while disabled", dispatch(keyUp(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+
+            composeTestRule.waitForIdle()
+            assertEquals("Financial TextField must be untouched across ON_PAUSE->ON_STOP transitions", valueBefore, getFieldValue())
+            assertTrue("No Prefix/Suffix KeyUp may leak across transitions", leakedKeyUps.isEmpty())
+            assertEquals(0, received.size)
+            assertTrue(manager.isBufferEmpty())
+            assertFalse(manager.hasPostTimeoutTailGuard())
+        } finally {
+            manager.release()
+        }
+    }
+
+    // =========================================================================
+    // HID-02 تکمیلی — تست ۵: شروع بدون گیرکردن اسکن معتبر جدید پس از Timeout و حین SUPPRESSING_TAIL
+    // =========================================================================
+    @Test
+    fun h14_hid02_validNewScanStartsCleanlyAfterTimeoutAndDuringSuppressingTail() {
+        val clock = AtomicLong(140_000L)
+        val scheduler = FakeTimeoutScheduler()
+        val received = CopyOnWriteArrayList<ExternalBarcodeScanEvent>()
+        val manager = createArmedManager(clock, scheduler = scheduler, received = received)
+        val (getFieldValue, dispatch) = mountFocusedFinancialField("12.50", manager)
+
+        try {
+            val valueBefore = getFieldValue()
+
+            // الف) Timeout با Callback زمان‌بندی‌شده -> سپس اسکن معتبر جدید با F9 بلافاصله پذیرفته شود
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_1, deviceId = scannerA.deviceId)))
+            clock.addAndGet(ExternalBarcodeManager.INTER_KEY_TIMEOUT_MS + 25L)
+            scheduler.fireNow()
+            assertTrue(manager.hasPostTimeoutTailGuard())
+
+            clock.addAndGet(20L)
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            for (ch in "RG10001") {
+                clock.addAndGet(8L)
+                val (kc, meta) = charToKeyPair(ch)
+                assertTrue(dispatch(keyDown(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                assertTrue(dispatch(keyUp(kc, metaState = meta, deviceId = scannerA.deviceId)))
+            }
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertEquals(1, received.size)
+            assertEquals("RG10001", received[0].barcode)
+
+            // ب) ورود به SUPPRESSING_TAIL (بدون رسیدن Enter و بدون انتظار Timeout) -> اسکن معتبر جدید با F9 در آن گیر نکند!
+            clock.addAndGet(300L)
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_F5, deviceId = scannerA.deviceId))) // نامعتبر -> SUPPRESSING_TAIL
+            assertTrue(manager.isSuppressingTail())
+            clock.addAndGet(30L)
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            for (ch in "CP20002") {
+                clock.addAndGet(8L)
+                val (kc, meta) = charToKeyPair(ch)
+                assertTrue(dispatch(keyDown(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                assertTrue(dispatch(keyUp(kc, metaState = meta, deviceId = scannerA.deviceId)))
+            }
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertEquals(2, received.size)
+            assertEquals("CP20002", received[1].barcode)
+
+            // ج) تشخیص interGap > 450ms روی Prefix جدید بدون اجرای Callback زمان‌بندی‌شده -> اسکن جدید سالم دریافت شود
+            clock.addAndGet(300L)
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_9, deviceId = scannerA.deviceId)))
+            clock.addAndGet(ExternalBarcodeManager.INTER_KEY_TIMEOUT_MS + 40L) // بدون scheduler.fireNow()
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            for (ch in "RG30003") {
+                clock.addAndGet(8L)
+                val (kc, meta) = charToKeyPair(ch)
+                assertTrue(dispatch(keyDown(kc, metaState = meta, deviceId = scannerA.deviceId)))
+                assertTrue(dispatch(keyUp(kc, metaState = meta, deviceId = scannerA.deviceId)))
+            }
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+
+            composeTestRule.waitForIdle()
+            assertEquals(3, received.size)
+            assertEquals("RG30003", received[2].barcode)
+            assertEquals("Financial TextField must remain untouched across all recoveries", valueBefore, getFieldValue())
+            assertTrue(manager.isBufferEmpty())
+            assertFalse(manager.hasPostTimeoutTailGuard())
+        } finally {
+            manager.release()
+        }
+    }
+
+    // =========================================================================
+    // HID-02 تکمیلی — تست ۶: تایپ هم‌زمان با کیبورد عادی و بارکدخوان ثبت‌شده (عدم قفل کیبورد و عدم نشت اسکنر)
+    // =========================================================================
+    @Test
+    fun h15_hid02_concurrentNormalKeyboardTypingAndRegisteredScannerTimeoutNeverLockOrLeak() {
+        val clock = AtomicLong(150_000L)
+        val scheduler = FakeTimeoutScheduler()
+        val received = CopyOnWriteArrayList<ExternalBarcodeScanEvent>()
+        val manager = createArmedManager(clock, scheduler = scheduler, received = received)
+        val (getFieldValue, dispatch) = mountFocusedFinancialField("12.", manager)
+
+        try {
+            // شروع اسکن ناقص از بارکدخوان ثبت‌شده
+            assertTrue(dispatch(keyDown(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(ExternalBarcodePrefix.F9.keyCode, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_R, metaState = KeyEvent.META_SHIFT_ON, deviceId = scannerA.deviceId)))
+
+            // تایپ هم‌زمان کاراکتر '5' از کیبورد عادی حین CAPTURING -> باید آزاد عبور کند
+            assertFalse(dispatch(keyDown(KeyEvent.KEYCODE_5, deviceId = externalKeyboard.deviceId)))
+            assertFalse(dispatch(keyUp(KeyEvent.KEYCODE_5, deviceId = externalKeyboard.deviceId)))
+            assertEquals("12.5", getFieldValue())
+
+            // انقضای Timeout بارکدخوان ثبت‌شده و تایپ هم‌زمان کاراکتر '7' از کیبورد عادی حین postTimeoutTailGuard
+            clock.addAndGet(ExternalBarcodeManager.INTER_KEY_TIMEOUT_MS + 20L)
+            scheduler.fireNow()
+            assertTrue(manager.hasPostTimeoutTailGuard())
+            assertFalse("Normal keyboard must never be locked by post-timeout guard", dispatch(keyDown(KeyEvent.KEYCODE_7, deviceId = externalKeyboard.deviceId)))
+            assertFalse(dispatch(keyUp(KeyEvent.KEYCODE_7, deviceId = externalKeyboard.deviceId)))
+            assertEquals("12.57", getFieldValue())
+
+            // رسیدن باقیمانده دیررس از بارکدخوان ثبت‌شده در میانه تایپ کاربر -> باید مهار شود و به TextField نشت نکند
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_9, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_9, deviceId = scannerA.deviceId)))
+            assertTrue(manager.isSuppressingTail())
+
+            // تایپ کاراکتر '3' از کیبورد عادی دقیقاً در حین SUPPRESSING_TAIL -> باید آزاد عبور کند
+            assertFalse("Normal keyboard must never be locked during SUPPRESSING_TAIL", dispatch(keyDown(KeyEvent.KEYCODE_3, deviceId = externalKeyboard.deviceId)))
+            assertFalse(dispatch(keyUp(KeyEvent.KEYCODE_3, deviceId = externalKeyboard.deviceId)))
+            assertEquals("12.573", getFieldValue())
+
+            // پایان باقیمانده اسکنر ثبت‌شده با Enter -> مهار شود و هیچ تأثیری روی TextField نگذارد
+            assertTrue(dispatch(keyDown(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+            assertTrue(dispatch(keyUp(KeyEvent.KEYCODE_ENTER, deviceId = scannerA.deviceId)))
+
+            composeTestRule.waitForIdle()
+            assertEquals("Only normal keyboard digits (5,7,3) may appear in financial TextField", "12.573", getFieldValue())
+            assertEquals(0, received.size)
+            assertTrue(manager.isBufferEmpty())
+            assertFalse(manager.hasPostTimeoutTailGuard())
+        } finally {
+            manager.release()
+        }
+    }
 }

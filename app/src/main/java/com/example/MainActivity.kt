@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -140,6 +141,10 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    // android.app.Activity.dispatchKeyEvent یک API کاملاً استاندارد و عمومی (API 1+) است؛
+    // اخطار RestrictedApi صرفاً به دلیل ارث‌بری FragmentActivity از androidx.core.app.ComponentActivity
+    // رخ می‌دهد و بنابراین Suppression به‌صورت محدود فقط روی همین متد اعمال شده است.
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (viewModel.dispatchExternalHardwareKeyEvent(event)) {
             return true
