@@ -19,10 +19,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Balance
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Newspaper
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Settings
@@ -41,6 +46,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +59,17 @@ import com.example.ui.theme.EmeraldGlow
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.LocalAppColors
 import com.example.ui.theme.frostedGlassCard
+
+/**
+ * پنجره‌های میانبر مستقیم در منوی عمودی Landscape حالت فروشنده که تب مجزا در NavigationTab ندارند.
+ */
+enum class LandscapeRailActiveOverlay {
+    CHEQUES,
+    GOLD_BALANCE,
+    SALES_REPORT,
+    NEWS,
+    HELP_GUIDE
+}
 
 /**
  * منوی عمودی سمت راست برای حالت افقی (Landscape) در تبلت و گوشی (با اسکرول داخلی).
@@ -78,6 +96,10 @@ fun LandscapeSideNavigationRail(
     onOpenHelpGuide: (() -> Unit)? = null,
     onOpenContactUs: (() -> Unit)? = null,
     onOpenRating: (() -> Unit)? = null,
+    activeOverlay: LandscapeRailActiveOverlay? = null,
+    onOpenCheques: (() -> Unit)? = null,
+    onOpenGoldBalance: (() -> Unit)? = null,
+    onOpenSalesReport: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalAppColors.current
@@ -138,23 +160,26 @@ fun LandscapeSideNavigationRail(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
+                    .testTag("landscape_side_nav_scroll_list")
                     .verticalScroll(scrollState),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 if (isSellerMode) {
+                    // ۱. خانه
                     SideRailNavItem(
                         title = "خانه",
                         icon = Icons.Filled.Home,
-                        selected = selectedTab == NavigationTab.HOME,
+                        selected = activeOverlay == null && selectedTab == NavigationTab.HOME,
                         tag = "side_nav_home",
                         onClick = { onTabSelected(NavigationTab.HOME) }
                     )
 
+                    // ۲. فاکتورها
                     SideRailNavItem(
                         title = "فاکتورها",
                         icon = if (isInvoiceExpired) Icons.Filled.Lock else Icons.Default.ReceiptLong,
-                        selected = if (isInvoiceExpired) false else (selectedTab == NavigationTab.INVOICES),
+                        selected = if (isInvoiceExpired) false else (activeOverlay == null && selectedTab == NavigationTab.INVOICES),
                         isLocked = isInvoiceExpired,
                         tag = "side_nav_invoices",
                         onClick = {
@@ -166,34 +191,97 @@ fun LandscapeSideNavigationRail(
                         }
                     )
 
+                    // ۳. مشتریان
                     SideRailNavItem(
                         title = "مشتریان",
                         icon = Icons.Filled.Person,
-                        selected = selectedTab == NavigationTab.CUSTOMERS,
+                        selected = activeOverlay == null && selectedTab == NavigationTab.CUSTOMERS,
                         tag = "side_nav_customers",
                         onClick = { onTabSelected(NavigationTab.CUSTOMERS) }
                     )
 
+                    // ۴. انبار طلا
                     SideRailNavItem(
                         title = "انبار طلا",
                         icon = Icons.Filled.Inventory2,
-                        selected = selectedTab == NavigationTab.INVENTORY,
+                        selected = activeOverlay == null && selectedTab == NavigationTab.INVENTORY,
                         tag = "side_nav_inventory",
                         onClick = { onTabSelected(NavigationTab.INVENTORY) }
                     )
 
+                    // ۵. چک‌ها
+                    SideRailNavItem(
+                        title = "چک‌ها",
+                        icon = Icons.Filled.Payments,
+                        selected = activeOverlay == LandscapeRailActiveOverlay.CHEQUES,
+                        tag = "side_nav_cheques",
+                        onClick = { onOpenCheques?.invoke() }
+                    )
+
+                    // ۶. ترازنامه
+                    SideRailNavItem(
+                        title = "ترازنامه",
+                        icon = if (isInvoiceExpired) Icons.Filled.Lock else Icons.Filled.Balance,
+                        selected = if (isInvoiceExpired) false else (activeOverlay == LandscapeRailActiveOverlay.GOLD_BALANCE),
+                        isLocked = isInvoiceExpired,
+                        tag = "side_nav_gold_balance",
+                        onClick = {
+                            if (isInvoiceExpired) {
+                                Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
+                            } else {
+                                onOpenGoldBalance?.invoke()
+                            }
+                        }
+                    )
+
+                    // ۷. آمار فروش
+                    SideRailNavItem(
+                        title = "آمار فروش",
+                        icon = if (isInvoiceExpired) Icons.Filled.Lock else Icons.Filled.BarChart,
+                        selected = if (isInvoiceExpired) false else (activeOverlay == LandscapeRailActiveOverlay.SALES_REPORT),
+                        isLocked = isInvoiceExpired,
+                        tag = "side_nav_sales_report",
+                        onClick = {
+                            if (isInvoiceExpired) {
+                                Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
+                            } else {
+                                onOpenSalesReport?.invoke()
+                            }
+                        }
+                    )
+
+                    // ۸. وضعیت بازار
                     SideRailNavItem(
                         title = "وضعیت بازار",
                         icon = Icons.Filled.Timeline,
-                        selected = selectedTab == NavigationTab.MARKET,
+                        selected = activeOverlay == null && selectedTab == NavigationTab.MARKET,
                         tag = "side_nav_market",
                         onClick = { onTabSelected(NavigationTab.MARKET) }
                     )
 
+                    // ۹. اخبار بازار
+                    SideRailNavItem(
+                        title = "اخبار بازار",
+                        icon = Icons.Filled.Newspaper,
+                        selected = activeOverlay == LandscapeRailActiveOverlay.NEWS,
+                        tag = "side_nav_news",
+                        onClick = { onNewsClick?.invoke() }
+                    )
+
+                    // ۱۰. راهنما
+                    SideRailNavItem(
+                        title = "راهنما",
+                        icon = Icons.Filled.MenuBook,
+                        selected = activeOverlay == LandscapeRailActiveOverlay.HELP_GUIDE,
+                        tag = "side_nav_help_guide",
+                        onClick = { onOpenHelpGuide?.invoke() }
+                    )
+
+                    // ۱۱. تنظیمات
                     SideRailNavItem(
                         title = "تنظیمات",
                         icon = Icons.Filled.Settings,
-                        selected = selectedTab == NavigationTab.SETTINGS,
+                        selected = activeOverlay == null && selectedTab == NavigationTab.SETTINGS,
                         tag = "side_nav_settings",
                         onClick = { onTabSelected(NavigationTab.SETTINGS) }
                     )
@@ -256,8 +344,9 @@ private fun SideRailNavItem(
 ) {
     val colors = LocalAppColors.current
     val pillShape = remember { RoundedCornerShape(14.dp) }
+    val isActive = selected && !isLocked
 
-    if (selected && !isLocked) {
+    if (isActive) {
         val pillBgBrush = remember(colors.isGlass, colors.isDark) {
             if (colors.isGlass) {
                 Brush.verticalGradient(
@@ -302,6 +391,7 @@ private fun SideRailNavItem(
                 .fillMaxWidth()
                 .height(50.dp)
                 .testTag(tag)
+                .semantics { this.selected = true }
                 .clip(pillShape)
                 .background(pillBgBrush)
                 .border(
@@ -341,6 +431,7 @@ private fun SideRailNavItem(
                 .fillMaxWidth()
                 .height(48.dp)
                 .testTag(tag)
+                .semantics { this.selected = false }
                 .clip(pillShape)
                 .clickable(onClick = onClick)
                 .padding(horizontal = 4.dp),

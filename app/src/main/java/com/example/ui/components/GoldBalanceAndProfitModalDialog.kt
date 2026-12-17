@@ -1195,10 +1195,12 @@ fun GoldBalanceAndProfitModalDialog(
             decorFitsSystemWindows = false
         )
     ) {
+        ExternalBarcodeDialogWindowHook(enabled = true)
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .testTag("gold_balance_modal_dialog")
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .padding(

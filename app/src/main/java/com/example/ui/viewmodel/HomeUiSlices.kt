@@ -132,6 +132,8 @@ data class HomeSheetFlagsSlice(
     val isCustomersSheetOpen: Boolean = false,
     val isInventorySheetOpen: Boolean = false,
     val isChequeManagementOpen: Boolean = false,
+    val isDirectGoldBalanceDialogOpen: Boolean = false,
+    val isDirectSalesReportDialogOpen: Boolean = false,
     val preSelectedAlertSymbolKey: String? = null,
     val selectedPredictionSymbol: String = "bitcoin",
     val selectedMarketItemForChart: MarketItem? = null
@@ -160,7 +162,9 @@ data class HomeSheetFlagsSlice(
             isSellerInvoicesSheetOpen ||
             isCustomersSheetOpen ||
             isInventorySheetOpen ||
-            isChequeManagementOpen
+            isChequeManagementOpen ||
+            isDirectGoldBalanceDialogOpen ||
+            isDirectSalesReportDialogOpen
 }
 
 @Immutable
@@ -293,6 +297,8 @@ fun CalculatorUiState.toHomeSheetFlagsSlice(): HomeSheetFlagsSlice = HomeSheetFl
     isCustomersSheetOpen = isCustomersSheetOpen,
     isInventorySheetOpen = isInventorySheetOpen,
     isChequeManagementOpen = isChequeManagementOpen,
+    isDirectGoldBalanceDialogOpen = isDirectGoldBalanceDialogOpen,
+    isDirectSalesReportDialogOpen = isDirectSalesReportDialogOpen,
     preSelectedAlertSymbolKey = preSelectedAlertSymbolKey,
     selectedPredictionSymbol = selectedPredictionSymbol,
     selectedMarketItemForChart = selectedMarketItemForChart

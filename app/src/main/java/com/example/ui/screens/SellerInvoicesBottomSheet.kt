@@ -199,14 +199,6 @@ fun SellerInvoicesBottomSheet(
     val context = LocalContext.current
     val tabCounts by viewModel.invoiceTabCountsFlow.collectAsStateWithLifecycle(initialValue = com.example.data.db.InvoiceTabCounts())
     val invoiceDbInvalidationTick by viewModel.salesInvoicesInvalidationFlow.collectAsStateWithLifecycle(initialValue = 0L)
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val live18kMarketPrice = remember(uiState.marketItems, uiState.goldPriceInput, uiState.goldType) {
-        com.example.data.util.CustomerCreditCalculator.resolveToday18kPrice(
-            marketItems = uiState.marketItems,
-            calculatorGoldPriceInput = uiState.goldPriceInput,
-            isCalculatorCoinMode = uiState.goldType == GoldType.COIN
-        )
-    }
     var searchQuery by remember { mutableStateOf("") }
     var showBarcodeScannerModal by remember { mutableStateOf(false) }
     var selectedFilterTab by remember { mutableStateOf(0) } // 0: همه, 1: تسویه نشده, 2: تسویه شده, 3: باطل و مرجوعی
@@ -1291,13 +1283,10 @@ fun SellerInvoicesBottomSheet(
         }
     }
 
-    // Sales Report Modal Dialog (محاسبه روی کل فاکتورهای دیتابیس، نه صرفاً صفحه جاری)
+    // Sales Report Modal Dialog (مسیر مشترک با میانبر مستقیم منوی عمودی Landscape)
     if (showSalesReportDialog) {
-        val reportAllInvoices by viewModel.salesInvoicesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-        val reportAllCredits by viewModel.customerCreditsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-        SalesReportModalDialog(
-            allInvoices = reportAllInvoices,
-            allCustomerCredits = reportAllCredits,
+        SalesReportDialogHost(
+            viewModel = viewModel,
             systemBottomInset = effectiveBottomInset,
             onDismiss = { showSalesReportDialog = false }
         )
@@ -1315,18 +1304,10 @@ fun SellerInvoicesBottomSheet(
         )
     }
 
-    // Gold Balance & Profit Modal Dialog (ترازنامه وزنی طلا و سود و زیان دقیق روی کل رکوردهای دیتابیس)
+    // Gold Balance & Profit Modal Dialog (مسیر مشترک با میانبر مستقیم منوی عمودی Landscape)
     if (showGoldBalanceDialog) {
-        val balanceAllInvoices by viewModel.salesInvoicesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-        val balanceAllMeltBatches by viewModel.meltBatchesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-        val balanceAllInventory by viewModel.inventoryFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-        val balanceAllCredits by viewModel.customerCreditsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-        GoldBalanceAndProfitModalDialog(
-            allInvoices = balanceAllInvoices,
-            allMeltBatches = balanceAllMeltBatches,
-            allInventory = balanceAllInventory,
-            allCustomerCredits = balanceAllCredits,
-            fallback18kMarketPrice = live18kMarketPrice,
+        GoldBalanceDialogHost(
+            viewModel = viewModel,
             systemBottomInset = effectiveBottomInset,
             onDismiss = { showGoldBalanceDialog = false }
         )
@@ -1398,7 +1379,7 @@ fun SellerInvoicesBottomSheet(
 }
 
 @Composable
-private fun SalesReportModalDialog(
+internal fun SalesReportModalDialog(
     allInvoices: List<SalesInvoiceEntity>,
     allCustomerCredits: List<com.example.data.db.CustomerCreditEntity> = emptyList(),
     systemBottomInset: Dp = 0.dp,
@@ -1455,9 +1436,11 @@ private fun SalesReportModalDialog(
             dismissOnClickOutside = true
         )
     ) {
+        com.example.ui.components.ExternalBarcodeDialogWindowHook(enabled = true)
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .testTag("sales_report_modal_dialog")
                 .padding(
                     top = 36.dp,
                     start = 12.dp,

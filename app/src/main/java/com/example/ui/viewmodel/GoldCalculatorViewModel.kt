@@ -186,6 +186,8 @@ data class CalculatorUiState(
     val scannedBarcode: String? = null,
     val outOfStockAlertMessage: String? = null,
     val isChequeManagementOpen: Boolean = false,
+    val isDirectGoldBalanceDialogOpen: Boolean = false,
+    val isDirectSalesReportDialogOpen: Boolean = false,
     val suppressAutoCreditForPartialReturn: Boolean = false,
     val pendingProtectedWalletOpen: Boolean = false,
     val showWelcomeDialog: Boolean = false
@@ -215,7 +217,9 @@ data class CalculatorUiState(
                 isCustomersSheetOpen ||
                 isInventorySheetOpen ||
                 isBarcodeScannerOpen ||
-                isChequeManagementOpen
+                isChequeManagementOpen ||
+                isDirectGoldBalanceDialogOpen ||
+                isDirectSalesReportDialogOpen
 }
 
 class GoldCalculatorViewModel(application: Application) : AndroidViewModel(application) {
@@ -2221,6 +2225,29 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             return
         }
         _uiState.update { it.copy(isSellerInvoicesSheetOpen = open) }
+        syncExternalBarcodeRouting()
+    }
+
+    fun setDirectGoldBalanceDialogOpen(open: Boolean) {
+        if (open && SubscriptionManager.isSubscriptionExpired()) {
+            viewModelScope.launch {
+                _toastEvents.emit(SubscriptionManager.EXPIRED_MESSAGE)
+            }
+            return
+        }
+        _uiState.update { it.copy(isDirectGoldBalanceDialogOpen = open) }
+        syncExternalBarcodeRouting()
+    }
+
+    fun setDirectSalesReportDialogOpen(open: Boolean) {
+        if (open && SubscriptionManager.isSubscriptionExpired()) {
+            viewModelScope.launch {
+                _toastEvents.emit(SubscriptionManager.EXPIRED_MESSAGE)
+            }
+            return
+        }
+        _uiState.update { it.copy(isDirectSalesReportDialogOpen = open) }
+        syncExternalBarcodeRouting()
     }
 
     fun setCustomersSheetOpen(open: Boolean) {
@@ -8559,6 +8586,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun setChequeManagementSheetOpen(open: Boolean) {
         _uiState.update { it.copy(isChequeManagementOpen = open) }
+        syncExternalBarcodeRouting()
     }
 
     fun addCheque(cheque: ChequeEntity) {
@@ -8794,6 +8822,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update {
             it.copy(isNewsSheetOpen = open)
         }
+        syncExternalBarcodeRouting()
     }
 
     fun setEconomicCalendarSheetOpen(open: Boolean) {
@@ -8815,6 +8844,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update {
             it.copy(isHelpGuideOpen = open)
         }
+        syncExternalBarcodeRouting()
     }
 
     fun setContactUsOpen(open: Boolean) {

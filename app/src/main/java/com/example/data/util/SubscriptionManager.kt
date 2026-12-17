@@ -1,5 +1,7 @@
 package com.example.data.util
 
+import androidx.annotation.VisibleForTesting
+
 /**
  * مدیریت وضعیت اشتراک سالانه بخش‌های «صدور فاکتور» و «فاکتورها».
  *
@@ -19,11 +21,14 @@ object SubscriptionManager {
 
     const val EXPIRED_MESSAGE: String = "لطفا برای تمدید سالانه اشتراک اقدام نمایید"
 
+    @VisibleForTesting
+    internal var currentTimeProvider: () -> Long = { System.currentTimeMillis() }
+
     /**
      * بررسی انقضای اشتراک یک‌ساله.
      * اگر زمان فعلی سیستم از تاریخ انقضا فراتر رفته باشد، true برمی‌گرداند.
      */
-    fun isSubscriptionExpired(currentTimeMs: Long = System.currentTimeMillis()): Boolean {
+    fun isSubscriptionExpired(currentTimeMs: Long = currentTimeProvider()): Boolean {
         return currentTimeMs > EXPIRATION_TIMESTAMP_MS
     }
 }

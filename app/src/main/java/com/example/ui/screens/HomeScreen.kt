@@ -166,6 +166,7 @@ import com.example.ui.components.LuxuryGoldAddToInvoiceButton
 import com.example.ui.components.GoldInputField
 import com.example.ui.components.GoldTypeDropdownSelector
 import com.example.ui.components.IngotWeightSpinner
+import com.example.ui.components.LandscapeRailActiveOverlay
 import com.example.ui.components.LandscapeSideNavigationRail
 import com.example.ui.components.LuxuryBottomNavBar
 import com.example.ui.components.BarcodeScannerModal
@@ -291,6 +292,8 @@ fun HomeScreen(
             viewModel.setSellerInvoicesSheetOpen(false)
             viewModel.setCustomersSheetOpen(false)
             viewModel.setIssueInvoiceSheetOpen(false)
+            viewModel.setDirectGoldBalanceDialogOpen(false)
+            viewModel.setDirectSalesReportDialogOpen(false)
         }
     }
 
@@ -443,7 +446,9 @@ fun HomeScreen(
         sheetFlags.isWalletOpen ||
             sheetFlags.isSellerInvoicesSheetOpen ||
             sheetFlags.isCustomersSheetOpen ||
-            sheetFlags.isIssueInvoiceSheetOpen
+            sheetFlags.isIssueInvoiceSheetOpen ||
+            sheetFlags.isDirectGoldBalanceDialogOpen ||
+            sheetFlags.isDirectSalesReportDialogOpen
     )
     val currentBiometricEnabled by rememberUpdatedState(homeChromeState.isWalletBiometricEnabled)
     val currentIsAuthInFlight by rememberUpdatedState(isBiometricPromptInFlight || showWalletUnlockPinDialog)
@@ -601,6 +606,45 @@ fun HomeScreen(
                 }
             }
 
+            val onOpenDirectGoldBalance = remember(viewModel, context, performSecurityCheck) {
+                {
+                    if (SubscriptionManager.isSubscriptionExpired()) {
+                        Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
+                    } else {
+                        performSecurityCheck(
+                            "تأیید هویت ترازنامه و سود و زیان",
+                            "جهت مشاهده ترازنامه طلا و صورت سود و زیان، اثر انگشت یا رمز را تأیید کنید"
+                        ) {
+                            viewModel.setDirectGoldBalanceDialogOpen(true)
+                        }
+                    }
+                }
+            }
+
+            val onOpenDirectSalesReport = remember(viewModel, context, performSecurityCheck) {
+                {
+                    if (SubscriptionManager.isSubscriptionExpired()) {
+                        Toast.makeText(context, SubscriptionManager.EXPIRED_MESSAGE, Toast.LENGTH_LONG).show()
+                    } else {
+                        performSecurityCheck(
+                            "تأیید هویت آمار فروش",
+                            "جهت مشاهده گزارش و آمار فروش، اثر انگشت یا رمز را تأیید کنید"
+                        ) {
+                            viewModel.setDirectSalesReportDialogOpen(true)
+                        }
+                    }
+                }
+            }
+
+            val activeLandscapeOverlay = when {
+                sheetFlags.isDirectGoldBalanceDialogOpen -> LandscapeRailActiveOverlay.GOLD_BALANCE
+                sheetFlags.isDirectSalesReportDialogOpen -> LandscapeRailActiveOverlay.SALES_REPORT
+                sheetFlags.isChequeManagementOpen -> LandscapeRailActiveOverlay.CHEQUES
+                sheetFlags.isNewsSheetOpen -> LandscapeRailActiveOverlay.NEWS
+                sheetFlags.isHelpGuideOpen -> LandscapeRailActiveOverlay.HELP_GUIDE
+                else -> null
+            }
+
             CompositionLocalProvider(LocalAppColors provides mainScreenColors) {
             Scaffold(
                 modifier = modifier
@@ -639,7 +683,11 @@ fun HomeScreen(
                     LandscapeSideNavigationRail(
                         selectedTab = homeChromeState.selectedTab,
                         isSellerMode = homeChromeState.isSellerMode,
+                        activeOverlay = activeLandscapeOverlay,
                         onTabSelected = onTabSelectedLambda,
+                        onOpenCheques = { viewModel.setChequeManagementSheetOpen(true) },
+                        onOpenGoldBalance = onOpenDirectGoldBalance,
+                        onOpenSalesReport = onOpenDirectSalesReport,
                         onNewsClick = { viewModel.setNewsSheetOpen(true) },
                         onEconomicCalendarClick = { viewModel.setEconomicCalendarSheetOpen(true) },
                         onLearningIdeasClick = { viewModel.setLearningIdeasOpen(true) },
@@ -994,6 +1042,22 @@ fun HomeScreen(
                 viewModel = viewModel,
                 systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
                 onDismiss = { viewModel.setChequeManagementSheetOpen(false) }
+            )
+        }
+
+        if (sheetFlags.isDirectGoldBalanceDialogOpen) {
+            GoldBalanceDialogHost(
+                viewModel = viewModel,
+                systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+                onDismiss = { viewModel.setDirectGoldBalanceDialogOpen(false) }
+            )
+        }
+
+        if (sheetFlags.isDirectSalesReportDialogOpen) {
+            SalesReportDialogHost(
+                viewModel = viewModel,
+                systemBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+                onDismiss = { viewModel.setDirectSalesReportDialogOpen(false) }
             )
         }
 
