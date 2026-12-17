@@ -42,6 +42,9 @@ fun ExternalBarcodeDialogWindowHook(
             ?: return@DisposableEffect onDispose {}
         val originalCallback = window.callback
             ?: return@DisposableEffect onDispose {}
+        if (originalCallback is ExternalBarcodeWindowCallbackWrapper && originalCallback.manager === manager) {
+            return@DisposableEffect onDispose {}
+        }
         val wrapped = ExternalBarcodeWindowCallbackWrapper(
             delegate = originalCallback,
             manager = manager
@@ -55,9 +58,23 @@ fun ExternalBarcodeDialogWindowHook(
     }
 }
 
-private class ExternalBarcodeWindowCallbackWrapper(
-    private val delegate: Window.Callback,
-    private val manager: ExternalBarcodeManager
+internal fun isExternalBarcodeWindowHookInstalled(window: Window?): Boolean {
+    return window?.callback is ExternalBarcodeWindowCallbackWrapper
+}
+
+internal fun countExternalBarcodeWindowHookDepth(window: Window?): Int {
+    var depth = 0
+    var current: Window.Callback? = window?.callback
+    while (current is ExternalBarcodeWindowCallbackWrapper) {
+        depth++
+        current = current.delegate
+    }
+    return depth
+}
+
+internal class ExternalBarcodeWindowCallbackWrapper(
+    internal val delegate: Window.Callback,
+    internal val manager: ExternalBarcodeManager
 ) : Window.Callback {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

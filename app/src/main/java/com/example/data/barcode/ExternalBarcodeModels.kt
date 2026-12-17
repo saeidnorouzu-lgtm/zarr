@@ -172,6 +172,7 @@ enum class ExternalScanFailureReason {
     TOO_LONG,
     INVALID_CHARACTERS,
     UNREGISTERED_DEVICE,
+    VIRTUAL_OR_UNKNOWN_DEVICE,
     DEVICE_DISCONNECTED,
     CONTEXT_CHANGED,
     DUPLICATE_HARDWARE_BURST
@@ -186,6 +187,7 @@ data class ExternalScanTestResult(
     val success: Boolean,
     val prefixValid: Boolean,
     val suffixValid: Boolean,
+    val isHardwareDeviceRegistered: Boolean = false,
     val deviceName: String? = null,
     val deviceDescriptor: String? = null,
     val vendorId: Int = 0,

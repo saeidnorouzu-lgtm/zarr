@@ -113,8 +113,10 @@ class ExternalBarcodeManager(
     private var captureDeviceInfo: ExternalScanDeviceInfo? = null
     private var captureTargetDestination: ExternalScanDestination = ExternalScanDestination.NONE
     private var lastConsumedSuffixKeyCode: Int = KeyEvent.KEYCODE_UNKNOWN
+    private var lastConsumedSuffixDeviceId: Int = KeyCharacterMap.VIRTUAL_KEYBOARD
     private var lastConsumedSuffixElapsedMs: Long = 0L
     private var lastConsumedPrefixKeyCode: Int = KeyEvent.KEYCODE_UNKNOWN
+    private var lastConsumedPrefixDeviceId: Int = KeyCharacterMap.VIRTUAL_KEYBOARD
     private var lastConsumedPrefixElapsedMs: Long = 0L
 
     // بافر صرفاً تشخیصی در حالت تست تنظیمات برای راهنمایی کاربر هنگامی که Prefix تنظیم نشده است
@@ -156,6 +158,12 @@ class ExternalBarcodeManager(
 
     fun isBufferEmpty(): Boolean = buffer.isEmpty() && captureState == CaptureState.IDLE
 
+    fun isSuppressingTail(): Boolean = captureState == CaptureState.SUPPRESSING_TAIL
+
+    fun isForegroundActive(): Boolean = isActivityForeground
+
+    fun isInputDeviceListenerActive(): Boolean = isInputListenerRegistered
+
     fun getMetricsSnapshot(): ExternalBarcodeMetricsSnapshot = ExternalBarcodeMetricsSnapshot(
         keyEventsProcessed = keyEventsProcessedCounter.get(),
         totalKeyEventNanos = totalKeyEventNanosCounter.get(),
@@ -177,16 +185,38 @@ class ExternalBarcodeManager(
     override fun start() {
         isActivityForeground = true
         syncInputDeviceListenerRegistration()
+        onStateChanged()
+    }
+
+    fun onActivityResumed() {
+        isActivityForeground = true
+        syncInputDeviceListenerRegistration()
+        onStateChanged()
     }
 
     override fun stop() {
         isActivityForeground = false
         clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
         unregisterInputDeviceListener()
+        onStateChanged()
     }
 
     fun onActivityPaused() {
-        clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+        isActivityForeground = false
+        if (captureState == CaptureState.CAPTURING && captureDeviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+            transitionToSuppressingTail(
+                deviceId = captureDeviceId,
+                deviceInfo = captureDeviceInfo,
+                now = elapsedRealtimeProvider(),
+                reason = ExternalScanFailureReason.CONTEXT_CHANGED,
+                reportToTestUi = false,
+                countContextLeak = true
+            )
+        } else {
+            clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+        }
+        unregisterInputDeviceListener()
+        onStateChanged()
     }
 
     fun release() {
@@ -199,7 +229,18 @@ class ExternalBarcodeManager(
         val updated = _uiStatus.value.config.copy(enabled = enabled)
         persistAndPublishConfig(updated)
         if (!enabled) {
-            clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+            if (captureState == CaptureState.CAPTURING && captureDeviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+                transitionToSuppressingTail(
+                    deviceId = captureDeviceId,
+                    deviceInfo = captureDeviceInfo,
+                    now = elapsedRealtimeProvider(),
+                    reason = ExternalScanFailureReason.CONTEXT_CHANGED,
+                    reportToTestUi = false,
+                    countContextLeak = true
+                )
+            } else {
+                clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+            }
         }
         syncInputDeviceListenerRegistration()
     }
@@ -210,7 +251,18 @@ class ExternalBarcodeManager(
         // تغییر پیشوند نیازمند تأیید مجدد در بخش تست است
         val updated = current.copy(prefix = prefix, isVerified = false)
         persistAndPublishConfig(updated)
-        clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+        if (captureState == CaptureState.CAPTURING && captureDeviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+            transitionToSuppressingTail(
+                deviceId = captureDeviceId,
+                deviceInfo = captureDeviceInfo,
+                now = elapsedRealtimeProvider(),
+                reason = ExternalScanFailureReason.CONTEXT_CHANGED,
+                reportToTestUi = false,
+                countContextLeak = true
+            )
+        } else {
+            clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+        }
     }
 
     fun setSuffix(suffix: ExternalBarcodeSuffix) {
@@ -219,7 +271,18 @@ class ExternalBarcodeManager(
         // تغییر پسوند نیازمند تأیید مجدد در بخش تست است
         val updated = current.copy(suffix = suffix, isVerified = false)
         persistAndPublishConfig(updated)
-        clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+        if (captureState == CaptureState.CAPTURING && captureDeviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+            transitionToSuppressingTail(
+                deviceId = captureDeviceId,
+                deviceInfo = captureDeviceInfo,
+                now = elapsedRealtimeProvider(),
+                reason = ExternalScanFailureReason.CONTEXT_CHANGED,
+                reportToTestUi = false,
+                countContextLeak = true
+            )
+        } else {
+            clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+        }
     }
 
     fun setRequireRegisteredDevice(required: Boolean) {
@@ -254,7 +317,18 @@ class ExternalBarcodeManager(
         testUnprefixedBuffer.setLength(0)
         testUnprefixedDeviceInfo = null
         if (!active && captureTargetDestination == ExternalScanDestination.SETTINGS_TEST) {
-            clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+            if (captureState == CaptureState.CAPTURING && captureDeviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+                transitionToSuppressingTail(
+                    deviceId = captureDeviceId,
+                    deviceInfo = captureDeviceInfo,
+                    now = elapsedRealtimeProvider(),
+                    reason = ExternalScanFailureReason.CONTEXT_CHANGED,
+                    reportToTestUi = false,
+                    countContextLeak = true
+                )
+            } else {
+                clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+            }
         }
         _uiStatus.update {
             it.copy(
@@ -278,13 +352,18 @@ class ExternalBarcodeManager(
     fun updateRoutingContext(newContext: ExternalBarcodeRoutingContext) {
         val previous = routingContext
         routingContext = newContext
-        if (captureState == CaptureState.CAPTURING && previous.destination != newContext.destination) {
-            buffer.setLength(0)
-            captureState = CaptureState.SUPPRESSING_TAIL
-            captureTargetDestination = ExternalScanDestination.NONE
-            contextLeaksPreventedCounter.incrementAndGet()
-            scansRejectedCounter.incrementAndGet()
-            scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
+        if (captureState == CaptureState.CAPTURING &&
+            (previous.destination != newContext.destination ||
+                newContext.blockReason != ExternalBarcodeBlockReason.ALLOWED)
+        ) {
+            transitionToSuppressingTail(
+                deviceId = captureDeviceId,
+                deviceInfo = captureDeviceInfo,
+                now = elapsedRealtimeProvider(),
+                reason = ExternalScanFailureReason.CONTEXT_CHANGED,
+                reportToTestUi = false,
+                countContextLeak = true
+            )
         }
     }
 
@@ -343,16 +422,56 @@ class ExternalBarcodeManager(
         }
     }
 
+    private fun isActiveCaptureDevice(event: KeyEvent): Boolean {
+        return captureState != CaptureState.IDLE && event.deviceId == captureDeviceId
+    }
+
+    private fun transitionToSuppressingTail(
+        deviceId: Int,
+        deviceInfo: ExternalScanDeviceInfo?,
+        now: Long,
+        reason: ExternalScanFailureReason?,
+        reportToTestUi: Boolean,
+        partialContent: String = buffer.toString(),
+        countContextLeak: Boolean = false
+    ) {
+        timeoutScheduler.cancel()
+        buffer.setLength(0)
+        captureState = CaptureState.SUPPRESSING_TAIL
+        if (captureStartElapsedMs == 0L) {
+            captureStartElapsedMs = now
+        }
+        lastKeyElapsedMs = now
+        captureDeviceId = deviceId
+        captureDeviceInfo = deviceInfo
+        captureTargetDestination = ExternalScanDestination.NONE
+        if (countContextLeak) {
+            contextLeaksPreventedCounter.incrementAndGet()
+        }
+        if (reason != null) {
+            scansRejectedCounter.incrementAndGet()
+            if (reportToTestUi) {
+                publishTestFailure(
+                    barcode = partialContent,
+                    prefixValid = true,
+                    suffixValid = false,
+                    deviceInfo = deviceInfo,
+                    reason = reason
+                )
+            }
+        }
+        scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
+    }
+
     private fun processKeyEventInternal(event: KeyEvent): Boolean {
         val config = _uiStatus.value.config
         val testActive = isTestListeningActive
         val keyCode = event.keyCode
         val action = event.action
         val now = elapsedRealtimeProvider()
-
         val currentRouting = routingContext
 
-        // ۱. اگر در صفحه حساس (ورود PIN/رمز/قفل/بکاپ) هستیم:
+        // ۱. سیاست قطعی صفحه حساس (ورود PIN/رمز/قفل/بکاپ):
         //    - هر رویداد از دستگاه بارکدخوان ثبت‌شده (حتی بدون Prefix و حتی اگر قابلیت مستقیم خاموش باشد)
         //      مهار می‌شود تا بارکدخوان HID به فیلد رمز نشت نکند.
         //    - کلیدهای صفحه‌کلید عادی (ثبت‌نشده یا مجازی) بدون کوچک‌ترین مداخله عبور می‌کنند.
@@ -361,15 +480,20 @@ class ExternalBarcodeManager(
                 val devInfo = deviceInfoResolver(event)
                 if (matchesRegisteredDevice(config, devInfo)) {
                     if (captureState == CaptureState.SUPPRESSING_TAIL &&
+                        event.deviceId == captureDeviceId &&
                         action == KeyEvent.ACTION_DOWN &&
                         config.suffix.matches(keyCode)
                     ) {
                         lastConsumedSuffixKeyCode = keyCode
+                        lastConsumedSuffixDeviceId = event.deviceId
                         lastConsumedSuffixElapsedMs = now
                         timeoutScheduler.cancel()
                         buffer.setLength(0)
                         captureState = CaptureState.IDLE
                         captureDeviceId = KeyCharacterMap.VIRTUAL_KEYBOARD
+                        captureDeviceInfo = null
+                        captureStartElapsedMs = 0L
+                        lastKeyElapsedMs = 0L
                     } else if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                         contextLeaksPreventedCounter.incrementAndGet()
                     }
@@ -378,8 +502,7 @@ class ExternalBarcodeManager(
             }
         }
 
-        // ۲. اگر نه قابلیت فعال است، نه تست باز است، نه صفحه حساس با فریم پیشونددار است و نه در میانه فریم هستیم،
-        // با هزینه O(1) بلافاصله به مسیر معمول اندروید برمی‌گردد.
+        // ۲. مسیر سریع O(1): اگر قابلیت خاموش است، تست باز نیست، صفحه حساس نیست و هیچ فریمی باز نیست
         if (!config.enabled && !testActive && !currentRouting.isSensitiveContext && captureState == CaptureState.IDLE) {
             return false
         }
@@ -389,49 +512,115 @@ class ExternalBarcodeManager(
             return false
         }
 
-        // ۳. کلیدهای سیستمی/ناوبری همیشه به سیستم تحویل داده می‌شوند (در میانه اسکن بافر را پاک می‌کنند).
+        // ۳. کلیدهای سیستمی/ناوبری همیشه به سیستم تحویل داده می‌شوند.
+        //    اگر Back/Escape در میانه فریم سخت‌افزاری فشرده شود، بافر پاک شده و باقیمانده همان فریم
+        //    در SUPPRESSING_TAIL مهار می‌شود تا به صفحه قبلی نشت نکند.
         if (isSystemPassThroughKey(keyCode)) {
-            if (captureState != CaptureState.IDLE &&
+            if (captureState == CaptureState.CAPTURING &&
                 (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE)
             ) {
-                clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+                if (captureDeviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+                    transitionToSuppressingTail(
+                        deviceId = captureDeviceId,
+                        deviceInfo = captureDeviceInfo,
+                        now = now,
+                        reason = ExternalScanFailureReason.CONTEXT_CHANGED,
+                        reportToTestUi = false,
+                        countContextLeak = true
+                    )
+                } else {
+                    clearBuffer(ExternalScanFailureReason.CONTEXT_CHANGED, reportToTestUi = false)
+                }
             }
             return false
         }
 
-        // ۳. بررسی Timeout به شکل تنبل (علاوه بر Timeout تک‌شات موقت) برای اطمینان مطلق
-        if (captureState != CaptureState.IDLE && lastKeyElapsedMs > 0L) {
-            val interGap = now - lastKeyElapsedMs
-            val totalElapsed = now - captureStartElapsedMs
-            if (interGap > INTER_KEY_TIMEOUT_MS || totalElapsed > TOTAL_SCAN_TIMEOUT_MS) {
+        // ۳-ب. ایزوله‌سازی کامل دستگاه‌ها (HID-01) و بررسی Timeout پیش از مصرف هرگونه KeyUp/Repeat/Multiple/Modifier:
+        if (captureState != CaptureState.IDLE) {
+            val sameDevice = isActiveCaptureDevice(event)
+            val interGap = if (lastKeyElapsedMs > 0L) now - lastKeyElapsedMs else 0L
+            val totalElapsed = if (captureStartElapsedMs > 0L) now - captureStartElapsedMs else 0L
+
+            if (!sameDevice) {
+                // اگر فریم دستگاه اول قبلاً منقضی شده بود، پاک شود؛ در هر صورت کلید دستگاه دوم هرگز مصرف نمی‌شود
+                // و حتی دریافت Prefix از دستگاه دوم نباید فریم دستگاه اول را بازنویسی کند.
+                if (lastKeyElapsedMs > 0L && (interGap > INTER_KEY_TIMEOUT_MS || totalElapsed > TOTAL_SCAN_TIMEOUT_MS)) {
+                    val wasTest = captureTargetDestination == ExternalScanDestination.SETTINGS_TEST
+                    clearBuffer(ExternalScanFailureReason.TIMEOUT, reportToTestUi = wasTest)
+                } else {
+                    return false
+                }
+            } else if (lastKeyElapsedMs > 0L) {
                 val wasTest = captureTargetDestination == ExternalScanDestination.SETTINGS_TEST
-                clearBuffer(ExternalScanFailureReason.TIMEOUT, reportToTestUi = wasTest)
+                if (totalElapsed > TOTAL_SCAN_TIMEOUT_MS) {
+                    // HID-02: انقضای سقف کل اسکن در میانه ارسال همان دستگاه -> عدم نشت کاراکترهای باقی‌مانده
+                    if (action == KeyEvent.ACTION_DOWN && config.suffix.matches(keyCode)) {
+                        lastConsumedSuffixKeyCode = keyCode
+                        lastConsumedSuffixDeviceId = event.deviceId
+                        lastConsumedSuffixElapsedMs = now
+                        clearBuffer(ExternalScanFailureReason.TIMEOUT, reportToTestUi = wasTest)
+                        return true
+                    }
+                    if (captureState == CaptureState.CAPTURING) {
+                        transitionToSuppressingTail(
+                            deviceId = captureDeviceId,
+                            deviceInfo = captureDeviceInfo,
+                            now = now,
+                            reason = ExternalScanFailureReason.TIMEOUT,
+                            reportToTestUi = wasTest,
+                            countContextLeak = !wasTest
+                        )
+                    } else {
+                        lastKeyElapsedMs = now
+                        scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
+                    }
+                    return true
+                }
+                if (interGap > INTER_KEY_TIMEOUT_MS) {
+                    if (action == KeyEvent.ACTION_DOWN && keyCode == config.prefix.keyCode) {
+                        // اسکن قبلی منقضی شده و اسکن جدیدی با Prefix آغاز شده است
+                        clearBuffer(ExternalScanFailureReason.TIMEOUT, reportToTestUi = wasTest)
+                    } else {
+                        clearBuffer(ExternalScanFailureReason.TIMEOUT, reportToTestUi = wasTest)
+                    }
+                }
             }
         }
 
-        // ۴. مصرف امن ACTION_UP مربوط به Prefix یا Suffix که لحظه‌ای پیش مصرف شده‌اند
+        // ۴. مصرف امن ACTION_UP فقط برای همان deviceId فعال یا همان Prefix/Suffix مصرف‌شده (HID-01)
         if (action == KeyEvent.ACTION_UP) {
-            if (captureState != CaptureState.IDLE) {
+            if (isActiveCaptureDevice(event)) {
                 return true
             }
-            if (keyCode == lastConsumedSuffixKeyCode && (now - lastConsumedSuffixElapsedMs) <= KEY_UP_ABSORB_WINDOW_MS) {
+            if (keyCode == lastConsumedSuffixKeyCode &&
+                event.deviceId == lastConsumedSuffixDeviceId &&
+                (now - lastConsumedSuffixElapsedMs) <= KEY_UP_ABSORB_WINDOW_MS
+            ) {
                 lastConsumedSuffixKeyCode = KeyEvent.KEYCODE_UNKNOWN
+                lastConsumedSuffixDeviceId = KeyCharacterMap.VIRTUAL_KEYBOARD
                 return true
             }
-            if (keyCode == lastConsumedPrefixKeyCode && (now - lastConsumedPrefixElapsedMs) <= KEY_UP_ABSORB_WINDOW_MS) {
+            if (keyCode == lastConsumedPrefixKeyCode &&
+                event.deviceId == lastConsumedPrefixDeviceId &&
+                (now - lastConsumedPrefixElapsedMs) <= KEY_UP_ABSORB_WINDOW_MS
+            ) {
                 lastConsumedPrefixKeyCode = KeyEvent.KEYCODE_UNKNOWN
+                lastConsumedPrefixDeviceId = KeyCharacterMap.VIRTUAL_KEYBOARD
                 return true
             }
             return false
         }
 
-        // ۵. اگر کلید در حالت Repeat باشد (نگه‌داشتن کلید): در میانه اسکن مصرف می‌شود تا کاراکتر تکراری نسازد
+        // ۵. KeyRepeat (repeatCount > 0): فقط برای همان دستگاه فعال در حال اسکن مصرف می‌شود (HID-01)
         if (action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
-            return captureState != CaptureState.IDLE
+            return isActiveCaptureDevice(event)
         }
 
-        // ۶. اگر ACTION_MULTIPLE باشد (فقط در میانه اسکن پردازش شود، نه در حالت IDLE)
+        // ۶. ACTION_MULTIPLE: فقط برای همان دستگاه فعال در میانه فریم پردازش/مصرف می‌شود (HID-01)
         if (action == KeyEvent.ACTION_MULTIPLE) {
+            if (!isActiveCaptureDevice(event)) {
+                return false
+            }
             if (captureState == CaptureState.SUPPRESSING_TAIL) {
                 lastKeyElapsedMs = now
                 scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
@@ -453,26 +642,26 @@ class ExternalBarcodeManager(
         }
 
         if (action != KeyEvent.ACTION_DOWN) {
-            return captureState != CaptureState.IDLE
+            return isActiveCaptureDevice(event)
         }
 
-        // ۷. حالت مهار باقیمانده اسکن (پس از تغییر Context یا خطای طول یا صفحه حساس)
+        // ۷. حالت مهار باقیمانده اسکن (فقط برای همان captureDeviceId)
         if (captureState == CaptureState.SUPPRESSING_TAIL) {
-            // کلیدهای دستگاه دیگر (مثلاً صفحه‌کلید عادی هنگام ورود رمز) هرگز مهار نشوند
-            if (captureDeviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
-                event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
-                event.deviceId != captureDeviceId
-            ) {
+            if (!isActiveCaptureDevice(event)) {
                 return false
             }
             lastKeyElapsedMs = now
             if (config.suffix.matches(keyCode)) {
                 lastConsumedSuffixKeyCode = keyCode
+                lastConsumedSuffixDeviceId = event.deviceId
                 lastConsumedSuffixElapsedMs = now
                 timeoutScheduler.cancel()
                 buffer.setLength(0)
                 captureState = CaptureState.IDLE
+                captureStartElapsedMs = 0L
+                lastKeyElapsedMs = 0L
                 captureDeviceId = KeyCharacterMap.VIRTUAL_KEYBOARD
+                captureDeviceInfo = null
                 return true
             }
             scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
@@ -481,8 +670,19 @@ class ExternalBarcodeManager(
 
         // ۸. تشخیص شروع اسکن معتبر با کلید Prefix پیکربندی‌شده
         if (keyCode == config.prefix.keyCode) {
+            // اگر فریم دیگری از دستگاه اول در حال دریافت است، هرگز آن را بازنویسی نکن
+            if (captureState != CaptureState.IDLE && !isActiveCaptureDevice(event)) {
+                return false
+            }
             val deviceInfo = deviceInfoResolver(event)
+
+            // در مسیر عملیاتی (خارج از محیط تست)، رویداد Virtual Keyboard هرگز نباید فریم اسکنر را آغاز کند
+            if (!testActive && (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD || deviceInfo?.isVirtual == true)) {
+                return false
+            }
+
             lastConsumedPrefixKeyCode = keyCode
+            lastConsumedPrefixDeviceId = event.deviceId
             lastConsumedPrefixElapsedMs = now
 
             // اگر تست تنظیمات فعال است، فریم فقط برای آزمایش و بدون هیچ عملیات مالی دریافت می‌شود
@@ -496,29 +696,23 @@ class ExternalBarcodeManager(
                 return true
             }
 
-            // اگر صفحه حساس است (PIN / قفل / احراز هویت / بکاپ / ...):
-            // فریم پیشونددار را در حالت SUPPRESSING_TAIL می‌بلعیم تا کاراکترهای بارکد وارد فیلد رمز نشوند!
-            val currentRouting = routingContext
+            // اگر صفحه حساس است (PIN / قفل / احراز هویت / بکاپ / ...) یا مقصد مجاز نیست:
             val canProcessDirect = isActivityForeground &&
                 config.isArmed &&
                 currentRouting.destination != ExternalScanDestination.NONE &&
                 currentRouting.blockReason == ExternalBarcodeBlockReason.ALLOWED
 
             if (!canProcessDirect) {
-                // در فیلد ورود دستی داخل BarcodeScannerModal یا وقتی کاربر بارکدخوان را روی فیلد دستی می‌زند:
-                // فقط اگر صفحه حساس است یا قابلیت مسلح است و مقصد مجاز نیست، فریم پیشونددار مهار می‌شود
-                // تا به فیلد رمز/فیلدهای مالی نشت نکند.
                 if (currentRouting.isSensitiveContext || config.isArmed) {
-                    buffer.setLength(0)
-                    captureState = CaptureState.SUPPRESSING_TAIL
-                    captureStartElapsedMs = now
-                    lastKeyElapsedMs = now
-                    captureDeviceId = event.deviceId
-                    captureDeviceInfo = deviceInfo
-                    captureTargetDestination = ExternalScanDestination.NONE
-                    contextLeaksPreventedCounter.incrementAndGet()
-                    scansRejectedCounter.incrementAndGet()
-                    scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
+                    transitionToSuppressingTail(
+                        deviceId = event.deviceId,
+                        deviceInfo = deviceInfo,
+                        now = now,
+                        reason = ExternalScanFailureReason.CONTEXT_CHANGED,
+                        reportToTestUi = false,
+                        partialContent = "",
+                        countContextLeak = true
+                    )
                     return true
                 }
                 return false
@@ -526,16 +720,15 @@ class ExternalBarcodeManager(
 
             // بررسی دستگاه ثبت‌شده (در صورت فعال بودن قفل دستگاه ثبت‌شده)
             if (config.requireRegisteredDevice && config.hasRegisteredDevice && !matchesRegisteredDevice(config, deviceInfo)) {
-                // دستگاه ناشناس: فریم پیشونددار مهار می‌شود و وارد فیلدهای مالی نمی‌شود
-                buffer.setLength(0)
-                captureState = CaptureState.SUPPRESSING_TAIL
-                captureStartElapsedMs = now
-                lastKeyElapsedMs = now
-                captureDeviceId = event.deviceId
-                captureDeviceInfo = deviceInfo
-                captureTargetDestination = ExternalScanDestination.NONE
-                scansRejectedCounter.incrementAndGet()
-                scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
+                transitionToSuppressingTail(
+                    deviceId = event.deviceId,
+                    deviceInfo = deviceInfo,
+                    now = now,
+                    reason = ExternalScanFailureReason.UNREGISTERED_DEVICE,
+                    reportToTestUi = false,
+                    partialContent = "",
+                    countContextLeak = true
+                )
                 return true
             }
 
@@ -548,27 +741,23 @@ class ExternalBarcodeManager(
             return true
         }
 
-        // ۹. اگر در حال دریافت فریم پس از Prefix هستیم:
+        // ۹. اگر در حال دریافت فریم پس از Prefix هستیم (تا اینجا isActiveCaptureDevice(event) قطعی است):
         if (captureState == CaptureState.CAPTURING) {
-            // کلیدهای Modifier مانند Shift/CapsLock در میانه اسکن صرفاً مصرف می‌شوند تا وضعیت متا حفظ شود
+            if (!isActiveCaptureDevice(event)) {
+                return false
+            }
+
+            // کلیدهای Modifier مانند Shift/CapsLock در میانه اسکن صرفاً برای همان دستگاه مصرف می‌شوند
             if (KeyEvent.isModifierKey(keyCode)) {
                 lastKeyElapsedMs = now
                 scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
                 return true
             }
 
-            // بررسی تغییر ناگهانی دستگاه در میانه اسکن (ایزوله کردن کیبورد دوم)
-            if (captureDeviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
-                event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
-                event.deviceId != captureDeviceId
-            ) {
-                // رویداد متعلق به دستگاه دیگری است؛ به مسیر عادی ارسال شود
-                return false
-            }
-
             // پایان اسکن با Suffix معتبر
             if (config.suffix.matches(keyCode)) {
                 lastConsumedSuffixKeyCode = keyCode
+                lastConsumedSuffixDeviceId = event.deviceId
                 lastConsumedSuffixElapsedMs = now
                 completeCaptureSession(now)
                 return true
@@ -578,23 +767,15 @@ class ExternalBarcodeManager(
             val ch = extractPrintableAsciiChar(event)
             if (ch == null) {
                 val wasTest = captureTargetDestination == ExternalScanDestination.SETTINGS_TEST
-                if (wasTest) {
-                    val partial = buffer.toString()
-                    val dev = captureDeviceInfo
-                    clearBuffer(ExternalScanFailureReason.INVALID_CHARACTERS, reportToTestUi = false)
-                    publishTestFailure(
-                        barcode = partial,
-                        prefixValid = true,
-                        suffixValid = false,
-                        deviceInfo = dev,
-                        reason = ExternalScanFailureReason.INVALID_CHARACTERS
-                    )
-                } else {
-                    buffer.setLength(0)
-                    captureState = CaptureState.SUPPRESSING_TAIL
-                    scansRejectedCounter.incrementAndGet()
-                    scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
-                }
+                transitionToSuppressingTail(
+                    deviceId = captureDeviceId,
+                    deviceInfo = captureDeviceInfo,
+                    now = now,
+                    reason = ExternalScanFailureReason.INVALID_CHARACTERS,
+                    reportToTestUi = wasTest,
+                    partialContent = buffer.toString(),
+                    countContextLeak = !wasTest
+                )
                 return true
             }
 
@@ -608,7 +789,8 @@ class ExternalBarcodeManager(
             observeUnprefixedTestInput(event, config, now)
         }
 
-        // تمام کلیدهای صفحه‌کلید عادی (وزن، قیمت، Enter، Backspace، کلیدهای جهت، تایپ سریع و رمز) بدون تغییر عبور می‌کنند
+        // سیاست صریح برای حالت IDLE در صفحات غیرحساس:
+        // هیچ کلید بدون Prefix (حتی از کیبورد عادی یا ورودی دستی در مودال اسکن) مصرف نمی‌شود.
         return false
     }
 
@@ -633,38 +815,29 @@ class ExternalBarcodeManager(
     private fun appendCapturedChar(ch: Char, now: Long): Boolean {
         if (!isValidBarcodeCharacter(ch)) {
             val wasTest = captureTargetDestination == ExternalScanDestination.SETTINGS_TEST
-            val partial = buffer.toString()
-            val dev = captureDeviceInfo
-            clearBuffer(ExternalScanFailureReason.INVALID_CHARACTERS, reportToTestUi = false)
-            if (wasTest) {
-                publishTestFailure(
-                    barcode = partial,
-                    prefixValid = true,
-                    suffixValid = false,
-                    deviceInfo = dev,
-                    reason = ExternalScanFailureReason.INVALID_CHARACTERS
-                )
-            }
+            // HID-02: به جای بازگشت به IDLE و نشت ادامه بارکد به فیلد مالی، وارد SUPPRESSING_TAIL می‌شویم
+            transitionToSuppressingTail(
+                deviceId = captureDeviceId,
+                deviceInfo = captureDeviceInfo,
+                now = now,
+                reason = ExternalScanFailureReason.INVALID_CHARACTERS,
+                reportToTestUi = wasTest,
+                partialContent = buffer.toString(),
+                countContextLeak = !wasTest
+            )
             return false
         }
         if (buffer.length >= MAX_BARCODE_LENGTH) {
             val wasTest = captureTargetDestination == ExternalScanDestination.SETTINGS_TEST
-            val partial = buffer.toString()
-            val dev = captureDeviceInfo
-            buffer.setLength(0)
-            captureState = CaptureState.SUPPRESSING_TAIL
-            lastKeyElapsedMs = now
-            scansRejectedCounter.incrementAndGet()
-            scheduleCaptureTimeout(INTER_KEY_TIMEOUT_MS)
-            if (wasTest) {
-                publishTestFailure(
-                    barcode = partial,
-                    prefixValid = true,
-                    suffixValid = false,
-                    deviceInfo = dev,
-                    reason = ExternalScanFailureReason.TOO_LONG
-                )
-            }
+            transitionToSuppressingTail(
+                deviceId = captureDeviceId,
+                deviceInfo = captureDeviceInfo,
+                now = now,
+                reason = ExternalScanFailureReason.TOO_LONG,
+                reportToTestUi = wasTest,
+                partialContent = buffer.toString(),
+                countContextLeak = !wasTest
+            )
             return false
         }
         buffer.append(ch)
@@ -715,22 +888,45 @@ class ExternalBarcodeManager(
             return
         }
 
-        // محیط آزمایشی تنظیمات: تأیید پیکربندی و ثبت دستگاه بدون هیچ عملیات مالی یا دیتابیسی
+        // محیط آزمایشی تنظیمات: تفکیک آزمون ساختار Prefix/Suffix از ثبت معتبر دستگاه سخت‌افزاری (HID-05)
         if (destination == ExternalScanDestination.SETTINGS_TEST) {
             val currentConfig = _uiStatus.value.config
-            val hasRealDevice = devInfo != null && !devInfo.isVirtual &&
-                (!devInfo.descriptor.isNullOrBlank() || (devInfo.vendorId > 0 && devInfo.productId > 0))
+            val hasValidHardwareIdentity = devInfo != null &&
+                !devInfo.isVirtual &&
+                (!devInfo.descriptor.isNullOrBlank() ||
+                    (devInfo.vendorId > 0 && devInfo.productId > 0 && !devInfo.name.isNullOrBlank()))
+
+            if (!hasValidHardwareIdentity) {
+                scansRejectedCounter.incrementAndGet()
+                publishTestFailure(
+                    barcode = raw,
+                    prefixValid = true,
+                    suffixValid = true,
+                    deviceInfo = devInfo,
+                    reason = ExternalScanFailureReason.VIRTUAL_OR_UNKNOWN_DEVICE
+                )
+                return
+            }
+
+            val isIdentityChanged = currentConfig.hasRegisteredDevice &&
+                !matchesRegisteredDevice(currentConfig, devInfo)
+
             val updatedConfig = currentConfig.copy(
                 isVerified = true,
-                registeredDeviceDescriptor = if (hasRealDevice) devInfo?.descriptor else currentConfig.registeredDeviceDescriptor,
-                registeredDeviceName = if (hasRealDevice) devInfo?.name else currentConfig.registeredDeviceName,
-                registeredVendorId = if (hasRealDevice) (devInfo?.vendorId ?: 0) else currentConfig.registeredVendorId,
-                registeredProductId = if (hasRealDevice) (devInfo?.productId ?: 0) else currentConfig.registeredProductId,
-                requireRegisteredDevice = if (hasRealDevice) true else currentConfig.requireRegisteredDevice
+                registeredDeviceDescriptor = devInfo?.descriptor?.takeIf { it.isNotBlank() },
+                registeredDeviceName = devInfo?.name?.takeIf { it.isNotBlank() },
+                registeredVendorId = devInfo?.vendorId ?: 0,
+                registeredProductId = devInfo?.productId ?: 0,
+                requireRegisteredDevice = true
             )
             persistAndPublishConfig(updatedConfig)
             scansAcceptedCounter.incrementAndGet()
             val deviceLabel = devInfo?.name?.takeIf { it.isNotBlank() } ?: "دستگاه HID شناسایی‌شده"
+            val guidance = if (isIdentityChanged) {
+                "هویت دستگاه ورودی تغییر کرده بود؛ بارکدخوان جدید ($deviceLabel) با پیشوند ${updatedConfig.prefix.shortLabel} و پسوند ${updatedConfig.suffix.shortLabel} مجدداً تأیید و ثبت شد و قفل دستگاه ثبت‌شده فعال است."
+            } else {
+                "دریافت مستقیم با پیشوند ${updatedConfig.prefix.shortLabel} و پسوند ${updatedConfig.suffix.shortLabel} روی دستگاه $deviceLabel تأیید و ثبت شد. قفل دستگاه ثبت‌شده به‌صورت پیش‌فرض فعال است."
+            }
             _uiStatus.update {
                 it.copy(
                     lastTestResult = ExternalScanTestResult(
@@ -738,12 +934,13 @@ class ExternalBarcodeManager(
                         success = true,
                         prefixValid = true,
                         suffixValid = true,
+                        isHardwareDeviceRegistered = true,
                         deviceName = deviceLabel,
                         deviceDescriptor = devInfo?.descriptor,
                         vendorId = devInfo?.vendorId ?: 0,
                         productId = devInfo?.productId ?: 0,
                         failureReason = null,
-                        guidanceMessage = "دریافت مستقیم با پیشوند ${updatedConfig.prefix.shortLabel} و پسوند ${updatedConfig.suffix.shortLabel} با موفقیت تأیید شد. اکنون می‌توانید از اسکن مستقیم استفاده کنید."
+                        guidanceMessage = guidance
                     )
                 )
             }
@@ -857,6 +1054,8 @@ class ExternalBarcodeManager(
                 "کاراکتر نامعتبر در ورودی بارکد مشاهده شد. لطفاً زبان خروجی بارکدخوان را روی English (US) قرار دهید."
             ExternalScanFailureReason.UNREGISTERED_DEVICE ->
                 "ورودی از دستگاهی غیر از بارکدخوان ثبت‌شده ارسال شد."
+            ExternalScanFailureReason.VIRTUAL_OR_UNKNOWN_DEVICE ->
+                "ساختار پیشوند (${config.prefix.shortLabel}) و پسوند (${config.suffix.shortLabel}) معتبر بود، اما دستگاه سخت‌افزاری خارجی معتبری شناسایی نشد (ورودی مجازی یا فاقد شناسه InputDevice). برای ثبت و مسلح کردن اسکن مستقیم، اسکن را با بارکدخوان فیزیکی انجام دهید."
             ExternalScanFailureReason.DEVICE_DISCONNECTED ->
                 "اتصال بارکدخوان در میانه اسکن قطع شد. لطفاً اتصال بلوتوث/USB را بررسی کنید."
             ExternalScanFailureReason.CONTEXT_CHANGED,
@@ -870,6 +1069,7 @@ class ExternalBarcodeManager(
                     success = false,
                     prefixValid = prefixValid,
                     suffixValid = suffixValid,
+                    isHardwareDeviceRegistered = false,
                     deviceName = deviceInfo?.name,
                     deviceDescriptor = deviceInfo?.descriptor,
                     vendorId = deviceInfo?.vendorId ?: 0,
@@ -937,7 +1137,10 @@ class ExternalBarcodeManager(
         private const val KEY_UP_ABSORB_WINDOW_MS = 350L
 
         /**
-         * تطبیق ایمن دستگاه ورودی با دستگاه ثبت‌شده در تنظیمات.
+         * تطبیق سخت‌گیرانه دستگاه ورودی با دستگاه ثبت‌شده (HID-05):
+         * - اگر Descriptor ثبت شده باشد، فقط تطابق دقیق Descriptor پذیرفته می‌شود و VID/PID هرگز جایگزین آن نمی‌گردد.
+         * - تطابق VID+PID+Name فقط به‌عنوان راهکار پشتیبان زمانی استفاده می‌شود که سیستم اندروید Descriptor ارائه نداده باشد.
+         * - HID دارای احراز هویت رمزنگاری‌شده سخت‌افزاری نیست و این تطبیق صرفاً بر پایه InputDevice اندروید است.
          */
         fun matchesRegisteredDevice(
             config: ExternalBarcodeConfig,
@@ -945,15 +1148,15 @@ class ExternalBarcodeManager(
         ): Boolean {
             if (!config.hasRegisteredDevice) return true
             if (device == null || device.isVirtual) return false
-            if (!config.registeredDeviceDescriptor.isNullOrBlank() &&
-                !device.descriptor.isNullOrBlank() &&
-                config.registeredDeviceDescriptor == device.descriptor
-            ) {
-                return true
+            if (!config.registeredDeviceDescriptor.isNullOrBlank()) {
+                return !device.descriptor.isNullOrBlank() &&
+                    config.registeredDeviceDescriptor == device.descriptor
             }
             if (config.registeredVendorId > 0 && config.registeredProductId > 0 &&
+                device.descriptor.isNullOrBlank() &&
                 device.vendorId == config.registeredVendorId &&
-                device.productId == config.registeredProductId
+                device.productId == config.registeredProductId &&
+                (config.registeredDeviceName.isNullOrBlank() || device.name == config.registeredDeviceName)
             ) {
                 return true
             }

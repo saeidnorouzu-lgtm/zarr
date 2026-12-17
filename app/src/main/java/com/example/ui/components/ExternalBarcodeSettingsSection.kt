@@ -606,7 +606,13 @@ fun ExternalBarcodeSettingsSection(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = if (lastTestResult.success) "دریافت موفق (پیکربندی تأیید شد)" else "دریافت ناموفق",
+                                text = when {
+                                    lastTestResult.success && lastTestResult.isHardwareDeviceRegistered ->
+                                        "دریافت موفق (دستگاه سخت‌افزاری ثبت و مسلح شد)"
+                                    lastTestResult.prefixValid && lastTestResult.suffixValid && !lastTestResult.isHardwareDeviceRegistered ->
+                                        "پیشوند/پسوند معتبر، اما دستگاه سخت‌افزاری ثبت نشد"
+                                    else -> "دریافت ناموفق"
+                                },
                                 color = resultBorderColor,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold

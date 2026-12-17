@@ -540,6 +540,9 @@ fun HomeScreen(
             }
 
             val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+            LaunchedEffect(configuration.orientation) {
+                viewModel.onExternalBarcodeOrientationChanged(configuration.orientation)
+            }
             val isLandscape = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
             val isLandscapeTablet = isLandscape && configuration.screenWidthDp >= 600
             val isStrictTabletLandscape = isLandscape && configuration.smallestScreenWidthDp >= 600

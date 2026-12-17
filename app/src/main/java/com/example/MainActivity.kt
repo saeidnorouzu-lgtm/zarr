@@ -153,6 +153,12 @@ class MainActivity : FragmentActivity() {
         viewModel.onExternalBarcodeActivityStarted()
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppForegroundChanged(true)
+        viewModel.onExternalBarcodeActivityResumed()
+    }
+
     override fun onPause() {
         viewModel.onExternalBarcodeActivityPaused()
         super.onPause()

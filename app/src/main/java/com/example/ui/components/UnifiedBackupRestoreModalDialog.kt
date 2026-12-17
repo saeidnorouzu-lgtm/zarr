@@ -485,6 +485,7 @@ fun UnifiedBackupRestoreModalDialog(
             dismissOnClickOutside = !isBusy
         )
     ) {
+        ExternalBarcodeDialogWindowHook(enabled = true)
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.95f)

@@ -388,23 +388,45 @@ class ZarNegarExternalBarcodeBenchmarkTest {
 
     @Test
     fun b02_benchmarkStatePopulationJobsRecompositionAndStartupImpact() {
-        // ۱. اندازه‌گیری تأثیر بر Startup (خاموش در برابر روشن)
+        // ۱. مقایسه منصفانه Startup در شرایط کاملاً یکسان (گرم در برابر گرم، پس از یک Warmup مشترک JVM/Room)
         ExternalBarcodePreferences.saveConfig(app, ExternalBarcodeConfig(enabled = false, isVerified = false))
-        val tOffStart = System.nanoTime()
-        val vmOff = GoldCalculatorViewModel(app)
-        waitForViewModelReady(vmOff)
-        val startupOffMs = (System.nanoTime() - tOffStart) / 1_000_000.0
-        clearViewModel(vmOff)
-
+        val warmupVm = GoldCalculatorViewModel(app)
+        waitForViewModelReady(warmupVm)
+        clearViewModel(warmupVm)
         resetAppDatabaseSingleton()
-        ExternalBarcodePreferences.saveConfig(
-            app,
-            ExternalBarcodeConfig(enabled = true, isVerified = true)
-        )
-        val tOnStart = System.nanoTime()
-        val vmOn = GoldCalculatorViewModel(app)
-        waitForViewModelReady(vmOn)
-        val startupOnMs = (System.nanoTime() - tOnStart) / 1_000_000.0
+
+        val offSamples = mutableListOf<Double>()
+        repeat(3) {
+            ExternalBarcodePreferences.saveConfig(app, ExternalBarcodeConfig(enabled = false, isVerified = false))
+            val tStart = System.nanoTime()
+            val vmOff = GoldCalculatorViewModel(app)
+            waitForViewModelReady(vmOff)
+            offSamples.add((System.nanoTime() - tStart) / 1_000_000.0)
+            clearViewModel(vmOff)
+            resetAppDatabaseSingleton()
+        }
+        val startupOffMs = offSamples.average()
+
+        val onSamples = mutableListOf<Double>()
+        var vmOnRef: GoldCalculatorViewModel? = null
+        repeat(3) { idx ->
+            ExternalBarcodePreferences.saveConfig(
+                app,
+                ExternalBarcodeConfig(enabled = true, isVerified = true)
+            )
+            val tStart = System.nanoTime()
+            val vmCandidate = GoldCalculatorViewModel(app)
+            waitForViewModelReady(vmCandidate)
+            onSamples.add((System.nanoTime() - tStart) / 1_000_000.0)
+            if (idx < 2) {
+                clearViewModel(vmCandidate)
+                resetAppDatabaseSingleton()
+            } else {
+                vmOnRef = vmCandidate
+            }
+        }
+        val startupOnMs = onSamples.average()
+        val vmOn = vmOnRef!!
 
         try {
             val db = AppDatabase.getInstance(app)
