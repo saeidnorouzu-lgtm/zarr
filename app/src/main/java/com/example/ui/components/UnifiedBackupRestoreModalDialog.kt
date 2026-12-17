@@ -140,9 +140,11 @@ fun UnifiedBackupRestoreModalDialog(
         backupEstimate = runCatching { viewModel.estimateCurrentBackup() }.getOrNull()
     }
 
-    // پاکسازی Staging در صورت بستن دیالوگ بدون انجام بازیابی
+    // پاکسازی Staging و مسدودسازی اسکن مستقیم بارکدخوان در زمان بکاپ/بازیابی
     DisposableEffect(Unit) {
+        viewModel.onBackupRestoreVisibilityChanged(true)
         onDispose {
+            viewModel.onBackupRestoreVisibilityChanged(false)
             activeJob?.cancel()
             if (activeOperationKind != "restore") {
                 inspectedBackup?.cleanupStaging()

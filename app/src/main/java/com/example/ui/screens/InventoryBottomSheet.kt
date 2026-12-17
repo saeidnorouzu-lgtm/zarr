@@ -336,6 +336,55 @@ fun InventoryBottomSheet(
         }
     }
 
+    // پشتیبانی امن از اسکن مستقیم بارکدخوان خارجی فقط در نمای اصلی جستجوی انبار (بدون دیالوگ/تغییر موجودی)
+    val isInventoryDirectLookupReady = !showAddItemDialog &&
+        !showManageCategoriesDialog &&
+        !showScannerForLookup &&
+        !showReportDialog &&
+        !showStocktakingDialog &&
+        !showBatchMeltDialog &&
+        itemForCompleteMelting == null &&
+        selectedItemForBarcodeView == null &&
+        itemToDelete == null &&
+        itemToCancelMelting == null &&
+        itemToEdit == null &&
+        fullScreenProductImage == null &&
+        batchToEditPart == null &&
+        blockedEditPartMessage == null &&
+        batchSelectGroup == null &&
+        itemForInvoiceHistory == null &&
+        itemToRestock == null &&
+        itemForKardex == null &&
+        itemToProcessReturn == null
+
+    androidx.compose.runtime.DisposableEffect(viewModel, showScannerForLookup) {
+        if (showScannerForLookup) {
+            viewModel.onCameraScannerVisibilityChanged(true)
+        }
+        onDispose {
+            if (showScannerForLookup) {
+                viewModel.onCameraScannerVisibilityChanged(false)
+            }
+        }
+    }
+
+    androidx.compose.runtime.DisposableEffect(viewModel, isInventoryDirectLookupReady) {
+        if (isInventoryDirectLookupReady) {
+            viewModel.registerInventoryLookupDirectScanContext(ready = true) { scannedBarcode ->
+                val trimmed = scannedBarcode.trim()
+                if (trimmed.isNotBlank()) {
+                    immediateBarcodeQuery = trimmed
+                    viewModel.setInventorySearchQuery(trimmed)
+                }
+            }
+        } else {
+            viewModel.registerInventoryLookupDirectScanContext(ready = false, handler = null)
+        }
+        onDispose {
+            viewModel.registerInventoryLookupDirectScanContext(ready = false, handler = null)
+        }
+    }
+
     // محاسبه منحصراً نمای فعال انبار (تفکیک پارت‌ها یا Master List) روی Dispatchers.Default با لغو نتایج قدیمی (Stale)
     var activeViewSnapshot by remember {
         mutableStateOf(InventoryActiveViewSnapshot(isDetailedPartView = isGroupedByModelView))
@@ -500,6 +549,8 @@ fun InventoryBottomSheet(
                 onDismiss()
             }
         }
+
+        com.example.ui.components.ExternalBarcodeDialogWindowHook(enabled = true)
 
         androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Rtl) {
             Box(

@@ -697,6 +697,37 @@ fun StocktakingAuditDialog(
     }
     val effectiveNavBarInset = maxOf(navBottom, realNavBarBottomDp).let { if (it > 0.dp) it else 48.dp }
 
+    val isStocktakingDirectScanReady = !isContinuousCameraOpen &&
+        !showResetConfirmDialog &&
+        !showBatchMoveDialog
+
+    androidx.compose.runtime.DisposableEffect(viewModel, isContinuousCameraOpen) {
+        if (isContinuousCameraOpen) {
+            viewModel.onCameraScannerVisibilityChanged(true)
+        }
+        onDispose {
+            if (isContinuousCameraOpen) {
+                viewModel.onCameraScannerVisibilityChanged(false)
+            }
+        }
+    }
+
+    val latestProcessScannedBarcode by androidx.compose.runtime.rememberUpdatedState(
+        newValue = { code: String -> processScannedBarcode(code) }
+    )
+    androidx.compose.runtime.DisposableEffect(viewModel, isStocktakingDirectScanReady) {
+        if (isStocktakingDirectScanReady) {
+            viewModel.registerStocktakingDirectScanContext(ready = true) { scannedCode ->
+                latestProcessScannedBarcode(scannedCode)
+            }
+        } else {
+            viewModel.registerStocktakingDirectScanContext(ready = false, handler = null)
+        }
+        onDispose {
+            viewModel.registerStocktakingDirectScanContext(ready = false, handler = null)
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -705,6 +736,7 @@ fun StocktakingAuditDialog(
             dismissOnClickOutside = false
         )
     ) {
+        com.example.ui.components.ExternalBarcodeDialogWindowHook(enabled = true)
         Box(
             modifier = Modifier
                 .fillMaxSize()

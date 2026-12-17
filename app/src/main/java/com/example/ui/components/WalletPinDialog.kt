@@ -228,6 +228,7 @@ fun WalletPinDialog(
             dismissOnClickOutside = true
         )
     ) {
+        ExternalBarcodeDialogWindowHook(enabled = true)
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Box(
                 modifier = Modifier

@@ -491,8 +491,47 @@ fun HomeScreen(
         }
     }
 
+    // هماهنگ‌سازی سبک و بدون Collector اضافی برای مسیریابی بارکدخوان خارجی HID
+    val isHomeSensitiveOverlayActive = showWalletUnlockPinDialog || isProtectedRelockPending || isBiometricPromptInFlight
+    val isHomeBlockingDialogActive = showConfirmAddGoldDialog ||
+        showChangeInvoiceModeConfirmDialog ||
+        isHomeSensitiveOverlayActive
+
+    DisposableEffect(viewModel, isHomeSensitiveOverlayActive) {
+        if (isHomeSensitiveOverlayActive) {
+            viewModel.onSensitiveContextVisibilityChanged(true)
+        }
+        onDispose {
+            if (isHomeSensitiveOverlayActive) {
+                viewModel.onSensitiveContextVisibilityChanged(false)
+            }
+        }
+    }
+
+    LaunchedEffect(
+        viewModel,
+        sheetFlags.isAnySheetOpen,
+        sheetFlags.isInventorySheetOpen,
+        sheetFlags.isChatSheetOpen,
+        sheetFlags.isProfileOpen,
+        sheetFlags.isScannerOpen,
+        homeChromeState.isSellerMode,
+        homeChromeState.invoiceMode,
+        homeChromeState.showWelcomeDialog,
+        homeChromeState.outOfStockAlertMessage != null,
+        homeChromeState.showDuplicateAssetConfirmDialog,
+        isHomeBlockingDialogActive
+    ) {
+        viewModel.updateHomeLocalBarcodeBlocking(isHomeBlockingDialogActive)
+    }
+
     // Wrap entire layout in RTL LayoutDirection for genuine Persian application feel
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+    val existingBarcodeManager = com.example.ui.components.LocalExternalBarcodeManager.current
+    val resolvedBarcodeManager = existingBarcodeManager ?: viewModel.externalBarcodeManager
+    CompositionLocalProvider(
+        LocalLayoutDirection provides LayoutDirection.Rtl,
+        com.example.ui.components.LocalExternalBarcodeManager provides resolvedBarcodeManager
+    ) {
         Box(modifier = Modifier.fillMaxSize()) {
             HomeScreenBackgroundContainer(viewModel = viewModel)
 
@@ -504,6 +543,7 @@ fun HomeScreen(
             val isLandscape = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
             val isLandscapeTablet = isLandscape && configuration.screenWidthDp >= 600
             val isStrictTabletLandscape = isLandscape && configuration.smallestScreenWidthDp >= 600
+            val isTabletPortrait = !isLandscape && configuration.smallestScreenWidthDp >= 600
 
             val onTabSelectedLambda = remember(viewModel, context, performSecurityCheck) {
                 { tab: NavigationTab ->
@@ -752,7 +792,8 @@ fun HomeScreen(
                             viewModel = viewModel,
                             isScrollingState = isMainScrollingState,
                             onRequestChangeInvoiceMode = onRequestChangeInvoiceMode,
-                            onAddGoldToInvoiceClick = onAddGoldToInvoiceClick
+                            onAddGoldToInvoiceClick = onAddGoldToInvoiceClick,
+                            isTabletPortrait = isTabletPortrait
                         )
 
                         Spacer(modifier = Modifier.height(14.dp))
@@ -1050,6 +1091,10 @@ fun HomeScreen(
                 },
                 onRemoveSellerLogo = {
                     viewModel.removeSellerLogo()
+                },
+                externalBarcodeManager = viewModel.externalBarcodeManager,
+                onSensitivePinDialogVisibilityChanged = { isOpen ->
+                    viewModel.onSensitiveContextVisibilityChanged(isOpen)
                 },
                 onDismiss = { viewModel.setSettingsSheetOpen(false) }
             )
@@ -1590,12 +1635,13 @@ private fun HomeScreenBackgroundContainer(viewModel: GoldCalculatorViewModel) {
 }
 
 @Composable
-private fun CalculationInputCardSection(
+internal fun CalculationInputCardSection(
     viewModel: GoldCalculatorViewModel,
     isScrollingState: State<Boolean>? = null,
     onRequestChangeInvoiceMode: (com.example.ui.viewmodel.InvoiceMode) -> Unit = {},
     onAddGoldToInvoiceClick: () -> Unit = {},
     isLandscapeTablet: Boolean = false,
+    isTabletPortrait: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.calcInputUiState.collectAsStateWithLifecycle()
@@ -1659,12 +1705,22 @@ private fun CalculationInputCardSection(
                     )
                 }
 
-                Text(
-                    text = "محاسبه بر اساس نرخ روز",
-                    color = if (colors.isGlass) (if (colors.isDark) Color(0xFFA0B3C6) else Color(0xFF334155)) else colors.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (uiState.isSellerMode && uiState.invoiceMode == com.example.ui.viewmodel.InvoiceMode.SELL) {
+                        HomeExternalBarcodeReadyBadge(
+                            manager = viewModel.externalBarcodeManager
+                        )
+                    }
+                    Text(
+                        text = "محاسبه بر اساس نرخ روز",
+                        color = if (colors.isGlass) (if (colors.isDark) Color(0xFFA0B3C6) else Color(0xFF334155)) else colors.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
 
             // انتخاب حالت خرید طلا یا فروش طلا (فقط در حالت فروشگاه نمایش داده شود)
@@ -2096,97 +2152,36 @@ private fun CalculationInputCardSection(
                 Toast.makeText(context, "برای تغییر باید از انبار طلا اقدام کنید", Toast.LENGTH_SHORT).show()
             }
 
-            // لیست فیلدهای فعال جهت چیدمان داینامیک ۲ تایی در هر سطر
-            val inputItems = mutableListOf<@Composable (Modifier) -> Unit>()
+            // لیست فیلدهای فعال با شناسه منطقی ثابت جهت چیدمان تطبیقی (۲ تایی گوشی، Adaptive در تبلت Portrait و ۴ تایی تبلت Landscape)
+            val inputItems = mutableListOf<com.example.ui.components.CalcInputFieldItem>()
 
             if (isIngot || isParsian) {
-                inputItems.add { mod ->
-                    if (isIngot) {
-                        IngotWeightSpinner(
-                            selectedWeightInput = uiState.ingotUnitWeightInput,
-                            onWeightSelected = { viewModel.onIngotUnitWeightSelected(it) },
-                            readOnly = hasInventoryMatch,
-                            onReadOnlyClick = inventoryLockToast,
-                            hideLabelBackground = true,
-                            modifier = mod
-                        )
-                    } else {
-                        com.example.ui.components.ParsianWeightSpinner(
-                            selectedWeightInput = uiState.parsianUnitWeightInput,
-                            onWeightSelected = { viewModel.onParsianUnitWeightSelected(it) },
-                            readOnly = hasInventoryMatch,
-                            onReadOnlyClick = inventoryLockToast,
-                            hideLabelBackground = true,
-                            modifier = mod
-                        )
+                inputItems.add(
+                    com.example.ui.components.CalcInputFieldItem("unit_weight") { mod ->
+                        if (isIngot) {
+                            IngotWeightSpinner(
+                                selectedWeightInput = uiState.ingotUnitWeightInput,
+                                onWeightSelected = { viewModel.onIngotUnitWeightSelected(it) },
+                                readOnly = hasInventoryMatch,
+                                onReadOnlyClick = inventoryLockToast,
+                                hideLabelBackground = true,
+                                modifier = mod
+                            )
+                        } else {
+                            com.example.ui.components.ParsianWeightSpinner(
+                                selectedWeightInput = uiState.parsianUnitWeightInput,
+                                onWeightSelected = { viewModel.onParsianUnitWeightSelected(it) },
+                                readOnly = hasInventoryMatch,
+                                onReadOnlyClick = inventoryLockToast,
+                                hideLabelBackground = true,
+                                modifier = mod
+                            )
+                        }
                     }
-                }
+                )
 
-                inputItems.add { mod ->
-                    com.example.ui.components.GoldQuantityInputField(
-                        label = if (isPackagedSerialScannedLocked) "تعداد (قفل روی ۱)" else "تعداد",
-                        value = if (isPackagedSerialScannedLocked) "1" else uiState.quantityInput,
-                        onValueChange = { viewModel.onQuantityInputChanged(it) },
-                        onIncrement = { viewModel.incrementQuantity() },
-                        onDecrement = { viewModel.decrementQuantity() },
-                        trailingIcon = if (isPackagedSerialScannedLocked) Icons.Default.Lock else Icons.Default.FormatListNumbered,
-                        iconTint = if (isPackagedSerialScannedLocked) GoldPrimary else GoldLight,
-                        readOnly = isPackagedSerialScannedLocked,
-                        onReadOnlyClick = { packagedSerialLockToast() },
-                        onDone = { viewModel.calculateNow() },
-                        hideLabelBackground = true,
-                        modifier = mod
-                    )
-                }
-
-                inputItems.add { mod ->
-                    GoldInputField(
-                        label = "وزن گرم طلا (کل)",
-                        value = uiState.weightInput,
-                        onValueChange = { viewModel.onWeightChanged(it) },
-                        trailingIcon = weightIcon,
-                        iconTint = CyanAccent,
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
-                        visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
-                        readOnly = true,
-                        onReadOnlyClick = {
-                            if (hasInventoryMatch) {
-                                inventoryLockToast()
-                            } else {
-                                Toast.makeText(
-                                    context,
-                                    if (isIngot) "وزن کل بر اساس وزن شمش و تعداد محاسبه می‌شود" else "وزن کل بر اساس وزن سکه پارسیان و تعداد محاسبه می‌شود",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        },
-                        onDone = { viewModel.calculateNow() },
-                        hideLabelBackground = true,
-                        modifier = mod
-                    )
-                }
-            } else {
-                if (!isStandardCoin) {
-                    inputItems.add { mod ->
-                        GoldInputField(
-                            label = weightLabel,
-                            value = uiState.weightInput,
-                            onValueChange = { viewModel.onWeightChanged(it) },
-                            trailingIcon = weightIcon,
-                            iconTint = CyanAccent,
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
-                            visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
-                            readOnly = isMelted && hasInventoryMatch,
-                            onReadOnlyClick = inventoryLockToast,
-                            onDone = { viewModel.calculateNow() },
-                            hideLabelBackground = true,
-                            modifier = mod
-                        )
-                    }
-                }
-
-                if (!isMelted) {
-                    inputItems.add { mod ->
+                inputItems.add(
+                    com.example.ui.components.CalcInputFieldItem("quantity") { mod ->
                         com.example.ui.components.GoldQuantityInputField(
                             label = if (isPackagedSerialScannedLocked) "تعداد (قفل روی ۱)" else "تعداد",
                             value = if (isPackagedSerialScannedLocked) "1" else uiState.quantityInput,
@@ -2195,59 +2190,117 @@ private fun CalculationInputCardSection(
                             onDecrement = { viewModel.decrementQuantity() },
                             trailingIcon = if (isPackagedSerialScannedLocked) Icons.Default.Lock else Icons.Default.FormatListNumbered,
                             iconTint = if (isPackagedSerialScannedLocked) GoldPrimary else GoldLight,
-                            readOnly = isPackagedSerialScannedLocked || (isMelted && hasInventoryMatch),
+                            readOnly = isPackagedSerialScannedLocked,
+                            onReadOnlyClick = { packagedSerialLockToast() },
+                            onDone = { viewModel.calculateNow() },
+                            hideLabelBackground = true,
+                            modifier = mod
+                        )
+                    }
+                )
+
+                inputItems.add(
+                    com.example.ui.components.CalcInputFieldItem("total_weight") { mod ->
+                        GoldInputField(
+                            label = "وزن گرم طلا (کل)",
+                            value = uiState.weightInput,
+                            onValueChange = { viewModel.onWeightChanged(it) },
+                            trailingIcon = weightIcon,
+                            iconTint = CyanAccent,
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
+                            visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
+                            readOnly = true,
                             onReadOnlyClick = {
-                                if (isPackagedSerialScannedLocked) packagedSerialLockToast()
-                                else inventoryLockToast()
+                                if (hasInventoryMatch) {
+                                    inventoryLockToast()
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        if (isIngot) "وزن کل بر اساس وزن شمش و تعداد محاسبه می‌شود" else "وزن کل بر اساس وزن سکه پارسیان و تعداد محاسبه می‌شود",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             },
                             onDone = { viewModel.calculateNow() },
                             hideLabelBackground = true,
                             modifier = mod
                         )
                     }
+                )
+            } else {
+                if (!isStandardCoin) {
+                    inputItems.add(
+                        com.example.ui.components.CalcInputFieldItem("weight") { mod ->
+                            GoldInputField(
+                                label = weightLabel,
+                                value = uiState.weightInput,
+                                onValueChange = { viewModel.onWeightChanged(it) },
+                                trailingIcon = weightIcon,
+                                iconTint = CyanAccent,
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
+                                visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
+                                readOnly = isMelted && hasInventoryMatch,
+                                onReadOnlyClick = inventoryLockToast,
+                                onDone = { viewModel.calculateNow() },
+                                hideLabelBackground = true,
+                                modifier = mod
+                            )
+                        }
+                    )
+                }
+
+                if (!isMelted) {
+                    inputItems.add(
+                        com.example.ui.components.CalcInputFieldItem("quantity") { mod ->
+                            com.example.ui.components.GoldQuantityInputField(
+                                label = if (isPackagedSerialScannedLocked) "تعداد (قفل روی ۱)" else "تعداد",
+                                value = if (isPackagedSerialScannedLocked) "1" else uiState.quantityInput,
+                                onValueChange = { viewModel.onQuantityInputChanged(it) },
+                                onIncrement = { viewModel.incrementQuantity() },
+                                onDecrement = { viewModel.decrementQuantity() },
+                                trailingIcon = if (isPackagedSerialScannedLocked) Icons.Default.Lock else Icons.Default.FormatListNumbered,
+                                iconTint = if (isPackagedSerialScannedLocked) GoldPrimary else GoldLight,
+                                readOnly = isPackagedSerialScannedLocked || (isMelted && hasInventoryMatch),
+                                onReadOnlyClick = {
+                                    if (isPackagedSerialScannedLocked) packagedSerialLockToast()
+                                    else inventoryLockToast()
+                                },
+                                onDone = { viewModel.calculateNow() },
+                                hideLabelBackground = true,
+                                modifier = mod
+                            )
+                        }
+                    )
                 }
             }
 
             if (showWage) {
-                inputItems.add { mod ->
-                    GoldInputField(
-                        label = "اجرت ساخت",
-                        value = uiState.wagePercentInput,
-                        onValueChange = { viewModel.onWagePercentChanged(it) },
-                        trailingIcon = Icons.Default.Percent,
-                        iconTint = Color(0xFFA78BFA),
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
-                        visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
-                        onDone = { viewModel.calculateNow() },
-                        hideLabelBackground = true,
-                        modifier = mod
-                    )
-                }
-            }
-
-            inputItems.add { mod ->
-                GoldInputField(
-                    label = "سود فروشگاه (%)",
-                    value = uiState.profitPercentInput,
-                    onValueChange = { viewModel.onProfitPercentChanged(it) },
-                    trailingIcon = Icons.Default.TrendingUp,
-                    iconTint = EmeraldGlow,
-                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
-                    visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
-                    onDone = { viewModel.calculateNow() },
-                    hideLabelBackground = true,
-                    modifier = mod
+                inputItems.add(
+                    com.example.ui.components.CalcInputFieldItem("wage") { mod ->
+                        GoldInputField(
+                            label = "اجرت ساخت",
+                            value = uiState.wagePercentInput,
+                            onValueChange = { viewModel.onWagePercentChanged(it) },
+                            trailingIcon = Icons.Default.Percent,
+                            iconTint = Color(0xFFA78BFA),
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
+                            visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
+                            onDone = { viewModel.calculateNow() },
+                            hideLabelBackground = true,
+                            modifier = mod
+                        )
+                    }
                 )
             }
 
-            if (showTax) {
-                inputItems.add { mod ->
+            inputItems.add(
+                com.example.ui.components.CalcInputFieldItem("profit") { mod ->
                     GoldInputField(
-                        label = "ارزش افزوده (%)",
-                        value = uiState.taxPercentInput,
-                        onValueChange = { viewModel.onTaxPercentChanged(it) },
-                        trailingIcon = Icons.Default.Receipt,
-                        iconTint = CyanAccent,
+                        label = "سود فروشگاه (%)",
+                        value = uiState.profitPercentInput,
+                        onValueChange = { viewModel.onProfitPercentChanged(it) },
+                        trailingIcon = Icons.Default.TrendingUp,
+                        iconTint = EmeraldGlow,
                         keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
                         visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
                         onDone = { viewModel.calculateNow() },
@@ -2255,126 +2308,133 @@ private fun CalculationInputCardSection(
                         modifier = mod
                     )
                 }
+            )
+
+            if (showTax) {
+                inputItems.add(
+                    com.example.ui.components.CalcInputFieldItem("tax") { mod ->
+                        GoldInputField(
+                            label = "ارزش افزوده (%)",
+                            value = uiState.taxPercentInput,
+                            onValueChange = { viewModel.onTaxPercentChanged(it) },
+                            trailingIcon = Icons.Default.Receipt,
+                            iconTint = CyanAccent,
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
+                            visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
+                            onDone = { viewModel.calculateNow() },
+                            hideLabelBackground = true,
+                            modifier = mod
+                        )
+                    }
+                )
             }
 
             if (showStoneDeduction) {
-                inputItems.add { mod ->
-                    GoldInputField(
-                        label = "کسر سنگ (گرم)",
-                        value = uiState.stoneDeductionInput,
-                        onValueChange = { viewModel.onStoneDeductionChanged(it) },
-                        trailingIcon = Icons.Default.Scale,
-                        iconTint = Color(0xFFEF4444),
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
-                        visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
-                        onDone = { viewModel.calculateNow() },
-                        hideLabelBackground = true,
-                        modifier = mod
-                    )
-                }
+                inputItems.add(
+                    com.example.ui.components.CalcInputFieldItem("stone_deduction") { mod ->
+                        GoldInputField(
+                            label = "کسر سنگ (گرم)",
+                            value = uiState.stoneDeductionInput,
+                            onValueChange = { viewModel.onStoneDeductionChanged(it) },
+                            trailingIcon = Icons.Default.Scale,
+                            iconTint = Color(0xFFEF4444),
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
+                            visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
+                            onDone = { viewModel.calculateNow() },
+                            hideLabelBackground = true,
+                            modifier = mod
+                        )
+                    }
+                )
             }
 
             if (showAccessories) {
-                inputItems.add { mod ->
-                    GoldInputField(
-                        label = "متعلقات (تومان)",
-                        value = uiState.accessoriesPriceInput,
-                        onValueChange = { viewModel.onAccessoriesPriceChanged(it) },
-                        trailingIcon = Icons.Default.MonetizationOn,
-                        iconTint = CyanAccent,
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
-                        visualTransformation = com.example.ui.components.ThousandsSeparatorVisualTransformation(),
-                        onDone = { viewModel.calculateNow() },
-                        hideLabelBackground = true,
-                        modifier = mod
-                    )
-                }
+                inputItems.add(
+                    com.example.ui.components.CalcInputFieldItem("accessories") { mod ->
+                        GoldInputField(
+                            label = "متعلقات (تومان)",
+                            value = uiState.accessoriesPriceInput,
+                            onValueChange = { viewModel.onAccessoriesPriceChanged(it) },
+                            trailingIcon = Icons.Default.MonetizationOn,
+                            iconTint = CyanAccent,
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
+                            visualTransformation = com.example.ui.components.ThousandsSeparatorVisualTransformation(),
+                            onDone = { viewModel.calculateNow() },
+                            hideLabelBackground = true,
+                            modifier = mod
+                        )
+                    }
+                )
             }
 
             if (uiState.invoiceMode != com.example.ui.viewmodel.InvoiceMode.BUY) {
-                inputItems.add { mod ->
-                    GoldInputField(
-                        label = "تخفیف مشتری",
-                        value = uiState.discountAmountInput,
-                        onValueChange = { viewModel.onDiscountAmountChanged(it) },
-                        trailingIcon = Icons.Default.Percent,
-                        iconTint = Color(0xFFF59E0B),
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
-                        visualTransformation = com.example.ui.components.ThousandsSeparatorVisualTransformation(),
-                        basePriceForDiscount = basePriceForDiscount,
-                        onApplyDiscountPreset = {
-                            viewModel.onDiscountAmountChanged(it)
-                            viewModel.calculateNow()
-                        },
-                        onDone = { viewModel.calculateNow() },
-                        hideLabelBackground = true,
-                        modifier = mod
-                    )
-                }
+                inputItems.add(
+                    com.example.ui.components.CalcInputFieldItem("discount") { mod ->
+                        GoldInputField(
+                            label = "تخفیف مشتری",
+                            value = uiState.discountAmountInput,
+                            onValueChange = { viewModel.onDiscountAmountChanged(it) },
+                            trailingIcon = Icons.Default.Percent,
+                            iconTint = Color(0xFFF59E0B),
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
+                            visualTransformation = com.example.ui.components.ThousandsSeparatorVisualTransformation(),
+                            basePriceForDiscount = basePriceForDiscount,
+                            onApplyDiscountPreset = {
+                                viewModel.onDiscountAmountChanged(it)
+                                viewModel.calculateNow()
+                            },
+                            onDone = { viewModel.calculateNow() },
+                            hideLabelBackground = true,
+                            modifier = mod
+                        )
+                    }
+                )
             }
 
-            // رندر سطرهای داینامیک ۲ تایی یا ۴ تایی در تبلت لنداسکیپ
-            val chunkSize = if (isLandscapeTablet) 4 else 2
-            val chunkSpacing = if (isLandscapeTablet) 8.dp else 10.dp
-
-            inputItems.chunked(chunkSize).forEachIndexed { rowIndex, rowFields ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(chunkSpacing)
-                ) {
-                    if (!isLandscapeTablet) {
-                        if (rowFields.size == 2) {
-                            rowFields[0](Modifier.weight(1f))
-                            rowFields[1](Modifier.weight(1f))
-                        } else {
-                            rowFields[0](Modifier.fillMaxWidth())
-                        }
-                    } else {
-                        rowFields.forEach { fieldComposable ->
-                            fieldComposable(Modifier.weight(1f))
-                        }
-                        if (rowFields.size < chunkSize) {
-                            repeat(chunkSize - rowFields.size) {
-                                Spacer(modifier = Modifier.weight(1f))
+            // رندر سطرهای فیلدها: ۲ تایی گوشی، Adaptive در تبلت Portrait و ۴ تایی در تبلت Landscape
+            com.example.ui.components.CalcInputAdaptiveGrid(
+                items = inputItems,
+                isTabletPortrait = isTabletPortrait,
+                isLandscapeTablet = isLandscapeTablet,
+                afterFirstRowContent = if (stockWarningText != null) {
+                    {
+                        // پیام هشدار کسری و مغایرت موجودی انبار زیر سطر اول (جایی که وزن یا تعداد هست)
+                        Card(
+                            shape = RoundedCornerShape(10.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = Color(0xFFEF4444).copy(alpha = 0.12f)
+                            ),
+                            border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp)
+                                .testTag("calc_input_stock_warning")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WarningAmber,
+                                    contentDescription = null,
+                                    tint = Color(0xFFEF4444),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = stockWarningText,
+                                    color = Color(0xFFEF4444),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    lineHeight = 17.sp
+                                )
                             }
                         }
                     }
+                } else {
+                    null
                 }
-
-                // پیام هشدار کسری و مغایرت موجودی انبار زیر سطر اول (جایی که وزن یا تعداد هست)
-                if (rowIndex == 0 && stockWarningText != null) {
-                    Card(
-                        shape = RoundedCornerShape(10.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = Color(0xFFEF4444).copy(alpha = 0.12f)
-                        ),
-                        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.WarningAmber,
-                                contentDescription = null,
-                                tint = Color(0xFFEF4444),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = stockWarningText,
-                                color = Color(0xFFEF4444),
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                lineHeight = 17.sp
-                            )
-                        }
-                    }
-                }
-            }
+            )
 
             // Input 6: عیار طلا (عددی) و کارت وزن معادل طلای ۷۵۰ - بالای تکست باکس شرح طلا
             AnimatedVisibility(visible = isMelted || isIngot) {
@@ -2618,7 +2678,19 @@ private fun CalculationInputCardSection(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                if (showScannerModal && !isBuyMode) {
+                val isHomeCameraOpen = showScannerModal && !isBuyMode
+                DisposableEffect(viewModel, isHomeCameraOpen) {
+                    if (isHomeCameraOpen) {
+                        viewModel.onCameraScannerVisibilityChanged(true)
+                    }
+                    onDispose {
+                        if (isHomeCameraOpen) {
+                            viewModel.onCameraScannerVisibilityChanged(false)
+                        }
+                    }
+                }
+
+                if (isHomeCameraOpen) {
                     BarcodeScannerModal(
                         title = "اسکن بارکد برای پر کردن خودکار",
                         subtitle = "بارکد قطعه را در کادر دوربین قرار دهید",
@@ -2631,6 +2703,35 @@ private fun CalculationInputCardSection(
                 }
             }
         }
+    }
+}
+
+/**
+ * نشانگر بسیار کوچک و ایزوله برای نمایش مسلح بودن قابلیت اسکن مستقیم (بدون ادعای اتصال قطعی بلوتوث)
+ * و بدون تحمیل Recomposition بر سایر اجزای کارت محاسبه.
+ */
+@Composable
+private fun HomeExternalBarcodeReadyBadge(
+    manager: com.example.data.barcode.ExternalBarcodeManager
+) {
+    val status by manager.uiStatus.collectAsStateWithLifecycle()
+    if (!status.config.isArmed) return
+    val colors = LocalAppColors.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(EmeraldGlow.copy(alpha = 0.14f))
+            .border(0.8.dp, EmeraldGlow.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 5.dp, vertical = 2.dp)
+            .testTag("home_external_barcode_ready_badge"),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = Icons.Default.QrCodeScanner,
+            contentDescription = "قابلیت دریافت مستقیم بارکدخوان آماده است",
+            tint = if (colors.isDark) EmeraldGlow else Color(0xFF047857),
+            modifier = Modifier.size(13.dp)
+        )
     }
 }
 

@@ -158,6 +158,8 @@ fun SettingsBottomSheet(
     onSaveSellerProfile: (storeName: String, phone: String, address: String, isEnabled: Boolean, showToast: Boolean) -> Unit = { _, _, _, _, _ -> },
     onPickSellerLogo: (Uri) -> Unit = {},
     onRemoveSellerLogo: () -> Unit = {},
+    externalBarcodeManager: com.example.data.barcode.ExternalBarcodeManager? = null,
+    onSensitivePinDialogVisibilityChanged: (Boolean) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val colors = LocalAppColors.current
@@ -176,6 +178,17 @@ fun SettingsBottomSheet(
 
     var showPinDialogMode by remember { mutableStateOf<WalletPinDialogMode?>(null) }
     var hasBackupPin by remember { mutableStateOf(BiometricSecurityManager.hasWalletBackupPin(context)) }
+    val isPinDialogOpen = showPinDialogMode != null
+    androidx.compose.runtime.DisposableEffect(isPinDialogOpen) {
+        if (isPinDialogOpen) {
+            onSensitivePinDialogVisibilityChanged(true)
+        }
+        onDispose {
+            if (isPinDialogOpen) {
+                onSensitivePinDialogVisibilityChanged(false)
+            }
+        }
+    }
 
     // Store fields state
     var storeNameState by remember(sellerStoreName) { mutableStateOf(sellerStoreName) }
@@ -243,6 +256,9 @@ fun SettingsBottomSheet(
                 handleDismissWithAutoSave()
             }
         }
+
+        // اتصال ایمن پنجره تنظیمات برای دریافت رویدادهای محیط تست بارکدخوان بدون ربودن Focus
+        com.example.ui.components.ExternalBarcodeDialogWindowHook(enabled = true)
 
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Box(
@@ -439,7 +455,8 @@ fun SettingsBottomSheet(
                                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                         )
                                     },
-                                    onRequestPinDialog = { mode -> showPinDialogMode = mode }
+                                    onRequestPinDialog = { mode -> showPinDialogMode = mode },
+                                    externalBarcodeManager = externalBarcodeManager
                                 )
 
                                 Spacer(modifier = Modifier.height(16.dp))
@@ -1800,7 +1817,8 @@ private fun AppearanceAndSecuritySection(
     onSelectWallpaperPreset: (String) -> Unit,
     onSelectCustomWallpaper: (String?) -> Unit,
     onLaunchWallpaperPicker: () -> Unit,
-    onRequestPinDialog: (WalletPinDialogMode) -> Unit
+    onRequestPinDialog: (WalletPinDialogMode) -> Unit,
+    externalBarcodeManager: com.example.data.barcode.ExternalBarcodeManager? = null
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
@@ -2352,6 +2370,13 @@ private fun AppearanceAndSecuritySection(
                     }
                 }
             }
+        }
+
+        // Section 5: بارکدخوان خارجی (Bluetooth / USB HID)
+        if (externalBarcodeManager != null) {
+            com.example.ui.components.ExternalBarcodeSettingsSection(
+                manager = externalBarcodeManager
+            )
         }
     }
 }

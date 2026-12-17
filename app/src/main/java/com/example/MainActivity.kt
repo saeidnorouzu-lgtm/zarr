@@ -6,9 +6,11 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -127,19 +129,37 @@ class MainActivity : FragmentActivity() {
                         isGlass = themeState.isGlassCardsEnabled,
                         wallpaperPresetId = themeState.wallpaperPresetId
                     ) {
-                        HomeScreen(viewModel = viewModel)
+                        CompositionLocalProvider(
+                            com.example.ui.components.LocalExternalBarcodeManager provides viewModel.externalBarcodeManager
+                        ) {
+                            HomeScreen(viewModel = viewModel)
+                        }
                     }
                 }
             }
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (viewModel.dispatchExternalHardwareKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onStart() {
         super.onStart()
         viewModel.onAppForegroundChanged(true)
+        viewModel.onExternalBarcodeActivityStarted()
+    }
+
+    override fun onPause() {
+        viewModel.onExternalBarcodeActivityPaused()
+        super.onPause()
     }
 
     override fun onStop() {
+        viewModel.onExternalBarcodeActivityStopped()
         viewModel.onAppForegroundChanged(false)
         super.onStop()
     }

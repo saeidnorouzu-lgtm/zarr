@@ -458,10 +458,195 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     private class InvoiceValidationAbortException(val userMessage: String) : IllegalStateException(userMessage)
 
     private val financialMutex = Mutex()
+    private val barcodeLookupMutex = Mutex()
+    private val isBarcodeLookupInFlight = AtomicBoolean(false)
     private val isIssuingInvoiceInFlight = AtomicBoolean(false)
     private val backgroundServicesInitialized = AtomicBoolean(false)
     private val goldSpecsUserEditGeneration = AtomicLong(0L)
     private val goldSpecsInitialLoadCompleted = AtomicBoolean(false)
+
+    // --- مدیریت بارکدخوان خارجی HID (کاملاً مستقل، رویدادمحور و بدون اثر بر Startup یا HomeUiSlices) ---
+    @Volatile
+    private var isExternalBarcodeManagerCreated = false
+    private val activeCameraScannerCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val activeSensitiveContextCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val activeBackupRestoreCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    @Volatile
+    private var isHomeLocalModalBlockingBarcode = false
+
+    @Volatile
+    private var isInventoryLookupContextReady = false
+
+    @Volatile
+    private var isStocktakingContextReady = false
+
+    @Volatile
+    private var inventoryLookupDirectScanHandler: ((String) -> Unit)? = null
+
+    @Volatile
+    private var stocktakingDirectScanHandler: ((String) -> Unit)? = null
+
+    internal val externalBarcodeLookupCount = AtomicLong(0L)
+    internal val externalBarcodeBusyRejectedCount = AtomicLong(0L)
+    internal var externalBarcodeLookupDelayForTestMs: Long = 0L
+
+    val externalBarcodeManager: com.example.data.barcode.ExternalBarcodeManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        isExternalBarcodeManagerCreated = true
+        com.example.data.barcode.ExternalBarcodeManager(
+            appContext = getApplication<Application>().applicationContext,
+            onStateChanged = { syncExternalBarcodeRouting() },
+            onValidScan = { event ->
+                onExternalBarcodeValidScan(event)
+            }
+        )
+    }
+
+    fun dispatchExternalHardwareKeyEvent(event: android.view.KeyEvent): Boolean {
+        return externalBarcodeManager.onKeyEvent(event)
+    }
+
+    fun onExternalBarcodeActivityStarted() {
+        syncExternalBarcodeRouting()
+        if (isExternalBarcodeManagerCreated ||
+            com.example.data.preferences.ExternalBarcodePreferences.loadConfig(getApplication()).let {
+                it.enabled || it.hasRegisteredDevice
+            }
+        ) {
+            externalBarcodeManager.start()
+            syncExternalBarcodeRouting()
+        }
+    }
+
+    fun onExternalBarcodeActivityPaused() {
+        if (isExternalBarcodeManagerCreated) {
+            externalBarcodeManager.onActivityPaused()
+        }
+    }
+
+    fun onExternalBarcodeActivityStopped() {
+        if (isExternalBarcodeManagerCreated) {
+            externalBarcodeManager.stop()
+            syncExternalBarcodeRouting()
+        }
+    }
+
+    fun onCameraScannerVisibilityChanged(open: Boolean) {
+        if (open) {
+            activeCameraScannerCount.incrementAndGet()
+        } else {
+            activeCameraScannerCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+        }
+        syncExternalBarcodeRouting()
+    }
+
+    fun onSensitiveContextVisibilityChanged(open: Boolean) {
+        if (open) {
+            activeSensitiveContextCount.incrementAndGet()
+        } else {
+            activeSensitiveContextCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+        }
+        syncExternalBarcodeRouting()
+    }
+
+    fun onBackupRestoreVisibilityChanged(open: Boolean) {
+        if (open) {
+            activeBackupRestoreCount.incrementAndGet()
+        } else {
+            activeBackupRestoreCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+        }
+        syncExternalBarcodeRouting()
+    }
+
+    fun updateHomeLocalBarcodeBlocking(isBlockingModalOrDialogOpen: Boolean) {
+        isHomeLocalModalBlockingBarcode = isBlockingModalOrDialogOpen
+        syncExternalBarcodeRouting()
+    }
+
+    fun registerInventoryLookupDirectScanContext(
+        ready: Boolean,
+        handler: ((String) -> Unit)?
+    ) {
+        isInventoryLookupContextReady = ready
+        inventoryLookupDirectScanHandler = if (ready) handler else null
+        syncExternalBarcodeRouting()
+    }
+
+    fun registerStocktakingDirectScanContext(
+        ready: Boolean,
+        handler: ((String) -> Unit)?
+    ) {
+        isStocktakingContextReady = ready
+        stocktakingDirectScanHandler = if (ready) handler else null
+        syncExternalBarcodeRouting()
+    }
+
+    fun syncExternalBarcodeRouting() {
+        if (!isExternalBarcodeManagerCreated &&
+            activeSensitiveContextCount.get() == 0 &&
+            activeBackupRestoreCount.get() == 0
+        ) {
+            return
+        }
+        val manager = externalBarcodeManager
+        val ui = _uiState.value
+        val isReady = _startupState.value is StartupState.Ready
+        val isForeground = isAppForegroundFlow.value
+        val status = manager.uiStatus.value
+        val sensitive = activeSensitiveContextCount.get() > 0 ||
+            ui.isChatSheetOpen ||
+            ui.isProfileOpen
+        val backupActive = activeBackupRestoreCount.get() > 0
+        val cameraOpen = activeCameraScannerCount.get() > 0 || ui.isScannerOpen
+        val financialBusy = financialMutex.isLocked || isIssuingInvoiceInFlight.get()
+        val homeClear = !ui.isAnyBottomSheetOpen &&
+            !ui.showWelcomeDialog &&
+            !ui.showDuplicateAssetConfirmDialog &&
+            ui.outOfStockAlertMessage == null &&
+            !isHomeLocalModalBlockingBarcode
+
+        val resolved = com.example.data.barcode.ExternalBarcodeManager.resolveRoutingContext(
+            config = status.config,
+            isStartupReady = isReady,
+            isForeground = isForeground,
+            isTestListening = status.isTestListening,
+            isSensitiveContext = sensitive,
+            isCameraScannerOpen = cameraOpen,
+            isFinancialOperationInFlight = financialBusy,
+            isBackupOrRestoreActive = backupActive,
+            isHomeVisibleWithoutSheets = homeClear,
+            isSellerMode = ui.isSellerMode,
+            isSellInvoiceMode = ui.invoiceMode == InvoiceMode.SELL,
+            isInventoryLookupReady = ui.isInventorySheetOpen && isInventoryLookupContextReady && !isStocktakingContextReady,
+            isStocktakingReady = ui.isInventorySheetOpen && isStocktakingContextReady
+        )
+        manager.updateRoutingContext(resolved)
+    }
+
+    private fun onExternalBarcodeValidScan(event: com.example.data.barcode.ExternalBarcodeScanEvent) {
+        when (event.destination) {
+            com.example.data.barcode.ExternalScanDestination.HOME_SELL_CALCULATOR -> {
+                handleExternalBarcodeScanForHome(event.barcode)
+            }
+            com.example.data.barcode.ExternalScanDestination.INVENTORY_LOOKUP -> {
+                if (_startupState.value !is StartupState.Ready) return
+                val handler = inventoryLookupDirectScanHandler ?: return
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    com.example.ui.components.SoundFeedbackHelper.playSuccessBeep()
+                    handler.invoke(event.barcode)
+                }
+            }
+            com.example.data.barcode.ExternalScanDestination.INVENTORY_STOCKTAKING -> {
+                if (_startupState.value !is StartupState.Ready) return
+                val handler = stocktakingDirectScanHandler ?: return
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    handler.invoke(event.barcode)
+                }
+            }
+            com.example.data.barcode.ExternalScanDestination.SETTINGS_TEST,
+            com.example.data.barcode.ExternalScanDestination.NONE -> Unit
+        }
+    }
 
     private val startupCompatibilityDeferred: Deferred<Boolean>
 
@@ -763,6 +948,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     fun onAppForegroundChanged(inForeground: Boolean) {
         isAppForegroundFlow.value = inForeground
+        if (isExternalBarcodeManagerCreated) {
+            if (inForeground) {
+                externalBarcodeManager.start()
+            } else {
+                externalBarcodeManager.stop()
+            }
+            syncExternalBarcodeRouting()
+        }
     }
 
     internal fun isMarketPollingForegroundActive(): Boolean = isAppForegroundFlow.value
@@ -3916,6 +4109,50 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     }
 
     /**
+     * دریافت مستقیم بارکد از بارکدخوان خارجی در صفحه اصلی (حالت فروش فروشگاه):
+     * - پیش از StartupState.Ready هرگز دیتابیس را لمس نمی‌کند.
+     * - هنگام اجرای عملیات مالی یا بازیابی بکاپ اسکن را با پیام شفاف رد می‌کند.
+     * - هنگام جستجوی فعال قبلی، سیاست رد هم‌پوشانی (Busy-Reject) را بدون صف/Job نامحدود اعمال می‌کند.
+     * - دقیقاً از همان مسیر جستجوی هدفمند و تکمیل فیلدهای populateFieldsFromBarcode استفاده می‌کند
+     *   و هرگز بدون تأیید کاربر فاکتور صادر یا موجودی را تغییر نمی‌دهد.
+     */
+    fun handleExternalBarcodeScanForHome(barcode: String) {
+        val cleanBarcode = barcode.trim()
+        if (cleanBarcode.isBlank()) return
+        if (_startupState.value !is StartupState.Ready) return
+        if (financialMutex.isLocked || isIssuingInvoiceInFlight.get() || activeBackupRestoreCount.get() > 0) {
+            viewModelScope.launch {
+                _toastEvents.emit("عملیات مالی یا پشتیبان‌گیری در حال اجراست؛ لطفاً پس از پایان دوباره اسکن کنید.")
+            }
+            return
+        }
+        if (!isBarcodeLookupInFlight.compareAndSet(false, true)) {
+            externalBarcodeBusyRejectedCount.incrementAndGet()
+            viewModelScope.launch {
+                _toastEvents.emit("در حال جستجوی بارکد قبلی... لطفاً لحظه‌ای صبر کنید.")
+            }
+            return
+        }
+        externalBarcodeLookupCount.incrementAndGet()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                barcodeLookupMutex.withLock {
+                    val delayMs = externalBarcodeLookupDelayForTestMs
+                    if (delayMs > 0L) {
+                        kotlinx.coroutines.delay(delayMs)
+                    }
+                    populateFieldsFromBarcodeInternal(
+                        cleanBarcode = cleanBarcode,
+                        playSuccessSound = true
+                    )
+                }
+            } finally {
+                isBarcodeLookupInFlight.set(false)
+            }
+        }
+    }
+
+    /**
      * Look up item by barcode and populate fields without adding to invoice
      */
     fun populateFieldsFromBarcode(barcode: String) {
@@ -3923,7 +4160,20 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         if (cleanBarcode.isBlank()) return
 
         viewModelScope.launch(Dispatchers.IO) {
-            if (!ensureDbCompatible()) return@launch
+            barcodeLookupMutex.withLock {
+                populateFieldsFromBarcodeInternal(
+                    cleanBarcode = cleanBarcode,
+                    playSuccessSound = false
+                )
+            }
+        }
+    }
+
+    private suspend fun populateFieldsFromBarcodeInternal(
+        cleanBarcode: String,
+        playSuccessSound: Boolean
+    ) {
+            if (!ensureDbCompatible()) return
             val lookup = resolveInventoryItemByBarcodeOrSerialStrict(cleanBarcode)
             val item = when (lookup) {
                 is com.example.data.db.InventoryLookupResult.Found -> lookup.item
@@ -3935,14 +4185,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
                         _uiState.update { it.copy(outOfStockAlertMessage = msg) }
                     }
-                    return@launch
+                    return
                 }
                 is com.example.data.db.InventoryLookupResult.NotFound -> null
             }
             if (item == null || !item.isActive) {
                 _matchedScannedInventoryItem.value = null
                 _toastEvents.emit("❌ کالا با بارکد «$cleanBarcode» در انبار یافت نشد!")
-                return@launch
+                if (playSuccessSound) {
+                    withContext(Dispatchers.Main) {
+                        com.example.ui.components.SoundFeedbackHelper.playDuplicateBeep()
+                    }
+                }
+                return
             }
             _matchedScannedInventoryItem.value = item
 
@@ -4022,7 +4277,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }
                     calculateNow()
                 }
-                return@launch
+                return
             }
 
             // تشخیص کالاهای با وزن دقیق ثابت (سکه، سکه پارسیان، آبشده، شمش)
@@ -4051,6 +4306,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             }
 
             withContext(Dispatchers.Main) {
+                if (playSuccessSound) {
+                    com.example.ui.components.SoundFeedbackHelper.playSuccessBeep()
+                }
                 _uiState.update { state ->
                     state.copy(
                         outOfStockAlertMessage = null,
@@ -4077,7 +4335,6 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     _toastEvents.emit("✅ مشخصات «$populatedTitle» بارگذاری شد.")
                 }
             }
-        }
     }
 
     fun clearScannedBarcode() {
@@ -9207,5 +9464,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             inRepairOrMeltingCount = computed.inRepairOrMeltingCount,
             inRepairOrMeltingWeight = computed.inRepairOrMeltingWeight
         )
+    }
+
+    override fun onCleared() {
+        if (isExternalBarcodeManagerCreated) {
+            externalBarcodeManager.release()
+        }
+        inventoryLookupDirectScanHandler = null
+        stocktakingDirectScanHandler = null
+        super.onCleared()
     }
 }
