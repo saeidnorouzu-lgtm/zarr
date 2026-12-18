@@ -76,6 +76,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -90,6 +91,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import com.example.ui.components.ExternalBarcodeDialogWindowHook
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -230,6 +233,13 @@ fun ChequeManagementBottomSheet(
         upcomingDueCheques = result.third.second
     }
 
+    DisposableEffect(viewModel) {
+        viewModel.onSensitiveContextVisibilityChanged(true)
+        onDispose {
+            viewModel.onSensitiveContextVisibilityChanged(false)
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -238,6 +248,7 @@ fun ChequeManagementBottomSheet(
             dismissOnClickOutside = false
         )
     ) {
+        ExternalBarcodeDialogWindowHook(enabled = true)
         BackHandler {
             onDismiss()
         }
@@ -336,7 +347,9 @@ fun ChequeManagementBottomSheet(
                                     colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                     shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.height(34.dp)
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .testTag("cheque_add_new_button")
                                 ) {
                                     Icon(Icons.Default.Add, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
                                     Spacer(modifier = Modifier.width(3.dp))
@@ -722,7 +735,10 @@ fun ChequeManagementBottomSheet(
     if (chequeToDelete != null) {
         AlertDialog(
             onDismissRequest = { chequeToDelete = null },
-            title = { Text("حذف چک", fontWeight = FontWeight.Bold, color = colors.textPrimary) },
+            title = {
+                ExternalBarcodeDialogWindowHook(enabled = true)
+                Text("حذف چک", fontWeight = FontWeight.Bold, color = colors.textPrimary)
+            },
             text = {
                 Text(
                     "آیا از حذف چک شماره «${chequeToDelete?.chequeNumber}» به مبلغ «${PersianFormatters.formatCurrency(chequeToDelete?.amount ?: 0L)} تومان» اطمینان دارید؟",
@@ -1048,6 +1064,7 @@ private fun AddEditChequeDialog(
     var showCustomerDropdown by remember { mutableStateOf(false) }
 
     Dialog(onDismissRequest = onDismiss) {
+        ExternalBarcodeDialogWindowHook(enabled = true)
         Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = if (colors.isDark) Color(0xFF0F1D28) else Color(0xFFFFFFFF)),
@@ -1055,6 +1072,7 @@ private fun AddEditChequeDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 12.dp)
+                .testTag("add_edit_cheque_dialog")
         ) {
             Column(
                 modifier = Modifier
@@ -1077,7 +1095,12 @@ private fun AddEditChequeDialog(
                             color = colors.textPrimary
                         )
                     }
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .testTag("add_edit_cheque_close_button")
+                    ) {
                         Icon(Icons.Default.Close, contentDescription = "بستن", tint = colors.textSecondary)
                     }
                 }
@@ -1154,7 +1177,9 @@ private fun AddEditChequeDialog(
                     placeholder = { Text("مثلاً: ۵۰,۰۰۰,۰۰۰") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cheque_amount_input"),
                     shape = RoundedCornerShape(10.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = GoldPrimary,
@@ -1233,7 +1258,9 @@ private fun AddEditChequeDialog(
                     placeholder = { Text("مثلاً: ۱۲۳۴۵۶۷۸۹۰۱۲۳۴۵۶") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cheque_number_input"),
                     shape = RoundedCornerShape(10.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = GoldPrimary,

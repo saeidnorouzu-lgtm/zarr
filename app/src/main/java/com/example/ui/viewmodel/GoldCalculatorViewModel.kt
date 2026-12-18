@@ -647,7 +647,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         val sensitive = activeSensitiveContextCount.get() > 0 ||
             backupActive ||
             ui.isChatSheetOpen ||
-            ui.isProfileOpen
+            ui.isProfileOpen ||
+            ui.isChequeManagementOpen
         val cameraOpen = activeCameraScannerCount.get() > 0 || ui.isScannerOpen
         val financialBusy = financialMutex.isLocked || isIssuingInvoiceInFlight.get()
         val homeClear = !ui.isAnyBottomSheetOpen &&

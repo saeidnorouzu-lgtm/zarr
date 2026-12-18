@@ -245,6 +245,7 @@ fun NewsBottomSheet(
             decorFitsSystemWindows = false
         )
     ) {
+        com.example.ui.components.ExternalBarcodeDialogWindowHook(enabled = true)
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Surface(
                 modifier = Modifier
@@ -1066,6 +1067,7 @@ private fun PersonalityNotificationDialog(
             containerColor = colors.cardElevated,
             shape = RoundedCornerShape(20.dp),
             title = {
+                com.example.ui.components.ExternalBarcodeDialogWindowHook(enabled = true)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1818,6 +1820,7 @@ private fun NewsDetailDialog(
     val context = LocalContext.current
 
     Dialog(onDismissRequest = onDismiss) {
+        com.example.ui.components.ExternalBarcodeDialogWindowHook(enabled = true)
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Surface(
                 shape = RoundedCornerShape(20.dp),

@@ -63,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.testTag
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -150,6 +151,7 @@ fun HelpGuideBottomSheet(
             decorFitsSystemWindows = false
         )
     ) {
+        com.example.ui.components.ExternalBarcodeDialogWindowHook(enabled = true)
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             val colors = LocalAppColors.current
             Surface(
@@ -206,7 +208,8 @@ fun HelpGuideContent(
                 onValueChange = { searchQuery = it },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp)),
+                    .clip(RoundedCornerShape(14.dp))
+                    .testTag("help_guide_search_input"),
                 placeholder = {
                     Text(
                         text = "جستجوی آموزش، اصطلاح، فرمول یا بخش مورد نظر...",
