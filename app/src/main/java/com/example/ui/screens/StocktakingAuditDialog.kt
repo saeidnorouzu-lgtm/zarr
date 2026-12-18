@@ -97,6 +97,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -135,6 +136,74 @@ private fun normalizeBarcode(str: String): String {
         .replace('٠', '0').replace('١', '1').replace('٢', '2').replace('٣', '3').replace('٤', '4')
         .replace('٥', '5').replace('٦', '6').replace('٧', '7').replace('٨', '8').replace('٩', '9')
         .filterNot { it.isWhitespace() }
+}
+
+internal fun applyStocktakingBatchMoveResult(
+    isDialogActive: Boolean,
+    requestSession: Int,
+    currentSession: Int,
+    requestAuditLocation: String,
+    requestDestLocation: String,
+    moveTargetsSnapshot: List<GoldItemEntity>,
+    result: com.example.ui.viewmodel.LocationTransferResult,
+    scannedItemIds: MutableList<Long>,
+    scannedSerialKeys: MutableMap<Long, List<String>>,
+    scannedNonSerialCounts: MutableMap<Long, Int>,
+    scannedMap: MutableMap<String, Int>,
+    onIncrementScanRevision: () -> Unit,
+    onSetBatchMoving: (Boolean) -> Unit,
+    onSetFeedback: (message: String, color: Color) -> Unit,
+    onCloseBatchMoveDialog: () -> Unit
+): Boolean {
+    if (!isDialogActive || requestSession != currentSession) {
+        return false
+    }
+    onSetBatchMoving(false)
+    if (result.succeeded) {
+        val movedIdsSet = result.movedIds.toSet()
+        if (movedIdsSet.isNotEmpty() &&
+            requestAuditLocation != "همه" &&
+            requestDestLocation != requestAuditLocation
+        ) {
+            moveTargetsSnapshot
+                .filter { it.id in movedIdsSet }
+                .forEach { movedItem ->
+                    scannedItemIds.remove(movedItem.id)
+                    scannedSerialKeys.remove(movedItem.id)
+                    scannedNonSerialCounts.remove(movedItem.id)
+                    val batchCodes = GoldBarcodeUtil.resolveAllBatchBarcodes(movedItem) +
+                        normalizeBarcode(movedItem.barcode)
+                    val keysToRemove = scannedMap.keys.filter { key ->
+                        val nk = normalizeBarcode(key)
+                        batchCodes.any { it.equals(nk, ignoreCase = true) }
+                    }
+                    keysToRemove.forEach { scannedMap.remove(it) }
+                }
+            onIncrementScanRevision()
+        }
+        if (result.movedIds.isNotEmpty()) {
+            onSetFeedback(
+                "✅ تعداد ${PersianFormatters.toPersianDigits(result.movedIds.size.toString())} قلم به موقعیت «$requestDestLocation» منتقل شد.",
+                EmeraldGlow
+            )
+        } else {
+            onSetFeedback(
+                result.message.ifBlank {
+                    "همه اقلام انتخاب‌شده از قبل در «$requestDestLocation» قرار دارند."
+                },
+                AmberWarn
+            )
+        }
+    } else {
+        onSetFeedback(
+            result.message.ifBlank {
+                "⛔ انتقال گروهی انجام نشد و وضعیت شمارش حفظ گردید."
+            },
+            CrimsonRed
+        )
+    }
+    onCloseBatchMoveDialog()
+    return true
 }
 
 /**
@@ -223,6 +292,18 @@ fun StocktakingAuditDialog(
     var showResetConfirmDialog by remember { mutableStateOf(false) }
     var showBatchMoveDialog by remember { mutableStateOf(false) }
     var batchDestinationLocation by remember { mutableStateOf(GoldItemEntity.LOCATION_SAFE) }
+    var isBatchMoving by remember { mutableStateOf(false) }
+    var auditSessionVersion by remember { mutableIntStateOf(0) }
+    var isDialogActive by remember { mutableStateOf(true) }
+
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        isDialogActive = true
+        onDispose {
+            isDialogActive = false
+            isBatchMoving = false
+            auditSessionVersion++
+        }
+    }
 
     fun activeSerialsFor(item: GoldItemEntity): List<String> =
         GoldBarcodeUtil.resolveActiveSerialBarcodes(item)
@@ -847,6 +928,8 @@ fun StocktakingAuditDialog(
                             selected = isSel,
                             onClick = {
                                 if (selectedLocation != loc) {
+                                    auditSessionVersion++
+                                    isBatchMoving = false
                                     selectedLocation = loc
                                     scannedMap.clear()
                                     scannedItemIds.clear()
@@ -884,6 +967,8 @@ fun StocktakingAuditDialog(
                         FilterChip(
                             selected = includeInactiveInAudit,
                             onClick = {
+                                auditSessionVersion++
+                                isBatchMoving = false
                                 includeInactiveInAudit = !includeInactiveInAudit
                                 scannedMap.clear()
                                 scannedItemIds.clear()
@@ -1041,7 +1126,10 @@ fun StocktakingAuditDialog(
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = ModernBlue),
                         border = BorderStroke(1.dp, if (movableItems.isNotEmpty()) ModernBlue else colors.cardBorder),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.weight(1f).height(44.dp)
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .testTag("stocktaking_batch_move_open_button")
                     ) {
                         Icon(Icons.Default.MoveToInbox, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -1103,7 +1191,8 @@ fun StocktakingAuditDialog(
                                 .padding(top = 6.dp)
                                 .background(lastFeedbackColor.copy(alpha = 0.15f), RoundedCornerShape(8.dp))
                                 .border(1.dp, lastFeedbackColor.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("stocktaking_feedback_banner"),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1585,6 +1674,8 @@ fun StocktakingAuditDialog(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        auditSessionVersion++
+                        isBatchMoving = false
                         scannedMap.clear()
                         scannedItemIds.clear()
                         scannedSerialKeys.clear()
@@ -1618,7 +1709,7 @@ fun StocktakingAuditDialog(
         }
         val itemsToMove = movableItems.filter { it.location != batchDestinationLocation }
         AlertDialog(
-            onDismissRequest = { showBatchMoveDialog = false },
+            onDismissRequest = { if (!isBatchMoving) showBatchMoveDialog = false },
             title = { Text("انتقال گروهی اقلام شمرده‌شده", fontWeight = FontWeight.Bold, color = colors.textPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1653,13 +1744,14 @@ fun StocktakingAuditDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { batchDestinationLocation = loc }
+                                .clickable(enabled = !isBatchMoving) { batchDestinationLocation = loc }
                                 .padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             androidx.compose.material3.RadioButton(
                                 selected = batchDestinationLocation == loc,
                                 onClick = { batchDestinationLocation = loc },
+                                enabled = !isBatchMoving,
                                 colors = androidx.compose.material3.RadioButtonDefaults.colors(selectedColor = GoldPrimary)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
@@ -1671,36 +1763,54 @@ fun StocktakingAuditDialog(
             confirmButton = {
                 Button(
                     onClick = {
-                        val ids = itemsToMove.map { it.id }
-                        if (ids.isNotEmpty()) {
-                            viewModel.updateMultipleItemsLocation(ids, batchDestinationLocation)
-                            if (selectedLocation != "همه" && batchDestinationLocation != selectedLocation) {
-                                itemsToMove.forEach { movedItem ->
-                                    scannedItemIds.remove(movedItem.id)
-                                    scannedSerialKeys.remove(movedItem.id)
-                                    scannedNonSerialCounts.remove(movedItem.id)
-                                    val batchCodes = GoldBarcodeUtil.resolveAllBatchBarcodes(movedItem) + normalizeBarcode(movedItem.barcode)
-                                    val keysToRemove = scannedMap.keys.filter { key ->
-                                        val nk = normalizeBarcode(key)
-                                        batchCodes.any { it.equals(nk, ignoreCase = true) }
-                                    }
-                                    keysToRemove.forEach { scannedMap.remove(it) }
-                                }
-                                scanRevision++
+                        val moveTargetsSnapshot = itemsToMove.toList()
+                        val ids = moveTargetsSnapshot.map { it.id }
+                        if (ids.isNotEmpty() && !isBatchMoving) {
+                            val requestSession = auditSessionVersion
+                            val requestAuditLocation = selectedLocation
+                            val requestDestLocation = batchDestinationLocation
+                            isBatchMoving = true
+                            viewModel.updateMultipleItemsLocation(ids, requestDestLocation) { result ->
+                                applyStocktakingBatchMoveResult(
+                                    isDialogActive = isDialogActive,
+                                    requestSession = requestSession,
+                                    currentSession = auditSessionVersion,
+                                    requestAuditLocation = requestAuditLocation,
+                                    requestDestLocation = requestDestLocation,
+                                    moveTargetsSnapshot = moveTargetsSnapshot,
+                                    result = result,
+                                    scannedItemIds = scannedItemIds,
+                                    scannedSerialKeys = scannedSerialKeys,
+                                    scannedNonSerialCounts = scannedNonSerialCounts,
+                                    scannedMap = scannedMap,
+                                    onIncrementScanRevision = { scanRevision++ },
+                                    onSetBatchMoving = { isBatchMoving = it },
+                                    onSetFeedback = { msg, clr ->
+                                        lastFeedbackMessage = msg
+                                        lastFeedbackColor = clr
+                                    },
+                                    onCloseBatchMoveDialog = { showBatchMoveDialog = false }
+                                )
                             }
-                            lastFeedbackMessage = "✅ تعداد ${PersianFormatters.toPersianDigits(ids.size.toString())} قلم به موقعیت «$batchDestinationLocation» منتقل شد."
-                            lastFeedbackColor = EmeraldGlow
                         }
-                        showBatchMoveDialog = false
                     },
-                    enabled = itemsToMove.isNotEmpty(),
-                    colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary)
+                    enabled = !isBatchMoving && itemsToMove.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary),
+                    modifier = Modifier.testTag("stocktaking_batch_move_confirm_button")
                 ) {
-                    Text("انتقال به $batchDestinationLocation", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (isBatchMoving) "در حال انتقال..." else "انتقال به $batchDestinationLocation",
+                        color = Color.Black,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showBatchMoveDialog = false }) {
+                TextButton(
+                    onClick = { if (!isBatchMoving) showBatchMoveDialog = false },
+                    enabled = !isBatchMoving,
+                    modifier = Modifier.testTag("stocktaking_batch_move_cancel_button")
+                ) {
                     Text("انصراف", color = colors.textSecondary)
                 }
             },

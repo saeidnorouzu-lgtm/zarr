@@ -94,6 +94,44 @@ interface InventoryDao {
     @Query("DELETE FROM inventory WHERE id = :id")
     suspend fun deleteById(id: Long)
 
+    @Query("SELECT id, title, location, status, isActive FROM inventory WHERE id = :id LIMIT 1")
+    suspend fun getLocationSnapshotById(id: Long): InventoryLocationSnapshot?
+
+    @Query("SELECT id, title, location, status, isActive FROM inventory WHERE id IN (:ids)")
+    suspend fun getLocationSnapshotsByIds(ids: List<Long>): List<InventoryLocationSnapshot>
+
+    @Query(
+        """
+        UPDATE inventory
+        SET location = :newLocation
+        WHERE id = :id
+          AND isActive = 1
+          AND status = :availableStatus
+          AND location != :newLocation
+        """
+    )
+    suspend fun updateLocationByIdIfAvailable(
+        id: Long,
+        newLocation: String,
+        availableStatus: String = GoldItemEntity.STATUS_AVAILABLE
+    ): Int
+
+    @Query(
+        """
+        UPDATE inventory
+        SET location = :newLocation
+        WHERE id IN (:ids)
+          AND isActive = 1
+          AND status = :availableStatus
+          AND location != :newLocation
+        """
+    )
+    suspend fun updateLocationByIdsIfAvailable(
+        ids: List<Long>,
+        newLocation: String,
+        availableStatus: String = GoldItemEntity.STATUS_AVAILABLE
+    ): Int
+
     @Query("UPDATE inventory SET status = :status WHERE id = :id")
     suspend fun updateStatusById(id: Long, status: String): Int
 
@@ -214,4 +252,12 @@ data class InventoryMergeRef(
     val serialBarcodes: String,
     val soldSerialBarcodes: String,
     val parentId: Long
+)
+
+data class InventoryLocationSnapshot(
+    val id: Long,
+    val title: String,
+    val location: String,
+    val status: String,
+    val isActive: Boolean
 )

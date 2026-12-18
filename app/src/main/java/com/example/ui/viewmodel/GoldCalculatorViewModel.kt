@@ -91,6 +91,18 @@ enum class InvoiceMode(val title: String, val roleLabel: String, val phoneLabel:
     BUY("خرید طلا", "نام فروشنده", "شماره همراه فروشنده")
 }
 
+data class LocationTransferResult(
+    val succeeded: Boolean,
+    val targetLocation: String,
+    val movedIds: List<Long> = emptyList(),
+    val alreadyAtTargetIds: List<Long> = emptyList(),
+    val blockedIds: List<Long> = emptyList(),
+    val missingIds: List<Long> = emptyList(),
+    val message: String = ""
+) {
+    val hasChanges: Boolean get() = movedIds.isNotEmpty()
+}
+
 data class CalculatorUiState(
     val invoiceMode: InvoiceMode = InvoiceMode.SELL,
     val goldPriceInput: String = "23100000",
@@ -460,6 +472,24 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
     private class InvoiceValidationAbortException(val userMessage: String) : IllegalStateException(userMessage)
+    private class LocationTransferAbortException(
+        val userMessage: String,
+        val blockedIds: List<Long> = emptyList(),
+        val missingIds: List<Long> = emptyList()
+    ) : IllegalStateException(userMessage)
+
+    @androidx.annotation.VisibleForTesting
+    internal var onBeforeLocationUpdateForTest: ((id: Long) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var onBeforeLocationChunkUpdateForTest: ((chunkIndex: Int, chunkIds: List<Long>) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal fun isFinancialMutexLockedForTest(): Boolean = financialMutex.isLocked
+
+    @androidx.annotation.VisibleForTesting
+    internal suspend fun <T> runWithFinancialMutexForTest(block: suspend () -> T): T =
+        financialMutex.withLock { block() }
 
     private val financialMutex = Mutex()
     private val barcodeLookupMutex = Mutex()
@@ -2275,56 +2305,280 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update { it.copy(inventoryLocationFilter = filter) }
     }
 
-    fun updateInventoryItemLocation(id: Long, newLocation: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (!ensureDbCompatible()) return@launch
-            val cleanLoc = newLocation.trim()
-            if (cleanLoc.isBlank() ||
-                cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_RETURNED ||
-                cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_MELTING
-            ) {
-                _toastEvents.emit("⛔ موقعیت انتخاب‌شده معتبر نیست.")
-                return@launch
+    private suspend fun notifyLocationTransferResult(
+        result: LocationTransferResult,
+        onResult: ((LocationTransferResult) -> Unit)?
+    ) {
+        if (onResult != null) {
+            withContext(Dispatchers.Main) {
+                try {
+                    onResult(result)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("GoldCalculatorViewModel", "Location transfer callback failed: ${e::class.java.simpleName}")
+                }
             }
-            val item = inventoryDao.getItemById(id) ?: return@launch
-            if (!item.isActive || item.status != com.example.data.db.GoldItemEntity.STATUS_AVAILABLE) {
-                _toastEvents.emit("⛔ تغییر موقعیت فقط برای قطعات فعال با وضعیت «موجود» مجاز است.")
-                return@launch
+        }
+        if (result.message.isNotBlank()) {
+            try {
+                _toastEvents.emit(result.message)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
-            inventoryDao.updateItem(item.copy(location = cleanLoc))
-            _toastEvents.emit("موقعیت «${item.title}» به «$cleanLoc» انتقال یافت.")
         }
     }
 
-    fun updateMultipleItemsLocation(ids: List<Long>, newLocation: String) {
+    fun updateInventoryItemLocation(
+        id: Long,
+        newLocation: String,
+        onResult: ((LocationTransferResult) -> Unit)? = null
+    ) {
+        val cleanLoc = newLocation.trim()
         viewModelScope.launch(Dispatchers.IO) {
-            if (!ensureDbCompatible()) return@launch
-            val cleanLoc = newLocation.trim()
-            if (cleanLoc.isBlank() ||
-                cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_RETURNED ||
-                cleanLoc == com.example.data.db.GoldItemEntity.LOCATION_MELTING
-            ) {
-                _toastEvents.emit("⛔ موقعیت انتخاب‌شده معتبر نیست.")
+            if (!ensureDbCompatible()) {
+                notifyLocationTransferResult(
+                    LocationTransferResult(
+                        succeeded = false,
+                        targetLocation = cleanLoc
+                    ),
+                    onResult
+                )
                 return@launch
             }
-            var count = 0
-            var skippedBlockedCount = 0
-            ids.distinct().forEach { id ->
-                val item = inventoryDao.getItemById(id)
-                if (item != null) {
-                    if (!item.isActive || item.status != com.example.data.db.GoldItemEntity.STATUS_AVAILABLE) {
-                        skippedBlockedCount++
-                    } else if (item.location != cleanLoc) {
-                        inventoryDao.updateItem(item.copy(location = cleanLoc))
-                        count++
+            if (cleanLoc !in com.example.data.db.GoldItemEntity.ALL_LOCATIONS) {
+                notifyLocationTransferResult(
+                    LocationTransferResult(
+                        succeeded = false,
+                        targetLocation = cleanLoc,
+                        message = "⛔ موقعیت انتخاب‌شده معتبر نیست."
+                    ),
+                    onResult
+                )
+                return@launch
+            }
+            val result = try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val snapshot = inventoryDao.getLocationSnapshotById(id)
+                            ?: return@withTransaction LocationTransferResult(
+                                succeeded = false,
+                                targetLocation = cleanLoc,
+                                missingIds = listOf(id),
+                                message = "⛔ قطعه موردنظر در انبار یافت نشد."
+                            )
+                        if (!snapshot.isActive || snapshot.status != com.example.data.db.GoldItemEntity.STATUS_AVAILABLE) {
+                            return@withTransaction LocationTransferResult(
+                                succeeded = false,
+                                targetLocation = cleanLoc,
+                                blockedIds = listOf(id),
+                                message = "⛔ تغییر موقعیت فقط برای قطعات فعال با وضعیت «موجود» مجاز است."
+                            )
+                        }
+                        if (snapshot.location == cleanLoc) {
+                            return@withTransaction LocationTransferResult(
+                                succeeded = true,
+                                targetLocation = cleanLoc,
+                                alreadyAtTargetIds = listOf(id),
+                                message = "«${snapshot.title}» از قبل در «$cleanLoc» قرار دارد."
+                            )
+                        }
+                        onBeforeLocationUpdateForTest?.invoke(id)
+                        val updatedRows = inventoryDao.updateLocationByIdIfAvailable(
+                            id = id,
+                            newLocation = cleanLoc,
+                            availableStatus = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE
+                        )
+                        if (updatedRows != 1) {
+                            throw LocationTransferAbortException(
+                                userMessage = "⛔ امکان تغییر موقعیت قطعه «${snapshot.title}» وجود ندارد؛ عملیات لغو شد.",
+                                blockedIds = listOf(id)
+                            )
+                        }
+                        LocationTransferResult(
+                            succeeded = true,
+                            targetLocation = cleanLoc,
+                            movedIds = listOf(id),
+                            message = "موقعیت «${snapshot.title}» به «$cleanLoc» انتقال یافت."
+                        )
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: LocationTransferAbortException) {
+                LocationTransferResult(
+                    succeeded = false,
+                    targetLocation = cleanLoc,
+                    blockedIds = e.blockedIds,
+                    missingIds = e.missingIds,
+                    message = e.userMessage
+                )
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateInventoryItemLocation failed: ${e::class.java.simpleName}")
+                LocationTransferResult(
+                    succeeded = false,
+                    targetLocation = cleanLoc,
+                    blockedIds = listOf(id),
+                    message = "⛔ خطا در انتقال موقعیت کالا؛ تغییرات لغو شد."
+                )
             }
-            if (count > 0) {
-                _toastEvents.emit("$count قطعه با موفقیت به «$cleanLoc» منتقل شدند.")
-            } else if (skippedBlockedCount > 0) {
-                _toastEvents.emit("⛔ انتقال گروهی فقط برای قطعات فعال با وضعیت «موجود» مجاز است.")
+            notifyLocationTransferResult(result, onResult)
+        }
+    }
+
+    fun updateMultipleItemsLocation(
+        ids: List<Long>,
+        newLocation: String,
+        onResult: ((LocationTransferResult) -> Unit)? = null
+    ) {
+        val cleanLoc = newLocation.trim()
+        val distinctIds = ids.distinct()
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!ensureDbCompatible()) {
+                notifyLocationTransferResult(
+                    LocationTransferResult(
+                        succeeded = false,
+                        targetLocation = cleanLoc
+                    ),
+                    onResult
+                )
+                return@launch
             }
+            if (distinctIds.isEmpty()) {
+                notifyLocationTransferResult(
+                    LocationTransferResult(
+                        succeeded = false,
+                        targetLocation = cleanLoc,
+                        message = "⛔ هیچ قلمی برای انتقال انتخاب نشده است."
+                    ),
+                    onResult
+                )
+                return@launch
+            }
+            if (cleanLoc !in com.example.data.db.GoldItemEntity.ALL_LOCATIONS) {
+                notifyLocationTransferResult(
+                    LocationTransferResult(
+                        succeeded = false,
+                        targetLocation = cleanLoc,
+                        message = "⛔ موقعیت انتخاب‌شده معتبر نیست."
+                    ),
+                    onResult
+                )
+                return@launch
+            }
+            val result = try {
+                financialMutex.withLock {
+                    db.withTransaction {
+                        val snapshotsById = distinctIds
+                            .chunked(500)
+                            .flatMap { chunk -> inventoryDao.getLocationSnapshotsByIds(chunk) }
+                            .associateBy { it.id }
+
+                        val missingIds = mutableListOf<Long>()
+                        val blockedIds = mutableListOf<Long>()
+                        val alreadyAtTargetIds = mutableListOf<Long>()
+                        val idsToMove = mutableListOf<Long>()
+
+                        distinctIds.forEach { targetId ->
+                            val snapshot = snapshotsById[targetId]
+                            when {
+                                snapshot == null -> missingIds.add(targetId)
+                                !snapshot.isActive || snapshot.status != com.example.data.db.GoldItemEntity.STATUS_AVAILABLE ->
+                                    blockedIds.add(targetId)
+                                snapshot.location == cleanLoc -> alreadyAtTargetIds.add(targetId)
+                                else -> idsToMove.add(targetId)
+                            }
+                        }
+
+                        if (missingIds.isNotEmpty() || blockedIds.isNotEmpty()) {
+                            val reasonMsg = when {
+                                blockedIds.isNotEmpty() && missingIds.isNotEmpty() ->
+                                    "⛔ انتقال گروهی لغو شد: برخی اقلام ناموجود یا غیرمجاز هستند و هیچ تغییری اعمال نشد."
+                                missingIds.isNotEmpty() ->
+                                    "⛔ انتقال گروهی لغو شد: ${missingIds.size} قلم در انبار یافت نشد و هیچ تغییری اعمال نشد."
+                                else ->
+                                    "⛔ انتقال گروهی فقط برای قطعات فعال با وضعیت «موجود» مجاز است؛ عملیات لغو شد."
+                            }
+                            return@withTransaction LocationTransferResult(
+                                succeeded = false,
+                                targetLocation = cleanLoc,
+                                alreadyAtTargetIds = alreadyAtTargetIds.toList(),
+                                blockedIds = blockedIds.toList(),
+                                missingIds = missingIds.toList(),
+                                message = reasonMsg
+                            )
+                        }
+
+                        if (idsToMove.isEmpty()) {
+                            return@withTransaction LocationTransferResult(
+                                succeeded = true,
+                                targetLocation = cleanLoc,
+                                movedIds = emptyList(),
+                                alreadyAtTargetIds = alreadyAtTargetIds.toList(),
+                                message = "همه اقلام انتخاب‌شده از قبل در «$cleanLoc» قرار دارند."
+                            )
+                        }
+
+                        var totalUpdated = 0
+                        idsToMove.chunked(500).forEachIndexed { chunkIndex, chunk ->
+                            onBeforeLocationChunkUpdateForTest?.invoke(chunkIndex, chunk)
+                            val updatedInChunk = inventoryDao.updateLocationByIdsIfAvailable(
+                                ids = chunk,
+                                newLocation = cleanLoc,
+                                availableStatus = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE
+                            )
+                            if (updatedInChunk != chunk.size) {
+                                throw LocationTransferAbortException(
+                                    userMessage = "⛔ عدم تطابق ردیف‌های به‌روزرسانی‌شده در انتقال گروهی؛ تمام تغییرات لغو شد.",
+                                    blockedIds = chunk
+                                )
+                            }
+                            totalUpdated += updatedInChunk
+                        }
+
+                        if (totalUpdated != idsToMove.size) {
+                            throw LocationTransferAbortException(
+                                userMessage = "⛔ عدم تطابق نهایی ردیف‌های منتقل‌شده؛ عملیات لغو شد.",
+                                blockedIds = idsToMove.toList()
+                            )
+                        }
+
+                        val successMessage = if (alreadyAtTargetIds.isEmpty()) {
+                            "${idsToMove.size} قطعه با موفقیت به «$cleanLoc» منتقل شدند."
+                        } else {
+                            "${idsToMove.size} قطعه به «$cleanLoc» منتقل شدند (${alreadyAtTargetIds.size} قطعه از قبل در مقصد بود)."
+                        }
+
+                        LocationTransferResult(
+                            succeeded = true,
+                            targetLocation = cleanLoc,
+                            movedIds = idsToMove.toList(),
+                            alreadyAtTargetIds = alreadyAtTargetIds.toList(),
+                            message = successMessage
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: LocationTransferAbortException) {
+                LocationTransferResult(
+                    succeeded = false,
+                    targetLocation = cleanLoc,
+                    blockedIds = e.blockedIds,
+                    missingIds = e.missingIds,
+                    message = e.userMessage
+                )
+            } catch (e: Exception) {
+                Log.e("GoldCalculatorViewModel", "updateMultipleItemsLocation failed: ${e::class.java.simpleName}")
+                LocationTransferResult(
+                    succeeded = false,
+                    targetLocation = cleanLoc,
+                    blockedIds = distinctIds,
+                    message = "⛔ خطا در انتقال گروهی موقعیت؛ تمام تغییرات به حالت قبل بازگردانده شد."
+                )
+            }
+            notifyLocationTransferResult(result, onResult)
         }
     }
 
