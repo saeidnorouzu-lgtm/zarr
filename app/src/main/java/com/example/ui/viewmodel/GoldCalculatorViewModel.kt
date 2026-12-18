@@ -177,6 +177,7 @@ data class CalculatorUiState(
     val lastMarketUpdateTime: String = "",
     val lastMarketUpdateDateLabel: String = "",
     val hasCachedMarketPrices: Boolean = false,
+    val isMarketPricesLoadedFromDb: Boolean = false,
     val showDuplicateAssetConfirmDialog: Boolean = false,
     val pendingAssetToSave: CalculationEntity? = null,
     val activeAdvertise: AdvertiseItem? = null,
@@ -971,7 +972,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
      */
     private fun loadCachedPricesFromDb() {
         viewModelScope.launch(Dispatchers.IO) {
-            if (!ensureDbCompatible()) return@launch
+            if (!ensureDbCompatible()) {
+                _uiState.update { it.copy(isMarketPricesLoadedFromDb = true) }
+                return@launch
+            }
             try {
                 val cachedList = marketPriceDao.getAllPrices()
                 if (cachedList.isNotEmpty()) {
@@ -980,7 +984,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     val updatedItems = currentItems.map { item ->
                         val key = item.symbolKey.ifEmpty { item.id }
                         val cached = cachedMap[key]
-                        if (cached != null && cached.price > 0) {
+                            ?: when (key) {
+                                "gold18" -> cachedMap["gold_18k"]
+                                "gold24" -> cachedMap["geram24"] ?: cachedMap["gold_24k"]
+                                else -> null
+                            }
+                        if (cached != null && cached.price.isFinite() && cached.price > 0.0) {
                             val pts = if (cached.sparklinePoints.isNotBlank()) {
                                 cached.sparklinePoints.split(",").mapNotNull { it.trim().toFloatOrNull() }
                             } else emptyList()
@@ -1003,7 +1012,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }
 
                     val latestCachedTs = cachedList
-                        .filter { it.price > 0 }
+                        .filter { it.price.isFinite() && it.price > 0.0 }
                         .maxOfOrNull { maxOf(it.fetchTimestamp, it.sourceTimestamp, it.lastUpdatedTimestamp) }
                         ?: 0L
                     val (cachedDateLabel, cachedTimeLabel) = if (latestCachedTs > 1577836800000L) {
@@ -1024,11 +1033,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             marketItems = updatedItems,
                             lastMarketUpdateTime = cachedTimeLabel.ifBlank { state.lastMarketUpdateTime },
                             lastMarketUpdateDateLabel = cachedDateLabel.ifBlank { state.lastMarketUpdateDateLabel },
-                            hasCachedMarketPrices = updatedItems.any { it.price > 0 && it.status == PriceStatus.STALE }
+                            hasCachedMarketPrices = updatedItems.any { it.price.isFinite() && it.price > 0.0 && it.status == PriceStatus.STALE },
+                            isMarketPricesLoadedFromDb = true
                         )
                     }
                     // محاسبه مجدد فرمول‌ها با مقادیر فعلی
                     calculateNow()
+                } else {
+                    _uiState.update { it.copy(isMarketPricesLoadedFromDb = true) }
                 }
 
                 val isOnline = NetworkUtils.isNetworkAvailable(getApplication())
@@ -1040,6 +1052,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 throw e
             } catch (e: Exception) {
                 // در صورت بروز خطا، داده‌های فعلی حفظ می‌شوند
+                _uiState.update { it.copy(isMarketPricesLoadedFromDb = true) }
                 Log.w("GoldCalculatorViewModel", "Failed loading cached market prices: ${e::class.java.simpleName}")
             }
         }
@@ -1175,7 +1188,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
                 for ((item, resp) in fetchResults) {
                     val symKey = item.symbolKey.ifEmpty { item.id }
-                    if (resp.isSuccess && resp.latestPrice > 0) {
+                    if (resp.isSuccess && resp.latestPrice.isFinite() && resp.latestPrice > 0.0) {
                         successCount++
                         // زمان نقل‌قول منبع (اگر از سرور نیامده باشد، صفر ثبت می‌شود و زمان حال فرض نمی‌شود)
                         val sourceTs = resp.latestQuoteTimestamp ?: 0L

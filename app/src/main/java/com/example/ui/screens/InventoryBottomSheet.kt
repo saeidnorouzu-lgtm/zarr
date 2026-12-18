@@ -133,6 +133,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.util.InventoryReportUtil
+import com.example.data.util.InventoryValuationGenerationGuard
+import com.example.data.util.InventoryValuationResult
+import com.example.data.util.InventoryValuationStatus
+import com.example.data.util.InventoryValuationUtil
 import com.example.data.util.ShareUtil
 import com.example.ui.components.IngotWeightSpinner
 import java.util.Calendar
@@ -416,6 +420,7 @@ fun InventoryBottomSheet(
 
     // محاسبه تک‌گذری آمارهای انبار و شمارنده‌های دسته‌بندی روی Dispatchers.Default (بدون مسدود کردن Main Thread)
     var statsSnapshot by remember { mutableStateOf(InventoryStatsSnapshot()) }
+    var hasComputedInventoryStats by remember { mutableStateOf(false) }
     LaunchedEffect(
         allInventory,
         uiState.inventoryStatusFilter,
@@ -428,6 +433,7 @@ fun InventoryBottomSheet(
             locationFilter = uiState.inventoryLocationFilter,
             categories = uiState.inventoryCategories
         )
+        hasComputedInventoryStats = true
     }
 
     // محاسبه O(N + M) اقلام داخل سبد فروش و مسدودیت حذف به صورت صفحه‌بندی‌شده بدون بارگذاری ۵۰٬۰۰۰ فاکتور در Compose State
@@ -466,66 +472,67 @@ fun InventoryBottomSheet(
     val categoryAllCount = statsSnapshot.categoryAllCount
     val categoryCounts = statsSnapshot.categoryCounts
     val availableWeight = statsSnapshot.availableWeight
-    // ارزش تخمینی موجودی انبار با نرخ روز از حافظه (بدون درخواست شبکه و بر اساس نوع طلا، عیار و نوع سکه)
-    val estimatedInventoryValue = remember(physicallyPresentItems, uiState.marketItems, uiState.goldPriceInput, uiState.goldType) {
-        val live18kFromMarket = uiState.marketItems.firstOrNull {
-            it.id == "gold18" || it.id == "gold_18k" || it.symbolKey == "gold18" || it.symbolKey == "gold_18k"
-        }?.price?.takeIf { it > 0.0 }?.let { com.example.data.util.MoneyMath.tomanFromDoubleOrZero(it) }
-        val fallbackCalc18k = if (uiState.goldType != GoldType.COIN) {
-            PersianFormatters.parseToman(uiState.goldPriceInput).takeIf { it > 0L }
-        } else null
-        val gold18kPerGram: Long = live18kFromMarket ?: fallbackCalc18k ?: 23_100_000L
-
-        val live24kFromMarket: Long = uiState.marketItems.firstOrNull {
-            it.id == "geram24" || it.id == "gold24" || it.id == "gold_24k" || it.symbolKey == "geram24" || it.symbolKey == "gold24"
-        }?.price?.takeIf { it > 0.0 }?.let { com.example.data.util.MoneyMath.tomanFromDoubleOrZero(it) }
-            ?: com.example.data.util.MoneyMath.toToman(
-                com.example.data.util.MoneyMath.bd(gold18kPerGram)
-                    .multiply(com.example.data.util.MoneyMath.CARAT_999_BD)
-                    .divide(com.example.data.util.MoneyMath.CARAT_750_BD, com.example.data.util.MoneyMath.DIVISION_SCALE, com.example.data.util.MoneyMath.ROUNDING_MODE)
+    // ارزش‌گذاری ایمن و غیرهم‌زمان موجودی انبار روی Dispatchers.Default صرفاً با قیمت‌های واقعی نمادها
+    // (بدون وابستگی به ورودی دستی ماشین‌حساب، بدون نرخ فرضی و با محافظت در برابر بازنویسی نتیجه قدیمی)
+    val valuationGenerationGuard = remember { InventoryValuationGenerationGuard() }
+    var valuationFreshnessTick by remember { mutableStateOf(0L) }
+    var inventoryValuation by remember {
+        mutableStateOf(
+            InventoryValuationResult(
+                status = InventoryValuationStatus.LOADING,
+                totalValueToman = null,
+                pricedItemCount = 0,
+                unpricedItemCount = 0,
+                totalItemCount = 0,
+                pricedUnitCount = 0,
+                unpricedUnitCount = 0,
+                totalUnitCount = 0,
+                usesStalePrice = false,
+                oldestEffectiveTimestampMs = null,
+                newestEffectiveTimestampMs = null
             )
-
-        fun resolveLiveCoinUnitPrice(item: GoldItemEntity): Long {
-            val coinType = CoinType.resolve(title = item.title, carat = item.carat) ?: CoinType.EMAMI
-            val marketCoinPrice = CoinType.findMarketItem(coinType, uiState.marketItems)
-                ?.price
-                ?.takeIf { it > 0.0 }
-                ?.let { com.example.data.util.MoneyMath.tomanFromDoubleOrZero(it) }
-
-            return marketCoinPrice
-                ?: item.purchasePricePerGram.takeIf { it > 0L }
-                ?: coinType.defaultPrice
-        }
-
-        physicallyPresentItems.sumOf { item ->
-            if (InventoryStockChecker.isStandardBankCoin(item)) {
-                val qty = InventoryStockChecker.resolveInventoryUnitCount(item)
-                resolveLiveCoinUnitPrice(item) * qty.toLong()
-            } else {
-                val itemNetWeight = InventoryStockChecker.resolveEffectiveNetWeight(item)
-                val defaultCarat = when {
-                    item.goldType.equals("GOLD_24K", ignoreCase = true) ||
-                        item.goldType.equals("GOLD_INGOT", ignoreCase = true) ||
-                        item.goldType.contains("۲۴") ||
-                        item.goldType.contains("شمش") ||
-                        item.title.contains("۲۴") ||
-                        item.title.contains("شمش") -> 999
-                    else -> 750
-                }
-                val effectiveCarat = if (item.carat > 0) item.carat else defaultCarat
-                val ratePerGramBd = if (effectiveCarat >= 990) {
-                    com.example.data.util.MoneyMath.bd(live24kFromMarket)
-                        .multiply(com.example.data.util.MoneyMath.bd(effectiveCarat))
-                        .divide(com.example.data.util.MoneyMath.CARAT_999_BD, com.example.data.util.MoneyMath.DIVISION_SCALE, com.example.data.util.MoneyMath.ROUNDING_MODE)
-                } else {
-                    com.example.data.util.MoneyMath.bd(gold18kPerGram)
-                        .multiply(com.example.data.util.MoneyMath.bd(effectiveCarat))
-                        .divide(com.example.data.util.MoneyMath.CARAT_750_BD, com.example.data.util.MoneyMath.DIVISION_SCALE, com.example.data.util.MoneyMath.ROUNDING_MODE)
-                }
-                com.example.data.util.MoneyMath.toToman(
-                    com.example.data.util.MoneyMath.bdStrict(itemNetWeight, "وزن خالص کالا").multiply(ratePerGramBd)
+        )
+    }
+    LaunchedEffect(
+        physicallyPresentItems,
+        uiState.marketItems,
+        uiState.isMarketPricesLoadedFromDb,
+        hasComputedInventoryStats,
+        valuationFreshnessTick
+    ) {
+        valuationGenerationGuard.computeIfLatest(
+            compute = {
+                InventoryValuationUtil.calculateValuation(
+                    physicallyPresentItems = physicallyPresentItems,
+                    marketItems = uiState.marketItems,
+                    isMarketPricesLoaded = uiState.isMarketPricesLoadedFromDb,
+                    isInventoryStatsReady = hasComputedInventoryStats
                 )
+            },
+            onCommit = { latestResult ->
+                inventoryValuation = latestResult
             }
+        )
+    }
+    // در صورت باز ماندن صفحه و گذر از مرز تازگی ۲ ساعته، وضعیت زنده به‌طور خودکار به کش/قدیمی بازبینی می‌شود
+    val oldestLiveTimestampForExpiry = if (
+        inventoryValuation.hasPricedValue &&
+        !inventoryValuation.usesStalePrice &&
+        inventoryValuation.oldestEffectiveTimestampMs != null
+    ) {
+        inventoryValuation.oldestEffectiveTimestampMs
+    } else {
+        null
+    }
+    LaunchedEffect(oldestLiveTimestampForExpiry) {
+        if (oldestLiveTimestampForExpiry != null) {
+            val remainingMs = (
+                oldestLiveTimestampForExpiry +
+                    GoldCalculatorViewModel.FRESHNESS_LIMIT_MS -
+                    System.currentTimeMillis()
+                ).coerceAtLeast(1_000L)
+            kotlinx.coroutines.delay(remainingMs)
+            valuationFreshnessTick++
         }
     }
 
@@ -660,37 +667,13 @@ fun InventoryBottomSheet(
                 }
             }
 
-            // روبان فشرده آمار کلیدی موجودی انبار (ارتفاع بسیار بهینه)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 2.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.cardElevated)
-                    .border(1.dp, colors.cardBorder, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("موجود:", fontSize = 10.5.sp, color = colors.textSecondary)
-                    Text("${PersianFormatters.toPersianDigits(availableCount.toString())} عدد", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = EmeraldGlow)
-                }
-
-                Box(modifier = Modifier.width(1.dp).height(14.dp).background(colors.cardBorder))
-
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("وزن خالص:", fontSize = 10.5.sp, color = colors.textSecondary)
-                    Text("${PersianFormatters.formatWeight(availableWeight)}g", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = GoldPrimary)
-                }
-
-                Box(modifier = Modifier.width(1.dp).height(14.dp).background(colors.cardBorder))
-
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("ارزش تخمینی:", fontSize = 10.5.sp, color = colors.textSecondary)
-                    Text("${PersianFormatters.formatCurrency(estimatedInventoryValue)} ت", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = colors.textPrimary)
-                }
-            }
+            // روبان فشرده آمار کلیدی موجودی انبار (ارتفاع بسیار بهینه با نمایش شفاف وضعیت ارزش‌گذاری)
+            InventoryStatsSummaryBanner(
+                availableCount = availableCount,
+                availableWeight = availableWeight,
+                valuation = inventoryValuation,
+                colors = colors
+            )
 
             // سطر ۴ عملیات اصلی انبار در یک ردیف فشرده یکپارچه
             Row(
