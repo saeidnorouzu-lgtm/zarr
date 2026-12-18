@@ -427,14 +427,32 @@ object PriceAlertManager {
                         null
                     }
 
-                    if (chartData != null && chartData.isSuccess && chartData.latestPrice > 0.0 && chartData.latestPrice.isFinite()) {
-                        val fetchTs = clockMsProvider()
-                        val srcTs = chartData.latestQuoteTimestamp ?: 0L
+                    val fetchTs = clockMsProvider()
+                    val decision = if (chartData != null) {
+                        com.example.data.util.InventoryValuationUtil.validateIncomingMarketQuote(
+                            expectedSymbolKey = symbolKey,
+                            responseSymbol = chartData.symbol,
+                            isSuccess = chartData.isSuccess,
+                            incomingPrice = chartData.latestPrice,
+                            incomingChangePercent = chartData.changePercent,
+                            incomingPoints = chartData.points,
+                            incomingSourceTimestamp = chartData.latestQuoteTimestamp,
+                            existingPrice = cachedDbEntity?.price,
+                            existingSourceTimestamp = cachedDbEntity?.sourceTimestamp,
+                            existingFetchTimestamp = cachedDbEntity?.fetchTimestamp,
+                            nowMs = fetchTs
+                        )
+                    } else {
+                        null
+                    }
+
+                    if (chartData != null && decision != null && decision.accepted) {
+                        val srcTs = decision.normalizedSourceTimestamp
                         val isFreshQuote = com.example.ui.viewmodel.GoldCalculatorViewModel.isPriceFresh(srcTs, fetchTs)
 
                         if (isFreshQuote) {
                             latestVerifiedFreshPrices[symbolKey] = VerifiedQuote(
-                                price = chartData.latestPrice,
+                                price = decision.sanitizedPrice,
                                 sourceTimestamp = srcTs
                             )
                         } else {
@@ -444,10 +462,10 @@ object PriceAlertManager {
                             )
                         }
 
-                        // ذخیره در دیتابیس با Timestamp صادقانه جهت نمایش آفلاین (بدون جعل تازگی)
+                        // ذخیره در دیتابیس با Timestamp صادقانه جهت نمایش آفلاین (بدون جعل تازگی و بدون بازنویسی قیمت جدیدتر)
                         try {
-                            val sparkStr = if (chartData.points.isNotEmpty()) {
-                                chartData.points.joinToString(",")
+                            val sparkStr = if (decision.sanitizedPoints.isNotEmpty()) {
+                                decision.sanitizedPoints.joinToString(",")
                             } else {
                                 cachedDbEntity?.sparklinePoints.orEmpty()
                             }
@@ -455,9 +473,9 @@ object PriceAlertManager {
                                 MarketPriceEntity(
                                     symbolKey = symbolKey,
                                     title = chartData.symbolTitle?.takeIf { it.isNotBlank() } ?: cachedDbEntity?.title ?: symbolKey,
-                                    price = chartData.latestPrice,
-                                    priceFormatted = PersianFormatters.formatCurrency(chartData.latestPrice),
-                                    changePercent = chartData.changePercent,
+                                    price = decision.sanitizedPrice,
+                                    priceFormatted = PersianFormatters.formatCurrency(decision.sanitizedPrice),
+                                    changePercent = decision.sanitizedChangePercent,
                                     sparklinePoints = sparkStr,
                                     currency = cachedDbEntity?.currency ?: "تومان",
                                     lastUpdatedTimestamp = srcTs,
@@ -469,8 +487,8 @@ object PriceAlertManager {
                             Log.w(TAG, "Failed updating DB with fetched price: ${e.message}")
                         }
                     } else {
-                        // در صورت قطع شبکه یا خطای API، قیمت کش‌شده دیتابیس هرگز برای فعال کردن هشدار استفاده نمی‌شود
-                        Log.d(TAG, "No live fresh price for $symbolKey; keeping alerts active without triggering on stale cache.")
+                        // در صورت قطع شبکه، خطای API یا پاسخ قدیمی‌تر/نامعتبر، قیمت جدیدتر دیتابیس حفظ شده و هشدار فعال نمی‌شود
+                        Log.d(TAG, "No valid newer live price for $symbolKey (reason=${decision?.reason}); preserving DB cache.")
                     }
                 }
             }

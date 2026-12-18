@@ -8,6 +8,7 @@ import com.example.data.db.ChequeEntity
 import com.example.data.db.CustomerCreditEntity
 import com.example.data.db.CustomerEntity
 import com.example.data.db.GoldItemEntity
+import com.example.data.db.InventoryPartEventEntity
 import com.example.data.db.MeltBatchEntity
 import com.example.data.db.PriceAlertEntity
 import com.example.data.db.SalesInvoiceEntity
@@ -53,6 +54,7 @@ internal object BackupJsonStreamWriter {
         val meltBatchesCount: Int
         val chequesCount: Int
         val priceAlertsCount: Int
+        val inventoryPartEventsCount: Int get() = 0
         val storeSettings: DataBackupManager.StoreBackupSettings?
 
         suspend fun forEachCustomer(action: suspend (CustomerEntity) -> Unit)
@@ -62,6 +64,7 @@ internal object BackupJsonStreamWriter {
         suspend fun forEachMeltBatch(action: suspend (MeltBatchEntity) -> Unit)
         suspend fun forEachCheque(action: suspend (ChequeEntity) -> Unit)
         suspend fun forEachPriceAlert(action: suspend (PriceAlertEntity) -> Unit)
+        suspend fun forEachInventoryPartEvent(action: suspend (InventoryPartEventEntity) -> Unit) {}
     }
 
     class ListBackupSource(
@@ -72,7 +75,8 @@ internal object BackupJsonStreamWriter {
         private val meltBatches: List<MeltBatchEntity>,
         private val cheques: List<ChequeEntity>,
         private val priceAlerts: List<PriceAlertEntity>,
-        override val storeSettings: DataBackupManager.StoreBackupSettings?
+        override val storeSettings: DataBackupManager.StoreBackupSettings?,
+        private val inventoryPartEvents: List<InventoryPartEventEntity> = emptyList()
     ) : StreamingBackupSource {
         override val customersCount: Int get() = customers.size
         override val invoicesCount: Int get() = invoices.size
@@ -81,6 +85,7 @@ internal object BackupJsonStreamWriter {
         override val meltBatchesCount: Int get() = meltBatches.size
         override val chequesCount: Int get() = cheques.size
         override val priceAlertsCount: Int get() = priceAlerts.size
+        override val inventoryPartEventsCount: Int get() = inventoryPartEvents.size
 
         override suspend fun forEachCustomer(action: suspend (CustomerEntity) -> Unit) {
             for (c in customers) action(c)
@@ -109,6 +114,10 @@ internal object BackupJsonStreamWriter {
         override suspend fun forEachPriceAlert(action: suspend (PriceAlertEntity) -> Unit) {
             for (al in priceAlerts) action(al)
         }
+
+        override suspend fun forEachInventoryPartEvent(action: suspend (InventoryPartEventEntity) -> Unit) {
+            for (ev in inventoryPartEvents) action(ev)
+        }
     }
 
     /**
@@ -125,7 +134,8 @@ internal object BackupJsonStreamWriter {
         override val chequesCount: Int,
         override val priceAlertsCount: Int,
         override val storeSettings: DataBackupManager.StoreBackupSettings?,
-        private val pageSize: Int = 500
+        private val pageSize: Int = 500,
+        override val inventoryPartEventsCount: Int = 0
     ) : StreamingBackupSource {
         override suspend fun forEachCustomer(action: suspend (CustomerEntity) -> Unit) {
             var lastId = 0L
@@ -197,6 +207,17 @@ internal object BackupJsonStreamWriter {
             var lastId = 0L
             while (true) {
                 val page = db.priceAlertDao().getAlertsPage(lastId, pageSize)
+                if (page.isEmpty()) break
+                for (row in page) action(row)
+                lastId = page.last().id
+                if (page.size < pageSize) break
+            }
+        }
+
+        override suspend fun forEachInventoryPartEvent(action: suspend (InventoryPartEventEntity) -> Unit) {
+            var lastId = 0L
+            while (true) {
+                val page = db.inventoryPartEventDao().getEventsPage(lastId, pageSize)
                 if (page.isEmpty()) break
                 for (row in page) action(row)
                 lastId = page.last().id
@@ -286,7 +307,8 @@ internal object BackupJsonStreamWriter {
             source.customerCreditsCount.toLong() +
             source.meltBatchesCount.toLong() +
             source.chequesCount.toLong() +
-            source.priceAlertsCount.toLong()
+            source.priceAlertsCount.toLong() +
+            source.inventoryPartEventsCount.toLong()
 
         if (maxTotalRecords > 0 && declaredTotalRecords > maxTotalRecords.toLong()) {
             throw IllegalStateException(
@@ -510,7 +532,8 @@ internal object BackupJsonStreamWriter {
                 source.customerCreditsCount +
                 source.meltBatchesCount +
                 source.chequesCount +
-                source.priceAlertsCount
+                source.priceAlertsCount +
+                source.inventoryPartEventsCount
             ).coerceAtLeast(1)
 
         var recordsWritten = 0
@@ -543,6 +566,7 @@ internal object BackupJsonStreamWriter {
         writer.name("meltBatchesCount").value(source.meltBatchesCount)
         writer.name("chequesCount").value(source.chequesCount)
         writer.name("priceAlertsCount").value(source.priceAlertsCount)
+        writer.name("inventoryPartEventsCount").value(source.inventoryPartEventsCount)
 
         // ۱. مشتریان
         writer.name("customers").beginArray()
@@ -795,6 +819,39 @@ internal object BackupJsonStreamWriter {
             writer.name("triggeredAt").value(al.triggeredAt ?: -1L)
             writer.name("lastTriggeredPrice").value(safeDouble(al.lastTriggeredPrice ?: -1.0))
             writer.name("note").value(al.note)
+            writer.endObject()
+        }
+        writer.endArray()
+
+        // ۷-ب. تاریخچه کامل رویدادهای پارت‌های انبار (Append-only Audit Log)
+        writer.name("inventoryPartEvents").beginArray()
+        source.forEachInventoryPartEvent { ev ->
+            tickRecord()
+            writer.beginObject()
+            writer.name("id").value(ev.id)
+            writer.name("itemId").value(ev.itemId)
+            writer.name("familyId").value(ev.familyId)
+            writer.name("barcode").value(ev.barcode)
+            writer.name("itemTitle").value(ev.itemTitle)
+            writer.name("goldType").value(ev.goldType)
+            writer.name("eventType").value(ev.eventType)
+            writer.name("timestamp").value(ev.timestamp)
+            writer.name("fromLocation").value(ev.fromLocation)
+            writer.name("toLocation").value(ev.toLocation)
+            writer.name("fromStatus").value(ev.fromStatus)
+            writer.name("toStatus").value(ev.toStatus)
+            writer.name("quantityBefore").value(ev.quantityBefore)
+            writer.name("quantityAfter").value(ev.quantityAfter)
+            writer.name("weightBefore").value(safeDouble(ev.weightBefore))
+            writer.name("weightAfter").value(safeDouble(ev.weightAfter))
+            writer.name("carat").value(ev.carat)
+            writer.name("assayNumber").value(ev.assayNumber)
+            writer.name("invoiceNumber").value(ev.invoiceNumber)
+            writer.name("relatedBatchId").value(ev.relatedBatchId)
+            writer.name("affectedSerials").value(ev.affectedSerials)
+            writer.name("changeSummary").value(ev.changeSummary)
+            writer.name("actorId").value(ev.actorId)
+            writer.name("actorName").value(ev.actorName)
             writer.endObject()
         }
         writer.endArray()

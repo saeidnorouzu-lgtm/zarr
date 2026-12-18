@@ -6,10 +6,12 @@ import com.example.data.db.ChequeEntity
 import com.example.data.db.CustomerCreditEntity
 import com.example.data.db.CustomerEntity
 import com.example.data.db.GoldItemEntity
+import com.example.data.db.InventoryPartEventEntity
 import com.example.data.db.MeltBatchEntity
 import com.example.data.db.PriceAlertEntity
 import com.example.data.db.SalesInvoiceEntity
 import com.example.data.util.GoldBarcodeUtil
+import com.example.data.util.InventoryHistoryUtil
 import com.example.data.util.ProductImageStorage
 import com.example.ui.components.PersianFormatters
 import kotlinx.coroutines.Job
@@ -43,7 +45,8 @@ internal object StreamingBackupRestoreEngine {
         val chequeIdsToCancelAlarms: List<Long>,
         val chequesToSchedule: List<ChequeEntity>,
         val hasActiveAlerts: Boolean,
-        val activeUnsettledInvoices: List<SalesInvoiceEntity>
+        val activeUnsettledInvoices: List<SalesInvoiceEntity>,
+        val restoredInventoryPartEventsCount: Int = 0
     )
 
     private fun normalizePhone(raw: String): String =
@@ -114,6 +117,7 @@ internal object StreamingBackupRestoreEngine {
         val meltBatchDao = db.meltBatchDao()
         val chequeDao = db.chequeDao()
         val priceAlertDao = db.priceAlertDao()
+        val inventoryPartEventDao = db.inventoryPartEventDao()
 
         return db.withTransaction {
             restoreCoroutineJob?.ensureActive()
@@ -133,6 +137,7 @@ internal object StreamingBackupRestoreEngine {
                 meltBatchDao.deleteAll()
                 chequeDao.deleteAllCheques()
                 priceAlertDao.deleteAllAlerts()
+                inventoryPartEventDao.deleteAllEvents()
             }
 
             // وضعیت فشرده نگاشت شناسه‌ها میان بخش‌ها (بدون نگهداری کل لیست موجودیت‌ها در RAM)
@@ -144,10 +149,15 @@ internal object StreamingBackupRestoreEngine {
             val mergeExistingLegacyByName = HashMap<String, CustomerEntity>()
 
             val invIdMap = HashMap<Long, Long>()
+            val liveInvItemIdMap = HashMap<Long, Long>()
             val parentIdByNewInvId = HashMap<Long, Long>()
             val tokenToInvId = HashMap<String, Long>()
             val childParentLinks = ArrayList<Pair<Long, Long>>() // (oldParentId, newId)
             val finalFamilyRootByNewId = HashMap<Long, Long>()
+            val orphanEventItemIdMap = HashMap<Long, Long>()
+            val orphanEventFamilyIdMap = HashMap<Long, Long>()
+            var syntheticDeletedIdInitialized = false
+            var nextSyntheticDeletedId = -1L
             var mergeInventoryLoaded = false
 
             val invoiceIdMap = HashMap<Long, Long>()
@@ -170,6 +180,9 @@ internal object StreamingBackupRestoreEngine {
             var mergeAlertsLoaded = false
             val mergeExistingAlertKeys = HashSet<String>()
 
+            var mergePartEventsLoaded = false
+            val mergeExistingPartEventKeys = HashSet<String>()
+
             var restoredCustomersCount = 0
             var restoredInventoryCount = 0
             var restoredInvoicesCount = 0
@@ -177,6 +190,7 @@ internal object StreamingBackupRestoreEngine {
             var restoredMeltBatchesCount = 0
             var restoredChequesCount = 0
             var restoredAlertsCount = 0
+            var restoredInventoryPartEventsCount = 0
 
             var customersDone = false
             var inventoryDone = false
@@ -359,7 +373,10 @@ internal object StreamingBackupRestoreEngine {
                         val newId = ids.getOrNull(i) ?: 0L
                         val (oldId, oldParentId, tokens) = oldMeta[i]
                         if (newId > 0L) {
-                            if (oldId > 0L) invIdMap[oldId] = newId
+                            if (oldId > 0L) {
+                                invIdMap[oldId] = newId
+                                liveInvItemIdMap[oldId] = newId
+                            }
                             parentIdByNewInvId[newId] = 0L
                             for (t in tokens) {
                                 tokenToInvId.putIfAbsent(t, newId)
@@ -391,6 +408,7 @@ internal object StreamingBackupRestoreEngine {
                             val matchedExistingId = tokenToInvId[conflictToken]
                             if (matchedExistingId != null && item.id > 0L) {
                                 invIdMap[item.id] = matchedExistingId
+                                liveInvItemIdMap[item.id] = matchedExistingId
                             }
                             continue
                         }
@@ -824,6 +842,108 @@ internal object StreamingBackupRestoreEngine {
                 mergeExistingAlertKeys.clear()
             }
 
+            // -----------------------------------------------------------------
+            // ۷-ب. پردازش دسته‌ای تاریخچه رویدادهای پارت‌های انبار
+            // -----------------------------------------------------------------
+            suspend fun ensureMergePartEventsLoaded() {
+                if (replaceExisting || mergePartEventsLoaded) return
+                mergePartEventsLoaded = true
+                val refs = inventoryPartEventDao.getEventMergeRefs()
+                for (ex in refs) {
+                    mergeExistingPartEventKeys.add(
+                        InventoryHistoryUtil.buildMergeKey(
+                            itemId = ex.itemId,
+                            barcode = ex.barcode,
+                            eventType = ex.eventType,
+                            timestamp = ex.timestamp,
+                            invoiceNumber = ex.invoiceNumber,
+                            fromLocation = ex.fromLocation,
+                            toLocation = ex.toLocation,
+                            affectedSerials = ex.affectedSerials,
+                            changeSummary = ex.changeSummary
+                        )
+                    )
+                }
+            }
+
+            suspend fun ensureSyntheticDeletedIdCursor() {
+                if (syntheticDeletedIdInitialized) return
+                syntheticDeletedIdInitialized = true
+                val minExisting = inventoryPartEventDao.getMinItemId() ?: 0L
+                nextSyntheticDeletedId = minOf(0L, minExisting) - 1L
+            }
+
+            suspend fun handleInventoryPartEventsBatch(batch: List<InventoryPartEventEntity>) {
+                restoreCoroutineJob?.ensureActive()
+                if (batch.isEmpty()) return
+                if (!replaceExisting) ensureMergePartEventsLoaded()
+                ensureSyntheticDeletedIdCursor()
+
+                val toInsert = ArrayList<InventoryPartEventEntity>(batch.size)
+                for (ev in batch) {
+                    // اگر پارت زنده است (در بخش inventory فایل پشتیبان وجود داشته)، به شناسه زنده جدید نگاشت می‌شود.
+                    // اگر پارت حذف‌شده است (در liveInvItemIdMap نیست)، هرگز به بارکد یا شناسه مثبت کالاهای زنده متصل نمی‌شود
+                    // و یک شناسه منفیِ یکتای بدون تداخل می‌گیرد تا تاریخچه آن فقط در تاریخچه کل حفظ شود.
+                    val liveMappedItemId = liveInvItemIdMap[ev.itemId]
+                    val mappedItemId: Long
+                    val mappedFamilyId: Long
+                    if (liveMappedItemId != null) {
+                        mappedItemId = liveMappedItemId
+                        mappedFamilyId = finalFamilyRootByNewId[liveMappedItemId]
+                            ?: invIdMap[ev.familyId]?.let { finalFamilyRootByNewId[it] ?: it }
+                            ?: liveMappedItemId
+                    } else {
+                        mappedItemId = orphanEventItemIdMap.getOrPut(ev.itemId) {
+                            val assigned = nextSyntheticDeletedId
+                            nextSyntheticDeletedId -= 1L
+                            assigned
+                        }
+                        mappedFamilyId = invIdMap[ev.familyId]?.let { finalFamilyRootByNewId[it] ?: it }
+                            ?: if (ev.familyId == ev.itemId) {
+                                mappedItemId
+                            } else {
+                                orphanEventFamilyIdMap.getOrPut(ev.familyId) {
+                                    val assigned = nextSyntheticDeletedId
+                                    nextSyntheticDeletedId -= 1L
+                                    assigned
+                                }
+                            }
+                    }
+
+                    val mergeKey = InventoryHistoryUtil.buildMergeKey(
+                        itemId = mappedItemId,
+                        barcode = ev.barcode,
+                        eventType = ev.eventType,
+                        timestamp = ev.timestamp,
+                        invoiceNumber = ev.invoiceNumber,
+                        fromLocation = ev.fromLocation,
+                        toLocation = ev.toLocation,
+                        affectedSerials = ev.affectedSerials,
+                        changeSummary = ev.changeSummary
+                    )
+                    if (!replaceExisting && mergeExistingPartEventKeys.contains(mergeKey)) continue
+                    toInsert.add(
+                        ev.copy(
+                            id = 0L,
+                            itemId = mappedItemId,
+                            familyId = mappedFamilyId
+                        )
+                    )
+                    mergeExistingPartEventKeys.add(mergeKey)
+                }
+                if (toInsert.isNotEmpty()) {
+                    inventoryPartEventDao.insertEvents(toInsert)
+                    restoredInventoryPartEventsCount += toInsert.size
+                }
+                reportBatchProgress(batch.size, "ثبت دسته‌ای تاریخچه انبار...")
+            }
+
+            fun finishInventoryPartEventsSection() {
+                mergeExistingPartEventKeys.clear()
+                orphanEventItemIdMap.clear()
+                orphanEventFamilyIdMap.clear()
+            }
+
             // =================================================================
             // اجرای جریانی (از فایل staging دیسک یا fallback از BackupPayload)
             // =================================================================
@@ -839,7 +959,7 @@ internal object StreamingBackupRestoreEngine {
                             "customers", "inventory", "cheques", "priceAlerts" -> true
                             "invoices" -> customersDone
                             "customerCredits" -> customersDone && invoicesDone
-                            "meltBatches" -> inventoryDone
+                            "meltBatches", "inventoryPartEvents" -> inventoryDone
                             else -> false
                         }
                     },
@@ -856,12 +976,23 @@ internal object StreamingBackupRestoreEngine {
                     onChequesBatch = { handleChequesBatch(it) },
                     onChequesSectionEnd = { finishChequesSection() },
                     onPriceAlertsBatch = { handleAlertsBatch(it) },
-                    onPriceAlertsSectionEnd = { finishAlertsSection() }
+                    onPriceAlertsSectionEnd = { finishAlertsSection() },
+                    onInventoryPartEventsBatch = { handleInventoryPartEventsBatch(it) },
+                    onInventoryPartEventsSectionEnd = { finishInventoryPartEventsSection() }
                 )
 
                 // اگر فایل قدیمی/دستی ترتیب استاندارد کلیدها را نداشت، بخش‌های معوق به ترتیب توپولوژیک خوانده می‌شوند
                 if (deferred.isNotEmpty()) {
-                    val topoOrder = listOf("customers", "inventory", "invoices", "customerCredits", "meltBatches", "cheques", "priceAlerts")
+                    val topoOrder = listOf(
+                        "customers",
+                        "inventory",
+                        "invoices",
+                        "customerCredits",
+                        "meltBatches",
+                        "cheques",
+                        "priceAlerts",
+                        "inventoryPartEvents"
+                    )
                     for (sec in topoOrder) {
                         if (sec !in deferred) continue
                         when (sec) {
@@ -950,6 +1081,18 @@ internal object StreamingBackupRestoreEngine {
                                 )
                                 finishAlertsSection()
                             }
+                            "inventoryPartEvents" -> {
+                                BackupJsonStreamReader.streamSingleSectionFromFile(
+                                    jsonFile = stagedBackupJsonFile,
+                                    sectionName = "inventoryPartEvents",
+                                    batchSize = RESTORE_BATCH_SIZE,
+                                    expectedSize = expectedJsonSize,
+                                    expectedSha256 = expectedJsonSha256,
+                                    itemReader = { BackupJsonStreamReader.readInventoryPartEvent(it) },
+                                    onBatch = { handleInventoryPartEventsBatch(it) }
+                                )
+                                finishInventoryPartEventsSection()
+                            }
                         }
                     }
                 }
@@ -996,6 +1139,9 @@ internal object StreamingBackupRestoreEngine {
 
                 for (chunk in p.priceAlerts.chunked(RESTORE_BATCH_SIZE)) handleAlertsBatch(chunk)
                 finishAlertsSection()
+
+                for (chunk in p.inventoryPartEvents.chunked(RESTORE_BATCH_SIZE)) handleInventoryPartEventsBatch(chunk)
+                finishInventoryPartEventsSection()
             }
 
             // ۴-ب. به‌روزرسانی ارجاعات اعتبار خرید داخل فاکتورهایی که از اعتبار استفاده کرده‌اند
@@ -1032,6 +1178,9 @@ internal object StreamingBackupRestoreEngine {
             customerIdMap.clear()
             phoneToCustomerId.clear()
             invIdMap.clear()
+            liveInvItemIdMap.clear()
+            orphanEventItemIdMap.clear()
+            orphanEventFamilyIdMap.clear()
             tokenToInvId.clear()
             finalFamilyRootByNewId.clear()
             invoiceIdMap.clear()
@@ -1149,7 +1298,8 @@ internal object StreamingBackupRestoreEngine {
                 chequeIdsToCancelAlarms = chequeIdsToCancelAlarms.distinct(),
                 chequesToSchedule = chequesToSchedule,
                 hasActiveAlerts = hasActiveAlerts,
-                activeUnsettledInvoices = activeDueReminderInvoices
+                activeUnsettledInvoices = activeDueReminderInvoices,
+                restoredInventoryPartEventsCount = restoredInventoryPartEventsCount
             )
         }
     }

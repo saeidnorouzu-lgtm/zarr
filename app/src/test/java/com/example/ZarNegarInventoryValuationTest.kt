@@ -3,7 +3,14 @@ package com.example
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Looper
+import com.example.widget.WidgetDataSyncHelper
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import org.robolectric.shadows.ShadowNetworkCapabilities
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
@@ -178,6 +185,49 @@ class ZarNegarInventoryValuationTest {
             Shadows.shadowOf(cm).setNetworkCapabilities(active, null)
         }
         assertFalse("شبکه باید در حالت تست آفلاین قطع باشد", NetworkUtils.isNetworkAvailable(app))
+    }
+
+    private fun setOnlineNetwork() {
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val active = cm.activeNetwork
+        assertNotNull("شبکه فعال Robolectric باید موجود باشد", active)
+        val caps = ShadowNetworkCapabilities.newInstance()
+        Shadows.shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        Shadows.shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        Shadows.shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        Shadows.shadowOf(cm).setNetworkCapabilities(active!!, caps)
+        assertTrue("شبکه باید در حالت تست آنلاین متصل باشد", NetworkUtils.isNetworkAvailable(app))
+    }
+
+    private fun startLocalChartServer(
+        handler: (symbol: String, period: String) -> Pair<Int, String>
+    ): HttpServer {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 32)
+        server.executor = Executors.newFixedThreadPool(8)
+        server.createContext("/ap.php") { exchange ->
+            try {
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val params = query.split("&").mapNotNull { part ->
+                    val idx = part.indexOf('=')
+                    if (idx > 0) part.substring(0, idx) to part.substring(idx + 1) else null
+                }.toMap()
+                val sym = params["symbol"].orEmpty()
+                val period = params["period"].orEmpty()
+                val (code, body) = handler(sym, period)
+                val bytes = body.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+                exchange.sendResponseHeaders(code, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    exchange.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        server.start()
+        return server
     }
 
     private fun waitUntil(timeoutMs: Long = 8_000L, condition: () -> Boolean) {
@@ -1817,6 +1867,371 @@ class ZarNegarInventoryValuationTest {
                 (completeLabelBounds.right <= completeValueBounds.left + 1f ||
                     completeValueBounds.right <= completeLabelBounds.left + 1f)
         )
+    }
+
+    // =========================================================================
+    // سناریو ۳۴: جلوگیری از جایگزینی قیمت جدیدتر با قیمت قدیمی‌تر یا بدون timestamp سرور
+    //             در منطق مشترک و مسیر یکپارچه ViewModel + Room
+    // =========================================================================
+    @Test
+    fun t34_olderServerQuoteNeverOverwritesNewerSavedPriceInViewModelAndRoom() {
+        val nowMs = System.currentTimeMillis()
+        val newerTs = nowMs - 5 * 60 * 1000L
+        val olderTs = nowMs - 45 * 60 * 1000L
+        val futureTs = nowMs + 60 * 60 * 1000L
+
+        // ۱. آزمون واحد قواعد validateIncomingMarketQuote
+        val olderDecision = InventoryValuationUtil.validateIncomingMarketQuote(
+            expectedSymbolKey = "gold18",
+            responseSymbol = "gold18",
+            isSuccess = true,
+            incomingPrice = 6_500_000.0,
+            incomingChangePercent = -1.5,
+            incomingPoints = listOf(6_500_000f),
+            incomingSourceTimestamp = olderTs,
+            existingPrice = 7_900_000.0,
+            existingSourceTimestamp = newerTs,
+            existingFetchTimestamp = nowMs,
+            nowMs = nowMs
+        )
+        assertFalse(olderDecision.accepted)
+        assertEquals(
+            InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_OLDER_THAN_EXISTING,
+            olderDecision.reason
+        )
+
+        val missingTsDecision = InventoryValuationUtil.validateIncomingMarketQuote(
+            expectedSymbolKey = "coin",
+            responseSymbol = "coin",
+            isSuccess = true,
+            incomingPrice = 70_000_000.0,
+            incomingChangePercent = 0.0,
+            incomingPoints = emptyList(),
+            incomingSourceTimestamp = 0L,
+            existingPrice = 88_000_000.0,
+            existingSourceTimestamp = newerTs,
+            existingFetchTimestamp = nowMs,
+            nowMs = nowMs
+        )
+        assertFalse(missingTsDecision.accepted)
+        assertEquals(
+            InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_MISSING_TIMESTAMP_VS_EXISTING,
+            missingTsDecision.reason
+        )
+
+        val futureDecision = InventoryValuationUtil.validateIncomingMarketQuote(
+            expectedSymbolKey = "gold18",
+            responseSymbol = "gold18",
+            isSuccess = true,
+            incomingPrice = 9_900_000.0,
+            incomingChangePercent = 0.0,
+            incomingPoints = emptyList(),
+            incomingSourceTimestamp = futureTs,
+            nowMs = nowMs
+        )
+        assertFalse(futureDecision.accepted)
+        assertEquals(
+            InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_FUTURE_TIMESTAMP,
+            futureDecision.reason
+        )
+
+        val infinityDecision = InventoryValuationUtil.validateIncomingMarketQuote(
+            expectedSymbolKey = "gold18",
+            responseSymbol = "gold18",
+            isSuccess = true,
+            incomingPrice = Double.POSITIVE_INFINITY,
+            incomingChangePercent = Double.NaN,
+            incomingPoints = listOf(Float.NaN, -1f),
+            incomingSourceTimestamp = newerTs,
+            nowMs = nowMs
+        )
+        assertFalse(infinityDecision.accepted)
+        assertEquals(
+            InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_INVALID_PRICE,
+            infinityDecision.reason
+        )
+
+        val mismatchDecision = InventoryValuationUtil.validateIncomingMarketQuote(
+            expectedSymbolKey = "gold18",
+            responseSymbol = "dollar",
+            isSuccess = true,
+            incomingPrice = 90_000.0,
+            incomingChangePercent = 0.0,
+            incomingPoints = emptyList(),
+            incomingSourceTimestamp = newerTs,
+            nowMs = nowMs
+        )
+        assertFalse(mismatchDecision.accepted)
+        assertEquals(
+            InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_SYMBOL_MISMATCH,
+            mismatchDecision.reason
+        )
+
+        // ۲. آزمون یکپارچه ViewModel + Room با سرور Loopback محلی
+        runBlocking {
+            db.marketPriceDao().insertOrUpdatePrices(
+                listOf(
+                    MarketPriceEntity(
+                        symbolKey = "gold18",
+                        title = "طلای ۱۸ عیار",
+                        price = 7_900_000.0,
+                        priceFormatted = "7,900,000",
+                        changePercent = 0.5,
+                        sparklinePoints = "7850000,7900000",
+                        currency = "تومان / گرم",
+                        lastUpdatedTimestamp = newerTs,
+                        sourceTimestamp = newerTs,
+                        fetchTimestamp = newerTs
+                    ),
+                    MarketPriceEntity(
+                        symbolKey = "coin",
+                        title = "سکه امامی",
+                        price = 88_000_000.0,
+                        priceFormatted = "88,000,000",
+                        changePercent = 0.4,
+                        sparklinePoints = "87500000,88000000",
+                        currency = "تومان",
+                        lastUpdatedTimestamp = newerTs,
+                        sourceTimestamp = newerTs,
+                        fetchTimestamp = newerTs
+                    )
+                )
+            )
+        }
+
+        val serveNewerGold18 = java.util.concurrent.atomic.AtomicBoolean(false)
+        val newestTsSec = (nowMs - 60_000L) / 1000L
+        val olderTsSec = olderTs / 1000L
+
+        val server = startLocalChartServer { sym, _ ->
+            when (sym) {
+                "gold18" -> {
+                    if (!serveNewerGold18.get()) {
+                        200 to """{"success":true,"data":{"latest":{"price":6500000,"change":-2.0,"t":$olderTsSec},"points":[{"p":6500000,"t":$olderTsSec}]}}"""
+                    } else {
+                        200 to """{"success":true,"data":{"latest":{"price":8100000,"change":1.1,"t":$newestTsSec},"points":[{"p":8100000,"t":$newestTsSec}]}}"""
+                    }
+                }
+                "coin" -> {
+                    // پاسخ بدون timestamp (t=0) نباید قیمت timestampدار جدیدتر را بازنویسی کند
+                    200 to """{"success":true,"data":{"latest":{"price":71000000,"change":0.0},"points":[{"p":71000000}]}}"""
+                }
+                else -> 404 to """{"success":false,"error":"not found"}"""
+            }
+        }
+
+        try {
+            com.example.data.api.GoldChartApiClient.baseUrlOverride = "http://127.0.0.1:${server.address.port}/ap.php"
+            com.example.data.api.NetworkClientProvider.resetForTests()
+            setOnlineNetwork()
+
+            val vm = createTrackedViewModel()
+            waitUntil {
+                vm.startupState.value is StartupState.Ready &&
+                    vm.uiState.value.isMarketPricesLoadedFromDb
+            }
+            runBlocking {
+                vm.fetchLivePricesFromServer()
+            }
+
+            // قیمت جدیدتر در Room و UI باید کاملاً حفظ شده باشد
+            val goldDbAfterOld = runBlocking { db.marketPriceDao().getPriceBySymbol("gold18") }
+            val coinDbAfterNoTs = runBlocking { db.marketPriceDao().getPriceBySymbol("coin") }
+            assertEquals(7_900_000.0, goldDbAfterOld!!.price, 0.0)
+            assertEquals(newerTs, goldDbAfterOld.sourceTimestamp)
+            assertEquals(88_000_000.0, coinDbAfterNoTs!!.price, 0.0)
+            assertEquals(newerTs, coinDbAfterNoTs.sourceTimestamp)
+
+            val goldUiAfterOld = vm.uiState.value.marketItems.first { it.symbolKey == "gold18" }
+            assertEquals(7_900_000.0, goldUiAfterOld.price, 0.0)
+            assertEquals(newerTs, goldUiAfterOld.sourceTimestamp)
+
+            // اکنون سرور قیمت جدیدتر ارسال می‌کند -> باید به‌درستی جایگزین و ذخیره شود
+            serveNewerGold18.set(true)
+            runBlocking {
+                vm.fetchLivePricesFromServer()
+            }
+            val goldDbAfterNew = runBlocking { db.marketPriceDao().getPriceBySymbol("gold18") }
+            assertEquals(8_100_000.0, goldDbAfterNew!!.price, 0.0)
+            assertEquals(newestTsSec * 1000L, goldDbAfterNew.sourceTimestamp)
+            val goldUiAfterNew = vm.uiState.value.marketItems.first { it.symbolKey == "gold18" }
+            assertEquals(8_100_000.0, goldUiAfterNew.price, 0.0)
+            assertEquals(PriceStatus.VALID, goldUiAfterNew.status)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    // =========================================================================
+    // سناریو ۳۵: اعتبارسنجی کامل قیمت‌های دریافتی ویجت (رد قیمت نامعتبر، زمان آینده
+    //             و قیمت قدیمی‌تر سرور، و حفظ timestamp صادقانه در Room)
+    // =========================================================================
+    @Test
+    fun t35_widgetSyncRejectsInvalidFutureAndOlderQuotesPreservingNewerRoomCache() {
+        val nowMs = System.currentTimeMillis()
+        val existingTs = nowMs - 5 * 60 * 1000L
+        val olderTsSec = (nowMs - 60 * 60 * 1000L) / 1000L
+        val futureTsSec = (nowMs + 2 * 60 * 60 * 1000L) / 1000L
+        val freshTsSec = (nowMs - 2 * 60 * 1000L) / 1000L
+
+        runBlocking {
+            db.marketPriceDao().insertOrUpdatePrices(
+                listOf(
+                    MarketPriceEntity(
+                        symbolKey = "gold18",
+                        title = "طلای ۱۸ عیار",
+                        price = 8_200_000.0,
+                        priceFormatted = "8,200,000",
+                        changePercent = 0.8,
+                        sparklinePoints = "8150000,8200000",
+                        currency = "تومان",
+                        lastUpdatedTimestamp = existingTs,
+                        sourceTimestamp = existingTs,
+                        fetchTimestamp = existingTs
+                    ),
+                    MarketPriceEntity(
+                        symbolKey = "coin",
+                        title = "سکه امامی",
+                        price = 90_000_000.0,
+                        priceFormatted = "90,000,000",
+                        changePercent = 0.5,
+                        sparklinePoints = "89500000,90000000",
+                        currency = "تومان",
+                        lastUpdatedTimestamp = existingTs,
+                        sourceTimestamp = existingTs,
+                        fetchTimestamp = existingTs
+                    )
+                )
+            )
+        }
+
+        val server = startLocalChartServer { sym, _ ->
+            when (sym) {
+                // قیمت قدیمی‌تر سرور -> باید رد شود
+                "gold18" -> 200 to """{"success":true,"data":{"latest":{"price":7000000,"change":-1.0,"t":$olderTsSec},"points":[{"p":7000000,"t":$olderTsSec}]}}"""
+                // زمان آینده غیرمنطقی -> باید رد شود
+                "coin" -> 200 to """{"success":true,"data":{"latest":{"price":95000000,"change":2.0,"t":$futureTsSec},"points":[{"p":95000000,"t":$futureTsSec}]}}"""
+                // قیمت صفر/نامعتبر -> باید رد شود
+                "rob" -> 200 to """{"success":true,"data":{"latest":{"price":0,"change":0.0,"t":$freshTsSec},"points":[]}}"""
+                // قیمت معتبر و تازه -> باید پذیرفته و ذخیره شود
+                "mesghal" -> 200 to """{"success":true,"data":{"latest":{"price":35000000,"change":1.3,"t":$freshTsSec},"points":[{"p":34800000,"t":$freshTsSec},{"p":35000000,"t":$freshTsSec}]}}"""
+                else -> 404 to """{"success":false,"error":"not found"}"""
+            }
+        }
+
+        try {
+            com.example.data.api.GoldChartApiClient.baseUrlOverride = "http://127.0.0.1:${server.address.port}/ap.php"
+            com.example.data.api.NetworkClientProvider.resetForTests()
+            setOnlineNetwork()
+
+            val testSymbols = listOf(
+                Triple("gold18", "طلای ۱۸ عیار", "تومان"),
+                Triple("coin", "سکه امامی", "تومان"),
+                Triple("rob", "ربع سکه", "تومان"),
+                Triple("mesghal", "مثقال طلا", "تومان")
+            )
+            val synced = runBlocking {
+                WidgetDataSyncHelper.syncSymbolsFromNetwork(
+                    context = app,
+                    symbols = testSymbols,
+                    timeoutMs = 10_000L
+                )
+            }
+            assertTrue("حداقل نماد معتبر mesghal باید همگام‌سازی شود", synced)
+
+            val goldAfter = runBlocking { db.marketPriceDao().getPriceBySymbol("gold18") }
+            val coinAfter = runBlocking { db.marketPriceDao().getPriceBySymbol("coin") }
+            val robAfter = runBlocking { db.marketPriceDao().getPriceBySymbol("rob") }
+            val mesghalAfter = runBlocking { db.marketPriceDao().getPriceBySymbol("mesghal") }
+
+            assertEquals("قیمت جدیدتر gold18 نباید با پاسخ قدیمی‌تر ویجت بازنویسی شود", 8_200_000.0, goldAfter!!.price, 0.0)
+            assertEquals(existingTs, goldAfter.sourceTimestamp)
+
+            assertEquals("قیمت coin نباید با پاسخ دارای timestamp آینده بازنویسی شود", 90_000_000.0, coinAfter!!.price, 0.0)
+            assertEquals(existingTs, coinAfter.sourceTimestamp)
+
+            assertNull("پاسخ نامعتبر rob با قیمت ۰ هرگز نباید در Room ذخیره شود", robAfter)
+
+            assertNotNull("پاسخ معتبر mesghal باید در Room ذخیره شود", mesghalAfter)
+            assertEquals(35_000_000.0, mesghalAfter!!.price, 0.0)
+            assertEquals(freshTsSec * 1000L, mesghalAfter.sourceTimestamp)
+            assertEquals(freshTsSec * 1000L, mesghalAfter.lastUpdatedTimestamp)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    // =========================================================================
+    // سناریو ۳۶: تأیید کامل مسیر HTTP دریافت قیمت سکه گرمی (symbol=geram)،
+    //             ذخیره در Room و ارزش‌گذاری کامل موجودی سکه گرمی
+    // =========================================================================
+    @Test
+    fun t36_gramCoinEndToEndHttpFetchPersistsToRoomAndValuesComplete() {
+        val nowMs = System.currentTimeMillis()
+        val freshTsSec = (nowMs - 3 * 60 * 1000L) / 1000L
+        val requestedSymbols = CopyOnWriteArrayList<String>()
+
+        val server = startLocalChartServer { sym, _ ->
+            requestedSymbols.add(sym)
+            when (sym) {
+                "geram" -> 200 to """
+                    {
+                      "success": true,
+                      "data": {
+                        "symbol": {"title": "سکه گرمی"},
+                        "latest": {"price": 15800000, "change": 1.25, "t": $freshTsSec},
+                        "points": [
+                          {"p": 15600000, "t": ${freshTsSec - 3600}},
+                          {"p": 15800000, "t": $freshTsSec}
+                        ]
+                      }
+                    }
+                """.trimIndent()
+                else -> 404 to """{"success":false,"error":"not found"}"""
+            }
+        }
+
+        try {
+            com.example.data.api.GoldChartApiClient.baseUrlOverride = "http://127.0.0.1:${server.address.port}/ap.php"
+            com.example.data.api.NetworkClientProvider.resetForTests()
+            setOnlineNetwork()
+
+            val vm = createTrackedViewModel()
+            waitUntil {
+                vm.startupState.value is StartupState.Ready &&
+                    vm.uiState.value.isMarketPricesLoadedFromDb
+            }
+            val fetchOk = runBlocking { vm.fetchLivePricesFromServer() }
+            assertTrue("دریافت قیمت زنده سکه گرمی از سرور باید موفق باشد", fetchOk)
+            assertTrue("درخواست HTTP برای symbol=geram باید واقعاً ارسال شده باشد", "geram" in requestedSymbols)
+
+            val savedGeram = runBlocking { db.marketPriceDao().getPriceBySymbol("geram") }
+            assertNotNull("قیمت سکه گرمی باید در جدول market_prices ذخیره شود", savedGeram)
+            assertEquals(15_800_000.0, savedGeram!!.price, 0.0)
+            assertEquals(freshTsSec * 1000L, savedGeram.sourceTimestamp)
+            assertEquals(freshTsSec * 1000L, savedGeram.lastUpdatedTimestamp)
+
+            val uiGeram = vm.uiState.value.marketItems.firstOrNull { it.symbolKey == "geram" }
+            assertNotNull(uiGeram)
+            assertEquals(15_800_000.0, uiGeram!!.price, 0.0)
+            assertEquals(PriceStatus.VALID, uiGeram.status)
+            assertEquals(freshTsSec * 1000L, uiGeram.sourceTimestamp)
+
+            val gramInventory = listOf(
+                bankCoinItem(id = 10L, barcode = "CG-LIVE-1", title = "سکه گرمی", quantity = 3)
+            )
+            val valuation = InventoryValuationUtil.calculateValuation(
+                physicallyPresentItems = gramInventory,
+                marketItems = vm.uiState.value.marketItems,
+                nowMs = nowMs
+            )
+            assertEquals(InventoryValuationStatus.COMPLETE, valuation.status)
+            assertEquals(47_400_000L, valuation.totalValueToman)
+            assertFalse(valuation.usesStalePrice)
+            assertEquals(freshTsSec * 1000L, valuation.oldestEffectiveTimestampMs)
+        } finally {
+            server.stop(0)
+        }
     }
 
     private fun summarizeMs(samples: DoubleArray): Triple<Double, Double, Double> {

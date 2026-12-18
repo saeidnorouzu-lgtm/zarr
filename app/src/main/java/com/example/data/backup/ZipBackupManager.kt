@@ -12,6 +12,7 @@ import com.example.data.db.ChequeEntity
 import com.example.data.db.CustomerCreditEntity
 import com.example.data.db.CustomerEntity
 import com.example.data.db.GoldItemEntity
+import com.example.data.db.InventoryPartEventEntity
 import com.example.data.db.MeltBatchEntity
 import com.example.data.db.PriceAlertEntity
 import com.example.data.db.SalesInvoiceEntity
@@ -854,7 +855,8 @@ object ZipBackupManager {
         outputFile: File? = null,
         alreadyPinnedOperationId: String? = null,
         allowIncompleteBackup: Boolean = false,
-        onProgress: (BackupProgress) -> Unit = {}
+        onProgress: (BackupProgress) -> Unit = {},
+        inventoryPartEvents: List<InventoryPartEventEntity> = emptyList()
     ): ExportResult = withContext(Dispatchers.IO) {
         val opId = alreadyPinnedOperationId ?: "zip_export_${UUID.randomUUID()}"
         val referencedRefs = ProductImageStorage.collectAllReferencedImageRefs(inventory, invoices, customerCredits)
@@ -871,7 +873,8 @@ object ZipBackupManager {
             meltBatches = meltBatches,
             cheques = cheques,
             priceAlerts = priceAlerts,
-            storeSettings = storeSettings
+            storeSettings = storeSettings,
+            inventoryPartEvents = inventoryPartEvents
         )
         try {
             val bundle = prepareStreamingExportBundle(

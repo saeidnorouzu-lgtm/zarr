@@ -300,23 +300,43 @@ object WidgetDataSyncHelper {
                                     fast = true
                                 )
 
-                                if (resp.isSuccess && resp.latestPrice > 0) {
-                                    val formattedPrice = PersianFormatters.formatCurrency(resp.latestPrice)
-                                    val srcTs = resp.latestQuoteTimestamp ?: 0L
+                                val decision = com.example.data.util.InventoryValuationUtil.validateIncomingMarketQuote(
+                                    expectedSymbolKey = symKey,
+                                    responseSymbol = resp.symbol,
+                                    isSuccess = resp.isSuccess,
+                                    incomingPrice = resp.latestPrice,
+                                    incomingChangePercent = resp.changePercent,
+                                    incomingPoints = resp.points,
+                                    incomingSourceTimestamp = resp.latestQuoteTimestamp,
+                                    existingPrice = cached?.price,
+                                    existingSourceTimestamp = cached?.sourceTimestamp,
+                                    existingFetchTimestamp = cached?.fetchTimestamp,
+                                    nowMs = nowMs
+                                )
+
+                                if (decision.accepted) {
+                                    val formattedPrice = PersianFormatters.formatCurrency(decision.sanitizedPrice)
+                                    val srcTs = decision.normalizedSourceTimestamp
                                     val entity = MarketPriceEntity(
                                         symbolKey = symKey,
                                         title = fallbackTitle,
-                                        price = resp.latestPrice,
+                                        price = decision.sanitizedPrice,
                                         priceFormatted = formattedPrice,
-                                        changePercent = resp.changePercent,
-                                        sparklinePoints = if (resp.points.isNotEmpty()) resp.points.joinToString(",") else (cached?.sparklinePoints ?: ""),
+                                        changePercent = decision.sanitizedChangePercent,
+                                        sparklinePoints = if (decision.sanitizedPoints.isNotEmpty()) {
+                                            decision.sanitizedPoints.joinToString(",")
+                                        } else {
+                                            cached?.sparklinePoints ?: ""
+                                        },
                                         currency = unit,
-                                        lastUpdatedTimestamp = if (srcTs > 0L) srcTs else nowMs,
+                                        lastUpdatedTimestamp = srcTs,
                                         sourceTimestamp = srcTs,
                                         fetchTimestamp = nowMs
                                     )
                                     db.marketPriceDao().insertOrUpdatePrice(entity)
                                     updatedCount.incrementAndGet()
+                                } else {
+                                    Log.d(TAG, "Skipped writing widget quote for $symKey (${decision.reason})")
                                 }
                             } catch (e: CancellationException) {
                                 throw e

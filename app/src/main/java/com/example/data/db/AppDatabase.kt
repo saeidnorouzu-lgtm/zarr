@@ -20,7 +20,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         GoldItemEntity::class,
         ChequeEntity::class,
         MeltBatchEntity::class,
-        CustomerCreditEntity::class
+        CustomerCreditEntity::class,
+        InventoryPartEventEntity::class
     ],
     version = AppDatabase.DATABASE_VERSION,
     exportSchema = true
@@ -38,6 +39,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun chequeDao(): ChequeDao
     abstract fun meltBatchDao(): MeltBatchDao
     abstract fun customerCreditDao(): CustomerCreditDao
+    abstract fun inventoryPartEventDao(): InventoryPartEventDao
 
     sealed interface DatabaseCompatibility {
         sealed interface Compatible : DatabaseCompatibility {
@@ -62,7 +64,7 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         const val DATABASE_NAME = "gold_calculator_db"
-        const val DATABASE_VERSION = 35
+        const val DATABASE_VERSION = 36
 
         /**
          * خط مبنای رسمی و مستقل اسکیمای دیتابیس (Production Baseline Schema Version).
@@ -1079,6 +1081,52 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * مهاجرت بدون اتلاف ۳۵ به ۳۶ (Inventory Part & Global Audit History):
+         * ایجاد جدول append-only `inventory_part_events` بدون CASCADE و با ایندکس‌های بهینه
+         * برای تاریخچه اختصاصی هر پارت، تاریخچه کل انبار، فیلتر تاریخ/نوع/بارکد و زیرساخت فروشندگان آینده.
+         */
+        val MIGRATION_35_36 = object : Migration(35, 36) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `inventory_part_events` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `itemId` INTEGER NOT NULL,
+                        `familyId` INTEGER NOT NULL,
+                        `barcode` TEXT NOT NULL COLLATE NOCASE,
+                        `itemTitle` TEXT NOT NULL,
+                        `goldType` TEXT NOT NULL,
+                        `eventType` TEXT NOT NULL,
+                        `timestamp` INTEGER NOT NULL,
+                        `fromLocation` TEXT NOT NULL,
+                        `toLocation` TEXT NOT NULL,
+                        `fromStatus` TEXT NOT NULL,
+                        `toStatus` TEXT NOT NULL,
+                        `quantityBefore` INTEGER NOT NULL,
+                        `quantityAfter` INTEGER NOT NULL,
+                        `weightBefore` REAL NOT NULL,
+                        `weightAfter` REAL NOT NULL,
+                        `carat` INTEGER NOT NULL,
+                        `assayNumber` TEXT NOT NULL,
+                        `invoiceNumber` TEXT NOT NULL,
+                        `relatedBatchId` INTEGER NOT NULL,
+                        `affectedSerials` TEXT NOT NULL,
+                        `changeSummary` TEXT NOT NULL,
+                        `actorId` TEXT NOT NULL,
+                        `actorName` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_part_events_itemId_timestamp_id` ON `inventory_part_events` (`itemId` ASC, `timestamp` DESC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_part_events_familyId_timestamp_id` ON `inventory_part_events` (`familyId` ASC, `timestamp` DESC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_part_events_timestamp_id` ON `inventory_part_events` (`timestamp` DESC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_part_events_eventType_timestamp_id` ON `inventory_part_events` (`eventType` ASC, `timestamp` DESC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_part_events_actorId_timestamp_id` ON `inventory_part_events` (`actorId` ASC, `timestamp` DESC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_part_events_barcode` ON `inventory_part_events` (`barcode`)")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11,
             MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15,
@@ -1087,7 +1135,7 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26,
             MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29, MIGRATION_29_30,
             MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34,
-            MIGRATION_34_35
+            MIGRATION_34_35, MIGRATION_35_36
         )
 
         fun readOnDiskDatabaseVersion(context: Context): Int? {

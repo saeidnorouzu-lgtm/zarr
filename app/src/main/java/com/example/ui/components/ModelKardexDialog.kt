@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.HistoryEdu
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.foundation.horizontalScroll
@@ -81,6 +82,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -234,7 +236,8 @@ fun ModelKardexDialog(
     onCompleteRepair: (batch: GoldItemEntity, finalGrossWeight: Double, finalStoneWeight: Double, targetLocation: String, notes: String) -> Unit = { _, _, _, _, _ -> },
     onCompleteMelting: (GoldItemEntity) -> Unit = {},
     onCancelMelting: (GoldItemEntity) -> Unit = {},
-    onDeleteBatch: (GoldItemEntity) -> Unit = {}
+    onDeleteBatch: (GoldItemEntity) -> Unit = {},
+    onShowBatchHistory: ((GoldItemEntity, Int) -> Unit)? = null
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
@@ -1687,6 +1690,39 @@ fun ModelKardexDialog(
                                                         contentDescription = "حذف پارت",
                                                         tint = if (isBatchDeleteBlocked) colors.textSecondary.copy(alpha = 0.6f) else Color(0xFFEF4444),
                                                         modifier = Modifier.size(17.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            if (onShowBatchHistory != null) {
+                                                val partNum = matchingBatches.indexOfFirst { it.id == batch.id }
+                                                    .let { if (it >= 0) it + 1 else index + 1 }
+                                                Spacer(modifier = Modifier.height(6.dp))
+                                                OutlinedButton(
+                                                    onClick = { onShowBatchHistory(batch, partNum) },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    border = BorderStroke(1.dp, ModernBlue.copy(alpha = 0.65f)),
+                                                    colors = ButtonDefaults.outlinedButtonColors(
+                                                        containerColor = ModernBlue.copy(alpha = 0.08f),
+                                                        contentColor = ModernBlue
+                                                    ),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("part_history_button_${batch.id}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.History,
+                                                        contentDescription = "تاریخچه پارت",
+                                                        tint = ModernBlue,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "تاریخچه پارت",
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.Bold
                                                     )
                                                 }
                                             }

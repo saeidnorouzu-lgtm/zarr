@@ -1227,4 +1227,118 @@ class DatabaseMigrationTest {
             roomDb.close()
         }
     }
+
+    @Test
+    fun `migrating from version 35 to 36 creates inventory_part_events with indices and preserves data without cascade`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_v35_to_v36_test.db"
+        createdDbNames.add(dbName)
+        context.deleteDatabase(dbName)
+
+        val v35SchemaFile = listOf(
+            java.io.File("schemas/com.example.data.db.AppDatabase/35.json"),
+            java.io.File("app/schemas/com.example.data.db.AppDatabase/35.json")
+        ).firstOrNull { it.exists() && it.isFile }
+        assertNotNull("Expected exported Room schema JSON for version 35", v35SchemaFile)
+        val v35DbObj = org.json.JSONObject(v35SchemaFile!!.readText()).getJSONObject("database")
+        val entitiesArray = v35DbObj.getJSONArray("entities")
+
+        val v35Helper = object : SQLiteOpenHelper(context, dbName, null, 35) {
+            override fun onCreate(db: SQLiteDatabase) {
+                for (i in 0 until entitiesArray.length()) {
+                    val entityObj = entitiesArray.getJSONObject(i)
+                    val tableName = entityObj.getString("tableName")
+                    val createSql = entityObj.getString("createSql").replace("\${TABLE_NAME}", tableName)
+                    db.execSQL(createSql)
+                    val indices = entityObj.optJSONArray("indices")
+                    if (indices != null) {
+                        for (j in 0 until indices.length()) {
+                            val idxSql = indices.getJSONObject(j)
+                                .getString("createSql")
+                                .replace("\${TABLE_NAME}", tableName)
+                            db.execSQL(idxSql)
+                        }
+                    }
+                }
+                db.execSQL(
+                    """
+                    INSERT INTO `inventory`
+                    (`barcode`, `title`, `goldType`, `weight`, `carat`, `stoneWeight`, `netWeight`, `wagePercent`,
+                     `wageAmount`, `purchasePricePerGram`, `status`, `createdAt`, `soldTimestamp`, `soldInvoiceNumber`,
+                     `notes`, `imageUri`, `profitPercent`, `quantity`, `accessories`, `location`, `parentId`,
+                     `meltingFee`, `burnedExpense`, `isActive`, `assayNumber`, `serialBarcodes`, `soldSerialBarcodes`)
+                    VALUES ('BR-V35-01', 'دستبند قدیمی', 'طلای ۱۸ عیار', 8.5, 750, 0.0, 8.5, 7.0, 250000, 7200000,
+                            'موجود', 1750000000000, 0, '', 'پارت قبل از نسخه ۳۶', '', 7.0, 1, '', 'ویترین', 0,
+                            0, 0, 1, '', '', '')
+                    """.trimIndent()
+                )
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v35Helper.writableDatabase.close()
+        v35Helper.close()
+
+        val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+            .addMigrations(*AppDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            // Existing v35 inventory row preserved losslessly
+            val items = roomDb.inventoryDao().getAllInventoryList()
+            assertEquals(1, items.size)
+            val legacyItem = items.first()
+            assertEquals("BR-V35-01", legacyItem.barcode)
+            assertEquals("دستبند قدیمی", legacyItem.title)
+            assertEquals(7_200_000L, legacyItem.purchasePricePerGram)
+
+            // Verify all 6 indices exist on inventory_part_events
+            val expectedIndices = setOf(
+                "index_inventory_part_events_itemId_timestamp_id",
+                "index_inventory_part_events_familyId_timestamp_id",
+                "index_inventory_part_events_timestamp_id",
+                "index_inventory_part_events_eventType_timestamp_id",
+                "index_inventory_part_events_actorId_timestamp_id",
+                "index_inventory_part_events_barcode"
+            )
+            val actualIndices = mutableSetOf<String>()
+            roomDb.openHelper.readableDatabase.query(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='inventory_part_events'"
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    actualIndices.add(cursor.getString(0))
+                }
+            }
+            assertTrue(
+                "Expected indices $expectedIndices, found $actualIndices",
+                actualIndices.containsAll(expectedIndices)
+            )
+
+            // Verify append-only durability (deleting inventory row does NOT cascade-delete its history)
+            roomDb.inventoryPartEventDao().insertEvent(
+                com.example.data.db.InventoryPartEventEntity(
+                    itemId = legacyItem.id,
+                    familyId = legacyItem.id,
+                    barcode = legacyItem.barcode,
+                    itemTitle = legacyItem.title,
+                    goldType = legacyItem.goldType,
+                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_LOCATION_TRANSFER,
+                    timestamp = 1_750_000_500_000L,
+                    fromLocation = "ویترین",
+                    toLocation = "گاوصندوق"
+                )
+            )
+            roomDb.inventoryDao().deleteById(legacyItem.id)
+            assertEquals(0, roomDb.inventoryDao().getAllInventoryList().size)
+
+            val remainingEvents = roomDb.inventoryPartEventDao().getAllEventsList()
+            assertEquals(1, remainingEvents.size)
+            assertEquals("BR-V35-01", remainingEvents.first().barcode)
+            assertEquals("گاوصندوق", remainingEvents.first().toLocation)
+        } finally {
+            roomDb.close()
+        }
+    }
 }
+

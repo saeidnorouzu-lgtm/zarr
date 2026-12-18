@@ -1297,6 +1297,9 @@ fun UnifiedBackupRestoreModalDialog(
                                     if (summary.priceAlertsCount > 0) {
                                         PreviewStatBadge("هشدار قیمت: ${PersianFormatters.toPersianDigits(summary.priceAlertsCount.toString())}")
                                     }
+                                    if (summary.inventoryPartEventsCount > 0) {
+                                        PreviewStatBadge("تاریخچه انبار: ${PersianFormatters.toPersianDigits(summary.inventoryPartEventsCount.toString())} رویداد")
+                                    }
                                     if (summary.storeSettings != null) {
                                         PreviewStatBadge("تنظیمات فروشگاه و لیبل", highlight = true)
                                     }

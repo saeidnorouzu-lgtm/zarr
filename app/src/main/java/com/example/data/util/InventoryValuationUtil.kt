@@ -187,6 +187,184 @@ object InventoryValuationUtil {
     }
 
     /**
+     * دلیل پذیرش یا رد یک قیمت دریافتی از سرور (مشترک بین ViewModel، همگام‌ساز ویجت و مدیر هشدار قیمت).
+     */
+    enum class IncomingQuoteDecisionReason {
+        ACCEPTED,
+        REJECTED_FAILED_RESPONSE,
+        REJECTED_SYMBOL_MISMATCH,
+        REJECTED_INVALID_PRICE,
+        REJECTED_FUTURE_TIMESTAMP,
+        REJECTED_OLDER_THAN_EXISTING,
+        REJECTED_MISSING_TIMESTAMP_VS_EXISTING
+    }
+
+    data class IncomingMarketQuoteDecision(
+        val accepted: Boolean,
+        val reason: IncomingQuoteDecisionReason,
+        val sanitizedPrice: Double = 0.0,
+        val sanitizedChangePercent: Double = 0.0,
+        val sanitizedPoints: List<Float> = emptyList(),
+        val normalizedSourceTimestamp: Long = 0L
+    )
+
+    data class StoredQuoteBaseline(
+        val price: Double,
+        val sourceTimestamp: Long,
+        val fetchTimestamp: Long,
+        val fromDb: Boolean
+    )
+
+    /**
+     * انتخاب معتبرترین و جدیدترین رکورد ذخیره‌شده بین حافظهٔ فعلی (`MarketItem`) و دیتابیس Room (`MarketPriceEntity`).
+     * رکوردهای `SAMPLE` یا `UNAVAILABLE` یا با قیمت نامعتبر هرگز به‌عنوان مبنای ذخیره‌شده محسوب نمی‌شوند.
+     */
+    fun pickFresherStoredBaseline(
+        inMemoryItem: MarketItem?,
+        dbEntity: MarketPriceEntity?,
+        nowMs: Long = System.currentTimeMillis()
+    ): StoredQuoteBaseline? {
+        val memCandidate = inMemoryItem?.takeIf {
+            (it.status == PriceStatus.VALID || it.status == PriceStatus.STALE) &&
+                it.price.isFinite() && it.price > 0.0 && it.price < Long.MAX_VALUE.toDouble() &&
+                (isValidPriceTimestamp(it.sourceTimestamp, nowMs) || isValidPriceTimestamp(it.fetchTimestamp, nowMs))
+        }?.let {
+            StoredQuoteBaseline(
+                price = it.price,
+                sourceTimestamp = if (isValidPriceTimestamp(it.sourceTimestamp, nowMs)) it.sourceTimestamp else 0L,
+                fetchTimestamp = if (isValidPriceTimestamp(it.fetchTimestamp, nowMs)) it.fetchTimestamp else 0L,
+                fromDb = false
+            )
+        }
+
+        val dbCandidate = dbEntity?.takeIf {
+            it.price.isFinite() && it.price > 0.0 && it.price < Long.MAX_VALUE.toDouble() &&
+                (isValidPriceTimestamp(it.sourceTimestamp, nowMs) || isValidPriceTimestamp(it.fetchTimestamp, nowMs))
+        }?.let {
+            StoredQuoteBaseline(
+                price = it.price,
+                sourceTimestamp = if (isValidPriceTimestamp(it.sourceTimestamp, nowMs)) it.sourceTimestamp else 0L,
+                fetchTimestamp = if (isValidPriceTimestamp(it.fetchTimestamp, nowMs)) it.fetchTimestamp else 0L,
+                fromDb = true
+            )
+        }
+
+        if (memCandidate == null) return dbCandidate
+        if (dbCandidate == null) return memCandidate
+
+        val memHasSrc = memCandidate.sourceTimestamp > 0L
+        val dbHasSrc = dbCandidate.sourceTimestamp > 0L
+        return when {
+            memHasSrc && dbHasSrc -> {
+                if (dbCandidate.sourceTimestamp > memCandidate.sourceTimestamp) dbCandidate else memCandidate
+            }
+            dbHasSrc -> dbCandidate
+            memHasSrc -> memCandidate
+            dbCandidate.fetchTimestamp > memCandidate.fetchTimestamp -> dbCandidate
+            else -> memCandidate
+        }
+    }
+
+    /**
+     * اعتبارسنجی یکپارچهٔ قیمت دریافتی از سرور و محافظت در برابر بازنویسی قیمت جدیدتر با قیمت قدیمی‌تر سرور.
+     *
+     * قواعد سخت‌گیرانه:
+     * ۱. پاسخ باید موفق (`isSuccess == true`) و نماد برگشتی (در صورت وجود) با نماد درخواستی هم‌خوان باشد.
+     * ۲. قیمت باید عددی متناهی، مثبت و ایمن در برابر سرریز باشد (`isFinite() && > 0.0 && < Long.MAX_VALUE`).
+     * ۳. برچسب زمانی منبع در آیندهٔ غیرمنطقی (`> nowMs + MAX_FUTURE_SKEW_MS`) قاطعانه رد می‌شود.
+     * ۴. برچسب زمانی منبع نامعتبر یا پیش از ۲۰۲۰ به `0L` نرمال‌سازی می‌شود تا تاریخ جعلی ذخیره نگردد.
+     * ۵. اگر قیمت معتبر ذخیره‌شده با `sourceTimestamp` جدیدتر موجود باشد، پاسخ قدیمی‌تر سرور (`incoming < existing`)
+     *    و همچنین پاسخ فاقد `sourceTimestamp` معتبر، قاطعانه رد می‌شوند و قیمت جدیدتر حفظ می‌گردد.
+     */
+    fun validateIncomingMarketQuote(
+        expectedSymbolKey: String,
+        responseSymbol: String?,
+        isSuccess: Boolean,
+        incomingPrice: Double,
+        incomingChangePercent: Double,
+        incomingPoints: List<Float>,
+        incomingSourceTimestamp: Long?,
+        existingPrice: Double? = null,
+        existingSourceTimestamp: Long? = null,
+        existingFetchTimestamp: Long? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): IncomingMarketQuoteDecision {
+        if (!isSuccess) {
+            return IncomingMarketQuoteDecision(
+                accepted = false,
+                reason = IncomingQuoteDecisionReason.REJECTED_FAILED_RESPONSE
+            )
+        }
+        val cleanExpected = expectedSymbolKey.trim()
+        val cleanResponseSym = responseSymbol?.trim().orEmpty()
+        if (cleanExpected.isNotEmpty() && cleanResponseSym.isNotEmpty() &&
+            !cleanResponseSym.equals(cleanExpected, ignoreCase = true)
+        ) {
+            return IncomingMarketQuoteDecision(
+                accepted = false,
+                reason = IncomingQuoteDecisionReason.REJECTED_SYMBOL_MISMATCH
+            )
+        }
+        if (!incomingPrice.isFinite() || incomingPrice <= 0.0 || incomingPrice >= Long.MAX_VALUE.toDouble()) {
+            return IncomingMarketQuoteDecision(
+                accepted = false,
+                reason = IncomingQuoteDecisionReason.REJECTED_INVALID_PRICE
+            )
+        }
+
+        val rawSourceTs = incomingSourceTimestamp ?: 0L
+        if (rawSourceTs > nowMs + MAX_FUTURE_SKEW_MS) {
+            return IncomingMarketQuoteDecision(
+                accepted = false,
+                reason = IncomingQuoteDecisionReason.REJECTED_FUTURE_TIMESTAMP
+            )
+        }
+        val normalizedSourceTs = if (rawSourceTs > MIN_VALID_TIMESTAMP_MS) rawSourceTs else 0L
+        val hasValidIncomingSourceTs = normalizedSourceTs > 0L
+
+        val hasExistingValidPrice = existingPrice != null &&
+            existingPrice.isFinite() && existingPrice > 0.0 && existingPrice < Long.MAX_VALUE.toDouble()
+        val existingSrc = existingSourceTimestamp ?: 0L
+        val existingFetch = existingFetchTimestamp ?: 0L
+        val hasValidExistingSourceTs = isValidPriceTimestamp(existingSrc, nowMs)
+        val hasValidExistingFetchTs = isValidPriceTimestamp(existingFetch, nowMs)
+
+        if (hasExistingValidPrice && (hasValidExistingSourceTs || hasValidExistingFetchTs)) {
+            if (hasValidExistingSourceTs) {
+                if (!hasValidIncomingSourceTs) {
+                    return IncomingMarketQuoteDecision(
+                        accepted = false,
+                        reason = IncomingQuoteDecisionReason.REJECTED_MISSING_TIMESTAMP_VS_EXISTING
+                    )
+                }
+                if (normalizedSourceTs < existingSrc) {
+                    return IncomingMarketQuoteDecision(
+                        accepted = false,
+                        reason = IncomingQuoteDecisionReason.REJECTED_OLDER_THAN_EXISTING
+                    )
+                }
+            } else if (!hasValidIncomingSourceTs && hasValidExistingFetchTs && nowMs < existingFetch) {
+                return IncomingMarketQuoteDecision(
+                    accepted = false,
+                    reason = IncomingQuoteDecisionReason.REJECTED_OLDER_THAN_EXISTING
+                )
+            }
+        }
+
+        val safeChangePercent = if (incomingChangePercent.isFinite()) incomingChangePercent else 0.0
+        val safePoints = incomingPoints.filter { it.isFinite() && it > 0f }
+
+        return IncomingMarketQuoteDecision(
+            accepted = true,
+            reason = IncomingQuoteDecisionReason.ACCEPTED,
+            sanitizedPrice = incomingPrice,
+            sanitizedChangePercent = safeChangePercent,
+            sanitizedPoints = safePoints,
+            normalizedSourceTimestamp = normalizedSourceTs
+        )
+    }
+
+    /**
      * اعتبارسنجی یک `MarketItem` و تبدیل آن به `ResolvedMarketRate` معتبر.
      * - `SAMPLE` و `UNAVAILABLE` حتی با قیمت مثبت و timestamp، قاطعانه رد می‌شوند.
      * - قیمت `<= 0`، `NaN`، `Infinity` یا سرریز، قاطعانه رد می‌شوند.

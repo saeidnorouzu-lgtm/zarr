@@ -263,6 +263,183 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     private val chequeDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.chequeDao() }
     private val meltBatchDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.meltBatchDao() }
     private val customerCreditDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.customerCreditDao() }
+    private val inventoryPartEventDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.inventoryPartEventDao() }
+
+    /**
+     * قلاب آماده برای توسعه آینده (حالت چندفروشنده‌ای):
+     * در نسخه فعلی تک‌کاربره مقدار خالی ("") ثبت می‌شود و با فعال‌سازی حساب‌های فروشنده در آینده،
+     * بدون نیاز به تغییر اسکیمای دیتابیس، شناسه و نام فروشنده روی هر رویداد ذخیره می‌گردد.
+     */
+    @Volatile
+    private var currentInventoryActorId: String = ""
+
+    @Volatile
+    private var currentInventoryActorName: String = ""
+
+    fun setCurrentInventoryActor(actorId: String, actorName: String) {
+        currentInventoryActorId = actorId.trim()
+        currentInventoryActorName = actorName.trim()
+    }
+
+    private fun buildPartEvent(
+        itemId: Long,
+        familyId: Long,
+        barcode: String,
+        itemTitle: String,
+        goldType: String = "",
+        eventType: String,
+        timestamp: Long = System.currentTimeMillis(),
+        fromLocation: String = "",
+        toLocation: String = "",
+        fromStatus: String = "",
+        toStatus: String = "",
+        quantityBefore: Int = 0,
+        quantityAfter: Int = 0,
+        weightBefore: Double = 0.0,
+        weightAfter: Double = 0.0,
+        carat: Int = 0,
+        assayNumber: String = "",
+        invoiceNumber: String = "",
+        relatedBatchId: Long = 0L,
+        affectedSerials: String = "",
+        changeSummary: String = ""
+    ): com.example.data.db.InventoryPartEventEntity =
+        com.example.data.db.InventoryPartEventEntity(
+            itemId = itemId,
+            familyId = familyId,
+            barcode = barcode.trim(),
+            itemTitle = itemTitle.trim(),
+            goldType = goldType.trim(),
+            eventType = eventType,
+            timestamp = timestamp,
+            fromLocation = fromLocation.trim(),
+            toLocation = toLocation.trim(),
+            fromStatus = fromStatus.trim(),
+            toStatus = toStatus.trim(),
+            quantityBefore = quantityBefore,
+            quantityAfter = quantityAfter,
+            weightBefore = if (weightBefore.isFinite()) weightBefore else 0.0,
+            weightAfter = if (weightAfter.isFinite()) weightAfter else 0.0,
+            carat = carat,
+            assayNumber = assayNumber.trim(),
+            invoiceNumber = invoiceNumber.trim(),
+            relatedBatchId = relatedBatchId,
+            affectedSerials = affectedSerials.trim(),
+            changeSummary = changeSummary.trim(),
+            actorId = currentInventoryActorId,
+            actorName = currentInventoryActorName
+        )
+
+    data class GlobalInventoryHistoryPage(
+        val events: List<com.example.data.db.InventoryPartEventEntity>,
+        val totalCount: Int,
+        val hasMore: Boolean
+    )
+
+    fun observePartHistoryEvents(
+        itemId: Long,
+        fromTs: Long = 0L,
+        toTs: Long = 0L,
+        filterCategory: com.example.data.util.InventoryHistoryFilterCategory = com.example.data.util.InventoryHistoryFilterCategory.ALL
+    ): Flow<List<com.example.data.db.InventoryPartEventEntity>> {
+        val filterByTypes = filterCategory != com.example.data.util.InventoryHistoryFilterCategory.ALL
+        val types = if (filterByTypes) filterCategory.eventTypes else listOf("")
+        return guardedDbFlow {
+            inventoryPartEventDao.observeEventsForItem(
+                itemId = itemId,
+                fromTs = fromTs,
+                toTs = toTs,
+                filterByTypes = filterByTypes,
+                eventTypes = types
+            )
+        }
+    }
+
+    suspend fun getPartHistoryTotalCount(itemId: Long): Int = withContext(Dispatchers.IO) {
+        if (!ensureDbCompatible()) return@withContext 0
+        inventoryPartEventDao.countEventsForItem(itemId)
+    }
+
+    suspend fun hasPartHistoryCreationEvent(itemId: Long): Boolean = withContext(Dispatchers.IO) {
+        if (!ensureDbCompatible()) return@withContext false
+        inventoryPartEventDao.countCreationEventsForItem(itemId) > 0
+    }
+
+    suspend fun loadGlobalInventoryHistoryPage(
+        fromTs: Long = 0L,
+        toTs: Long = 0L,
+        filterCategory: com.example.data.util.InventoryHistoryFilterCategory = com.example.data.util.InventoryHistoryFilterCategory.ALL,
+        searchQuery: String = "",
+        actorId: String = "",
+        limit: Int = 50,
+        offset: Int = 0,
+        cursorTs: Long? = null,
+        cursorId: Long? = null
+    ): GlobalInventoryHistoryPage = withContext(Dispatchers.IO) {
+        if (!ensureDbCompatible()) {
+            return@withContext GlobalInventoryHistoryPage(emptyList(), 0, false)
+        }
+        val filterByTypes = filterCategory != com.example.data.util.InventoryHistoryFilterCategory.ALL
+        val types = if (filterByTypes) filterCategory.eventTypes else listOf("")
+        val (escapedPrimary, escapedAlt) = com.example.data.util.InventoryHistoryUtil.buildSearchQueryPair(searchQuery)
+        val safeLimit = limit.coerceIn(1, 200)
+        val safeOffset = offset.coerceAtLeast(0)
+        val useCursor = cursorTs != null && cursorId != null
+        val total = inventoryPartEventDao.countGlobalEvents(
+            fromTs = fromTs,
+            toTs = toTs,
+            filterByTypes = filterByTypes,
+            eventTypes = types,
+            searchQuery = escapedPrimary,
+            searchQueryAlt = escapedAlt,
+            actorId = actorId.trim()
+        )
+        val rawItems = if (useCursor) {
+            inventoryPartEventDao.getGlobalEventsPaged(
+                fromTs = fromTs,
+                toTs = toTs,
+                filterByTypes = filterByTypes,
+                eventTypes = types,
+                searchQuery = escapedPrimary,
+                searchQueryAlt = escapedAlt,
+                actorId = actorId.trim(),
+                useCursor = true,
+                cursorTs = cursorTs!!,
+                cursorId = cursorId!!,
+                limit = safeLimit + 1,
+                offset = 0
+            )
+        } else if (total > safeOffset) {
+            inventoryPartEventDao.getGlobalEventsPaged(
+                fromTs = fromTs,
+                toTs = toTs,
+                filterByTypes = filterByTypes,
+                eventTypes = types,
+                searchQuery = escapedPrimary,
+                searchQueryAlt = escapedAlt,
+                actorId = actorId.trim(),
+                useCursor = false,
+                limit = safeLimit,
+                offset = safeOffset
+            )
+        } else emptyList()
+        val hasMore = if (useCursor) {
+            rawItems.size > safeLimit
+        } else {
+            (safeOffset + rawItems.size) < total
+        }
+        val items = if (useCursor && rawItems.size > safeLimit) rawItems.take(safeLimit) else rawItems
+        GlobalInventoryHistoryPage(
+            events = items,
+            totalCount = total,
+            hasMore = hasMore
+        )
+    }
+
+    suspend fun getInventoryHistoryActors(): List<com.example.data.db.InventoryEventActorRef> = withContext(Dispatchers.IO) {
+        if (!ensureDbCompatible()) return@withContext emptyList()
+        inventoryPartEventDao.getDistinctActors()
+    }
 
     private fun <T> guardedDbFlow(provider: () -> Flow<T>): Flow<T> = flow {
         if (ensureDbCompatible()) {
@@ -1183,31 +1360,56 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }.awaitAll()
                 }
 
+                val existingDbPrices = marketPriceDao.getAllPrices().associateBy { it.symbolKey }
                 val updatedItems = mutableListOf<MarketItem>()
                 val changedEntitiesToSave = mutableListOf<MarketPriceEntity>()
                 var successCount = 0
 
                 for ((item, resp) in fetchResults) {
                     val symKey = item.symbolKey.ifEmpty { item.id }
-                    if (resp.isSuccess && resp.latestPrice.isFinite() && resp.latestPrice > 0.0) {
+                    val dbEntity = existingDbPrices[symKey]
+                    val baseline = com.example.data.util.InventoryValuationUtil.pickFresherStoredBaseline(
+                        inMemoryItem = item,
+                        dbEntity = dbEntity,
+                        nowMs = nowMs
+                    )
+                    val decision = com.example.data.util.InventoryValuationUtil.validateIncomingMarketQuote(
+                        expectedSymbolKey = symKey,
+                        responseSymbol = resp.symbol,
+                        isSuccess = resp.isSuccess,
+                        incomingPrice = resp.latestPrice,
+                        incomingChangePercent = resp.changePercent,
+                        incomingPoints = resp.points,
+                        incomingSourceTimestamp = resp.latestQuoteTimestamp,
+                        existingPrice = baseline?.price,
+                        existingSourceTimestamp = baseline?.sourceTimestamp,
+                        existingFetchTimestamp = baseline?.fetchTimestamp,
+                        nowMs = nowMs
+                    )
+
+                    if (decision.accepted) {
                         successCount++
-                        // زمان نقل‌قول منبع (اگر از سرور نیامده باشد، صفر ثبت می‌شود و زمان حال فرض نمی‌شود)
-                        val sourceTs = resp.latestQuoteTimestamp ?: 0L
+                        // زمان نقل‌قول منبع (اگر از سرور نیامده باشد یا پیش از ۲۰۲۰ باشد، صفر ثبت می‌شود و زمان حال فرض نمی‌شود)
+                        val sourceTs = decision.normalizedSourceTimestamp
                         val isFresh = isPriceFresh(sourceTs, nowMs)
                         val resolvedStatus = if (isFresh) PriceStatus.VALID else PriceStatus.STALE
 
-                        val calcChangeAmount = if (resp.openPrice > 0) {
-                            resp.latestPrice - resp.openPrice
-                        } else if (resp.changePercent != 0.0) {
-                            resp.latestPrice - (resp.latestPrice / (1.0 + (resp.changePercent / 100.0)))
-                        } else 0.0
+                        val safeOpenPrice = if (resp.openPrice.isFinite() && resp.openPrice > 0.0) resp.openPrice else 0.0
+                        val rawChangeAmount = if (safeOpenPrice > 0.0) {
+                            decision.sanitizedPrice - safeOpenPrice
+                        } else if (decision.sanitizedChangePercent != 0.0 && decision.sanitizedChangePercent > -99.9) {
+                            decision.sanitizedPrice - (decision.sanitizedPrice / (1.0 + (decision.sanitizedChangePercent / 100.0)))
+                        } else {
+                            0.0
+                        }
+                        val calcChangeAmount = if (rawChangeAmount.isFinite()) rawChangeAmount else 0.0
 
                         val updatedItem = item.copy(
-                            price = resp.latestPrice,
-                            priceFormatted = PersianFormatters.formatCurrency(resp.latestPrice),
-                            changePercent = resp.changePercent,
+                            price = decision.sanitizedPrice,
+                            priceFormatted = PersianFormatters.formatCurrency(decision.sanitizedPrice),
+                            changePercent = decision.sanitizedChangePercent,
                             changeAmount = calcChangeAmount,
-                            sparklinePoints = if (resp.points.isNotEmpty()) resp.points else item.sparklinePoints,
+                            sparklinePoints = if (decision.sanitizedPoints.isNotEmpty()) decision.sanitizedPoints else item.sparklinePoints,
                             status = resolvedStatus,
                             sourceTimestamp = sourceTs,
                             fetchTimestamp = nowMs
@@ -1229,9 +1431,40 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             )
                         )
                     } else {
-                        // در صورت خطای سرور برای یک نماد خاص، اگر قبلاً زنده بود به کش STALE تنزل می‌یابد
-                        val fallbackStatus = if (item.status == PriceStatus.VALID) PriceStatus.STALE else item.status
-                        updatedItems.add(item.copy(status = fallbackStatus))
+                        // محافظت در برابر بازنویسی قیمت جدیدتر با پاسخ قدیمی‌تر یا نامعتبر سرور
+                        val preservedItem = if (baseline != null && baseline.fromDb && dbEntity != null) {
+                            val pts = if (dbEntity.sparklinePoints.isNotBlank()) {
+                                dbEntity.sparklinePoints.split(",").mapNotNull { it.trim().toFloatOrNull() }
+                            } else {
+                                item.sparklinePoints
+                            }
+                            val dbSrcTs = baseline.sourceTimestamp
+                            val dbStatus = if (isPriceFresh(dbSrcTs, nowMs)) PriceStatus.VALID else PriceStatus.STALE
+                            item.copy(
+                                price = dbEntity.price,
+                                priceFormatted = dbEntity.priceFormatted.ifBlank { PersianFormatters.formatCurrency(dbEntity.price) },
+                                changePercent = if (dbEntity.changePercent.isFinite()) dbEntity.changePercent else 0.0,
+                                sparklinePoints = if (pts.isNotEmpty()) pts else item.sparklinePoints,
+                                status = dbStatus,
+                                sourceTimestamp = dbSrcTs,
+                                fetchTimestamp = baseline.fetchTimestamp
+                            )
+                        } else if (
+                            decision.reason == com.example.data.util.InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_OLDER_THAN_EXISTING ||
+                            decision.reason == com.example.data.util.InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_MISSING_TIMESTAMP_VS_EXISTING
+                        ) {
+                            val keptStatus = if (item.status == PriceStatus.VALID && !isPriceFresh(item.sourceTimestamp, nowMs)) {
+                                PriceStatus.STALE
+                            } else {
+                                item.status
+                            }
+                            item.copy(status = keptStatus)
+                        } else {
+                            // در صورت خطای سرور یا پاسخ نامعتبر برای یک نماد خاص، اگر قبلاً زنده بود به کش STALE تنزل می‌یابد
+                            val fallbackStatus = if (item.status == PriceStatus.VALID) PriceStatus.STALE else item.status
+                            item.copy(status = fallbackStatus)
+                        }
+                        updatedItems.add(preservedItem)
                     }
                 }
 
@@ -2429,6 +2662,33 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 blockedIds = listOf(id)
                             )
                         }
+                        val snapEffWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(
+                            title = snapshot.title,
+                            goldType = snapshot.goldType,
+                            netWeight = snapshot.netWeight,
+                            weight = snapshot.weight
+                        )
+                        inventoryPartEventDao.insertEvent(
+                            buildPartEvent(
+                                itemId = snapshot.id,
+                                familyId = if (snapshot.parentId > 0L) snapshot.parentId else snapshot.id,
+                                barcode = snapshot.barcode,
+                                itemTitle = snapshot.title,
+                                goldType = snapshot.goldType,
+                                eventType = com.example.data.db.InventoryPartEventEntity.EVENT_LOCATION_TRANSFER,
+                                fromLocation = snapshot.location,
+                                toLocation = cleanLoc,
+                                fromStatus = snapshot.status,
+                                toStatus = snapshot.status,
+                                quantityBefore = snapshot.quantity,
+                                quantityAfter = snapshot.quantity,
+                                weightBefore = snapEffWeight,
+                                weightAfter = snapEffWeight,
+                                carat = snapshot.carat,
+                                assayNumber = snapshot.assayNumber,
+                                changeSummary = "انتقال از «${snapshot.location}» به «$cleanLoc»"
+                            )
+                        )
                         LocationTransferResult(
                             succeeded = true,
                             targetLocation = cleanLoc,
@@ -2578,6 +2838,43 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 userMessage = "⛔ عدم تطابق نهایی ردیف‌های منتقل‌شده؛ عملیات لغو شد.",
                                 blockedIds = idsToMove.toList()
                             )
+                        }
+
+                        val batchTransferTs = System.currentTimeMillis()
+                        val batchTransferSummaryPrefix = if (idsToMove.size > 1) "انتقال گروهی از «" else "انتقال از «"
+                        idsToMove.chunked(500).forEach { chunk ->
+                            val events = chunk.mapNotNull { movedId ->
+                                val snap = snapshotsById[movedId] ?: return@mapNotNull null
+                                val snapEffWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(
+                                    title = snap.title,
+                                    goldType = snap.goldType,
+                                    netWeight = snap.netWeight,
+                                    weight = snap.weight
+                                )
+                                buildPartEvent(
+                                    itemId = snap.id,
+                                    familyId = if (snap.parentId > 0L) snap.parentId else snap.id,
+                                    barcode = snap.barcode,
+                                    itemTitle = snap.title,
+                                    goldType = snap.goldType,
+                                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_LOCATION_TRANSFER,
+                                    timestamp = batchTransferTs,
+                                    fromLocation = snap.location,
+                                    toLocation = cleanLoc,
+                                    fromStatus = snap.status,
+                                    toStatus = snap.status,
+                                    quantityBefore = snap.quantity,
+                                    quantityAfter = snap.quantity,
+                                    weightBefore = snapEffWeight,
+                                    weightAfter = snapEffWeight,
+                                    carat = snap.carat,
+                                    assayNumber = snap.assayNumber,
+                                    changeSummary = "$batchTransferSummaryPrefix${snap.location}» به «$cleanLoc»"
+                                )
+                            }
+                            if (events.isNotEmpty()) {
+                                inventoryPartEventDao.insertEvents(events)
+                            }
                         }
 
                         val successMessage = if (alreadyAtTargetIds.isEmpty()) {
@@ -2756,7 +3053,38 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         serialBarcodes = initialSerialBarcodes,
                         soldSerialBarcodes = ""
                     )
-                    inventoryDao.insertItem(item)
+                    db.withTransaction {
+                        val insertedId = inventoryDao.insertItem(item)
+                        val createdFamilyId = if (parentId > 0L) parentId else insertedId
+                        val effWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(item)
+                        val baseSummary = if (parentId > 0L) "شارژ پارت جدید در مدل" else "ثبت اولیه در انبار"
+                        val summaryWithNotes = if (item.notes.isNotBlank()) {
+                            "$baseSummary | ${item.notes.take(120)}"
+                        } else {
+                            baseSummary
+                        }
+                        inventoryPartEventDao.insertEvent(
+                            buildPartEvent(
+                                itemId = insertedId,
+                                familyId = createdFamilyId,
+                                barcode = item.barcode,
+                                itemTitle = item.title,
+                                goldType = item.goldType,
+                                eventType = com.example.data.db.InventoryPartEventEntity.EVENT_CREATED,
+                                timestamp = item.createdAt,
+                                toLocation = item.location,
+                                toStatus = item.status,
+                                quantityBefore = 0,
+                                quantityAfter = item.quantity,
+                                weightBefore = 0.0,
+                                weightAfter = effWeight,
+                                carat = item.carat,
+                                assayNumber = item.assayNumber,
+                                affectedSerials = item.serialBarcodes,
+                                changeSummary = summaryWithNotes
+                            )
+                        )
+                    }
 
                     if (finalIsPackaged && count > 1 && generatedSerialsList.size > 1) {
                         "$count عدد «$title» با بارکدهای سریالی ${generatedSerialsList.first()} تا ${generatedSerialsList.last()} در انبار ($location) ثبت گردید."
@@ -2848,6 +3176,29 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
                             inventoryDao.deleteById(id)
 
+                            val deletedEffWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(target)
+                            inventoryPartEventDao.insertEvent(
+                                buildPartEvent(
+                                    itemId = target.id,
+                                    familyId = oldFamilyId,
+                                    barcode = target.barcode,
+                                    itemTitle = target.title,
+                                    goldType = target.goldType,
+                                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_DELETED,
+                                    fromLocation = target.location,
+                                    fromStatus = target.status,
+                                    toStatus = "حذف شده",
+                                    quantityBefore = target.quantity,
+                                    quantityAfter = 0,
+                                    weightBefore = deletedEffWeight,
+                                    weightAfter = 0.0,
+                                    carat = target.carat,
+                                    assayNumber = target.assayNumber,
+                                    affectedSerials = target.serialBarcodes,
+                                    changeSummary = "حذف کامل پارت از انبار"
+                                )
+                            )
+
                             val linkedBatch = meltBatchDao.getByFamilyId(oldFamilyId)
                             if (survivingFamily.isEmpty()) {
                                 meltBatchDao.deleteByFamilyId(oldFamilyId)
@@ -2860,6 +3211,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 if (linkedBatch != null) {
                                     meltBatchDao.updateMeltBatch(linkedBatch.copy(abshodehFamilyId = newRoot.id))
                                 }
+                                inventoryPartEventDao.remapFamilyId(oldFamilyId, newRoot.id)
                             }
                         } else {
                             inventoryDao.deleteById(id)
@@ -2915,6 +3267,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             .orEmpty()
                         val shamsiDate = PersianFormatters.getCurrentShamsiDate()
 
+                        val cancelTs = System.currentTimeMillis()
                         var restoredCount = 0
                         sourceIds.forEach { srcId ->
                             val src = inventoryDao.getItemById(srcId)
@@ -2928,6 +3281,29 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         status = com.example.data.db.GoldItemEntity.STATUS_RETURNED,
                                         location = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
                                         notes = restoredNote
+                                    )
+                                )
+                                val srcWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(src)
+                                inventoryPartEventDao.insertEvent(
+                                    buildPartEvent(
+                                        itemId = src.id,
+                                        familyId = com.example.data.util.InventoryHistoryUtil.resolveFamilyId(src),
+                                        barcode = src.barcode,
+                                        itemTitle = src.title,
+                                        goldType = src.goldType,
+                                        eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_CANCELLED,
+                                        timestamp = cancelTs,
+                                        fromLocation = src.location,
+                                        toLocation = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
+                                        fromStatus = src.status,
+                                        toStatus = com.example.data.db.GoldItemEntity.STATUS_RETURNED,
+                                        quantityBefore = src.quantity,
+                                        quantityAfter = src.quantity,
+                                        weightBefore = srcWeight,
+                                        weightAfter = srcWeight,
+                                        carat = src.carat,
+                                        relatedBatchId = linkedBatch?.id ?: 0L,
+                                        changeSummary = "لغو ذوب و بازگشت از بوته ${crucible.barcode} به وضعیت مرجوعی"
                                     )
                                 )
                                 restoredCount++
@@ -2946,10 +3322,55 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     notes = restoredNote
                                 )
                             )
+                            val crucibleWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(crucible)
+                            inventoryPartEventDao.insertEvent(
+                                buildPartEvent(
+                                    itemId = crucible.id,
+                                    familyId = familyId,
+                                    barcode = crucible.barcode,
+                                    itemTitle = crucible.title,
+                                    goldType = crucible.goldType,
+                                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_CANCELLED,
+                                    timestamp = cancelTs,
+                                    fromLocation = crucible.location,
+                                    toLocation = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
+                                    fromStatus = crucible.status,
+                                    toStatus = com.example.data.db.GoldItemEntity.STATUS_RETURNED,
+                                    quantityBefore = crucible.quantity,
+                                    quantityAfter = crucible.quantity,
+                                    weightBefore = crucibleWeight,
+                                    weightAfter = crucibleWeight,
+                                    carat = crucible.carat,
+                                    relatedBatchId = linkedBatch?.id ?: 0L,
+                                    changeSummary = "لغو وضعیت در حال ذوب و بازگشت به وضعیت مرجوعی"
+                                )
+                            )
                             meltBatchDao.deleteByFamilyId(familyId)
                             return@withTransaction "عملیات ذوب لغو شد و پارت به وضعیت مرجوعی بازگشت."
                         }
 
+                        val crucibleWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(crucible)
+                        inventoryPartEventDao.insertEvent(
+                            buildPartEvent(
+                                itemId = crucible.id,
+                                familyId = familyId,
+                                barcode = crucible.barcode,
+                                itemTitle = crucible.title,
+                                goldType = crucible.goldType,
+                                eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_CANCELLED,
+                                timestamp = cancelTs,
+                                fromLocation = crucible.location,
+                                fromStatus = crucible.status,
+                                toStatus = "لغو ذوب",
+                                quantityBefore = crucible.quantity,
+                                quantityAfter = 0,
+                                weightBefore = crucibleWeight,
+                                weightAfter = 0.0,
+                                carat = crucible.carat,
+                                relatedBatchId = linkedBatch?.id ?: 0L,
+                                changeSummary = "لغو بوته ذوب و بازگشت ${PersianFormatters.toPersianDigits(restoredCount)} قطعه مبدا به مرجوعی"
+                            )
+                        )
                         inventoryDao.deleteById(crucible.id)
                         meltBatchDao.deleteByFamilyId(familyId)
                         val countText = PersianFormatters.toPersianDigits(restoredCount.toString())
@@ -3147,6 +3568,50 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
                         inventoryDao.updateItem(resolvedItem)
                         val familyId = if (resolvedItem.parentId > 0L) resolvedItem.parentId else resolvedItem.id
+                        if (existingBeforeEdit != null) {
+                            val diffSummary = com.example.data.util.InventoryHistoryUtil.buildEditDiffSummary(
+                                before = existingBeforeEdit,
+                                after = resolvedItem
+                            )
+                            if (diffSummary.isNotBlank()) {
+                                val onlyLocationChanged = existingBeforeEdit.location.trim() != resolvedItem.location.trim() &&
+                                    com.example.data.util.InventoryHistoryUtil.buildEditDiffSummary(
+                                        before = existingBeforeEdit.copy(location = resolvedItem.location),
+                                        after = resolvedItem
+                                    ).isBlank()
+                                val onlyActiveChanged = existingBeforeEdit.isActive != resolvedItem.isActive &&
+                                    com.example.data.util.InventoryHistoryUtil.buildEditDiffSummary(
+                                        before = existingBeforeEdit.copy(isActive = resolvedItem.isActive),
+                                        after = resolvedItem
+                                    ).isBlank()
+                                val resolvedEventType = when {
+                                    onlyLocationChanged -> com.example.data.db.InventoryPartEventEntity.EVENT_LOCATION_TRANSFER
+                                    onlyActiveChanged -> com.example.data.db.InventoryPartEventEntity.EVENT_STATUS_TOGGLED
+                                    else -> com.example.data.db.InventoryPartEventEntity.EVENT_EDITED
+                                }
+                                inventoryPartEventDao.insertEvent(
+                                    buildPartEvent(
+                                        itemId = resolvedItem.id,
+                                        familyId = familyId,
+                                        barcode = resolvedItem.barcode,
+                                        itemTitle = resolvedItem.title,
+                                        goldType = resolvedItem.goldType,
+                                        eventType = resolvedEventType,
+                                        fromLocation = existingBeforeEdit.location,
+                                        toLocation = resolvedItem.location,
+                                        fromStatus = existingBeforeEdit.status,
+                                        toStatus = resolvedItem.status,
+                                        quantityBefore = existingBeforeEdit.quantity,
+                                        quantityAfter = resolvedItem.quantity,
+                                        weightBefore = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(existingBeforeEdit),
+                                        weightAfter = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(resolvedItem),
+                                        carat = resolvedItem.carat,
+                                        assayNumber = resolvedItem.assayNumber,
+                                        changeSummary = diffSummary
+                                    )
+                                )
+                            }
+                        }
                         val linkedBatch = meltBatchDao.getByFamilyId(familyId)
                         if (linkedBatch != null) {
                             val familyBatches = inventoryDao.getFamilyItems(familyId)
@@ -3387,6 +3852,48 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             )
                             inventoryDao.updateItem(updated)
                             updatedBatches.add(updated)
+                            val isClosedTerminalBatch =
+                                batch.status.equals(com.example.data.db.GoldItemEntity.STATUS_SOLD, ignoreCase = true) ||
+                                    batch.status.equals(com.example.data.db.GoldItemEntity.STATUS_MELTED, ignoreCase = true) ||
+                                    batch.status.equals("مسترد به سازنده", ignoreCase = true)
+                            if (!isClosedTerminalBatch) {
+                                val familyDiffSummary = com.example.data.util.InventoryHistoryUtil.buildEditDiffSummary(
+                                    before = batch,
+                                    after = updated
+                                )
+                                if (familyDiffSummary.isNotBlank()) {
+                                    val onlyActiveChanged = batch.isActive != updated.isActive &&
+                                        com.example.data.util.InventoryHistoryUtil.buildEditDiffSummary(
+                                            before = batch.copy(isActive = updated.isActive),
+                                            after = updated
+                                        ).isBlank()
+                                    inventoryPartEventDao.insertEvent(
+                                        buildPartEvent(
+                                            itemId = updated.id,
+                                            familyId = familyId,
+                                            barcode = updated.barcode,
+                                            itemTitle = updated.title,
+                                            goldType = updated.goldType,
+                                            eventType = if (onlyActiveChanged) {
+                                                com.example.data.db.InventoryPartEventEntity.EVENT_STATUS_TOGGLED
+                                            } else {
+                                                com.example.data.db.InventoryPartEventEntity.EVENT_EDITED
+                                            },
+                                            fromLocation = batch.location,
+                                            toLocation = updated.location,
+                                            fromStatus = batch.status,
+                                            toStatus = updated.status,
+                                            quantityBefore = batch.quantity,
+                                            quantityAfter = updated.quantity,
+                                            weightBefore = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(batch),
+                                            weightAfter = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(updated),
+                                            carat = updated.carat,
+                                            assayNumber = updated.assayNumber,
+                                            changeSummary = familyDiffSummary
+                                        )
+                                    )
+                                }
+                            }
                         }
                         FamilyUpdateOutcome(
                             blockedMessage = null,
@@ -3492,6 +3999,32 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             notes = updatedNote
                         )
                         inventoryDao.updateItem(updated)
+                        val familyId = if (item.parentId > 0L) item.parentId else item.id
+                        inventoryPartEventDao.insertEvent(
+                            buildPartEvent(
+                                itemId = item.id,
+                                familyId = familyId,
+                                barcode = item.barcode,
+                                itemTitle = item.title,
+                                goldType = item.goldType,
+                                eventType = com.example.data.db.InventoryPartEventEntity.EVENT_RETURNED_TO_MANUFACTURER,
+                                fromLocation = item.location,
+                                toLocation = updated.location,
+                                fromStatus = item.status,
+                                toStatus = updated.status,
+                                quantityBefore = item.quantity,
+                                quantityAfter = updated.quantity,
+                                weightBefore = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(item),
+                                weightAfter = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(updated),
+                                carat = updated.carat,
+                                assayNumber = updated.assayNumber,
+                                affectedSerials = item.serialBarcodes,
+                                changeSummary = buildString {
+                                    append("سازنده: $mfgLabel")
+                                    if (returnReason.trim().isNotBlank()) append(" | علت: ${returnReason.trim()}")
+                                }
+                            )
+                        )
                         Pair(null, "قطعه «${item.title}» به سازنده ($mfgLabel) ارجاع داده شد.")
                     }
                 }
@@ -3548,6 +4081,32 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             notes = updatedNote
                         )
                         inventoryDao.updateItem(updated)
+                        val familyId = if (item.parentId > 0L) item.parentId else item.id
+                        inventoryPartEventDao.insertEvent(
+                            buildPartEvent(
+                                itemId = item.id,
+                                familyId = familyId,
+                                barcode = item.barcode,
+                                itemTitle = item.title,
+                                goldType = item.goldType,
+                                eventType = com.example.data.db.InventoryPartEventEntity.EVENT_REPAIR_SENT,
+                                fromLocation = item.location,
+                                toLocation = updated.location,
+                                fromStatus = item.status,
+                                toStatus = updated.status,
+                                quantityBefore = item.quantity,
+                                quantityAfter = updated.quantity,
+                                weightBefore = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(item),
+                                weightAfter = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(updated),
+                                carat = updated.carat,
+                                assayNumber = updated.assayNumber,
+                                affectedSerials = item.serialBarcodes,
+                                changeSummary = buildString {
+                                    append("کارگاه: $wsLabel")
+                                    if (repairDescription.trim().isNotBlank()) append(" | شرح: ${repairDescription.trim()}")
+                                }
+                            )
+                        )
                         Pair(null, "قطعه «${item.title}» جهت تعمیر به کارگاه ارسال گردید.")
                     }
                 }
@@ -3616,6 +4175,32 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             notes = updatedNote
                         )
                         inventoryDao.updateItem(updated)
+                        val familyId = if (item.parentId > 0L) item.parentId else item.id
+                        inventoryPartEventDao.insertEvent(
+                            buildPartEvent(
+                                itemId = item.id,
+                                familyId = familyId,
+                                barcode = item.barcode,
+                                itemTitle = item.title,
+                                goldType = item.goldType,
+                                eventType = com.example.data.db.InventoryPartEventEntity.EVENT_REPAIR_COMPLETED,
+                                fromLocation = item.location,
+                                toLocation = updated.location,
+                                fromStatus = item.status,
+                                toStatus = updated.status,
+                                quantityBefore = item.quantity,
+                                quantityAfter = updated.quantity,
+                                weightBefore = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(item),
+                                weightAfter = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(updated),
+                                carat = updated.carat,
+                                assayNumber = updated.assayNumber,
+                                affectedSerials = item.serialBarcodes,
+                                changeSummary = buildString {
+                                    append("بازگشت پس از تعمیر به $cleanLoc")
+                                    if (extraNote.isNotBlank()) append(" | $extraNote")
+                                }
+                            )
+                        )
                         Pair(null, "قطعه «${item.title}» پس از اتمام تعمیر با وضعیت «موجود» به $cleanLoc بازگردانده شد.")
                     }
                 }
@@ -3794,7 +4379,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
                         val nowTs = System.currentTimeMillis()
                         val resolvedMkt18k = resolveCurrent18kMarketPrice(fallbackPrice = effectiveCostPerGram)
-                        meltBatchDao.insertMeltBatch(
+                        val singleMeltBatchId = meltBatchDao.insertMeltBatch(
                             com.example.data.db.MeltBatchEntity(
                                 abshodehFamilyId = newId,
                                 abshodehBarcode = resolvedBarcode,
@@ -3829,6 +4414,57 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 sentAt = nowTs,
                                 completedAt = nowTs,
                                 notes = notes
+                            )
+                        )
+                        val origFamilyId = if (item.parentId > 0L) item.parentId else item.id
+                        inventoryPartEventDao.insertEvents(
+                            listOf(
+                                buildPartEvent(
+                                    itemId = item.id,
+                                    familyId = origFamilyId,
+                                    barcode = item.barcode,
+                                    itemTitle = item.title,
+                                    goldType = item.goldType,
+                                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_SENT,
+                                    timestamp = nowTs,
+                                    fromLocation = item.location,
+                                    toLocation = updatedOriginal.location,
+                                    fromStatus = item.status,
+                                    toStatus = updatedOriginal.status,
+                                    quantityBefore = item.quantity,
+                                    quantityAfter = updatedOriginal.quantity,
+                                    weightBefore = inputNet,
+                                    weightAfter = netW,
+                                    carat = carat,
+                                    assayNumber = cleanAssay,
+                                    relatedBatchId = singleMeltBatchId,
+                                    affectedSerials = item.serialBarcodes,
+                                    changeSummary = "ذوب تکی و تبدیل به آبشده $resolvedBarcode"
+                                ),
+                                buildPartEvent(
+                                    itemId = newId,
+                                    familyId = newId,
+                                    barcode = resolvedBarcode,
+                                    itemTitle = newMeltedItem.title,
+                                    goldType = newMeltedItem.goldType,
+                                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_COMPLETED,
+                                    timestamp = nowTs,
+                                    fromLocation = com.example.data.db.GoldItemEntity.LOCATION_MELTING,
+                                    toLocation = newMeltedItem.location,
+                                    fromStatus = com.example.data.db.GoldItemEntity.STATUS_IN_MELTING,
+                                    toStatus = newMeltedItem.status,
+                                    quantityBefore = 0,
+                                    quantityAfter = newMeltedItem.quantity,
+                                    weightBefore = inputNet,
+                                    weightAfter = netW,
+                                    carat = carat,
+                                    assayNumber = cleanAssay,
+                                    relatedBatchId = singleMeltBatchId,
+                                    changeSummary = buildString {
+                                        append("حاصل از ذوب قطعه ${item.barcode} (${item.title})")
+                                        if (notes.trim().isNotBlank()) append(" | ${notes.trim()}")
+                                    }
+                                )
                             )
                         )
                         Pair(null, resolvedBarcode)
@@ -4017,7 +4653,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         }
 
                         // ثبت سند بوته ذوب برای تطبیق دقیق با ترازنامه وزنی و سود و زیان
-                        meltBatchDao.insertMeltBatch(
+                        val batchMeltId = meltBatchDao.insertMeltBatch(
                             com.example.data.db.MeltBatchEntity(
                                 abshodehFamilyId = newMasterId,
                                 abshodehBarcode = crucibleBarcode,
@@ -4047,6 +4683,62 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 notes = cleanNotes
                             )
                         )
+                        val meltSentEvents = mutableListOf<com.example.data.db.InventoryPartEventEntity>()
+                        meltSentEvents.add(
+                            buildPartEvent(
+                                itemId = newMasterId,
+                                familyId = newMasterId,
+                                barcode = crucibleBarcode,
+                                itemTitle = crucibleTitle,
+                                goldType = crucibleEntity.goldType,
+                                eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_SENT,
+                                timestamp = nowTs,
+                                fromLocation = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
+                                toLocation = crucibleEntity.location,
+                                fromStatus = com.example.data.db.GoldItemEntity.STATUS_RETURNED,
+                                toStatus = crucibleEntity.status,
+                                quantityBefore = liveReturnedItems.size,
+                                quantityAfter = 1,
+                                weightBefore = totalNet,
+                                weightAfter = totalNet,
+                                carat = weightedCarat,
+                                relatedBatchId = batchMeltId,
+                                changeSummary = buildString {
+                                    append("تشکیل بوته ذوب تجمیعی از ${PersianFormatters.toPersianDigits(liveReturnedItems.size.toString())} پارت مرجوعی")
+                                    if (cleanNotes.isNotBlank()) append(" | $cleanNotes")
+                                }
+                            )
+                        )
+                        resolvedItemUpdates.forEach { (item, finalStoneW, finalCarat) ->
+                            val grossW = com.example.ui.components.resolveMeltGrossWeight(item)
+                            val finalNetW = MoneyMath.subtractWeights(grossW, finalStoneW)
+                            val srcFamilyId = if (item.parentId > 0L) item.parentId else item.id
+                            meltSentEvents.add(
+                                buildPartEvent(
+                                    itemId = item.id,
+                                    familyId = srcFamilyId,
+                                    barcode = item.barcode,
+                                    itemTitle = item.title,
+                                    goldType = item.goldType,
+                                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_SENT,
+                                    timestamp = nowTs,
+                                    fromLocation = item.location,
+                                    toLocation = com.example.data.db.GoldItemEntity.LOCATION_MELTING,
+                                    fromStatus = item.status,
+                                    toStatus = com.example.data.db.GoldItemEntity.STATUS_MELTED,
+                                    quantityBefore = item.quantity,
+                                    quantityAfter = item.quantity,
+                                    weightBefore = if (item.netWeight > 0.0) item.netWeight else item.weight,
+                                    weightAfter = finalNetW,
+                                    carat = finalCarat,
+                                    assayNumber = item.assayNumber,
+                                    relatedBatchId = batchMeltId,
+                                    affectedSerials = item.serialBarcodes,
+                                    changeSummary = "ارسال به بوته ذوب تجمیعی $crucibleBarcode"
+                                )
+                            )
+                        }
+                        inventoryPartEventDao.insertEvents(meltSentEvents)
                         Pair(null, Pair(liveReturnedItems.size, crucibleBarcode))
                     }
                 }
@@ -4235,6 +4927,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         )
 
                         // در صورت تقسیم به چند شمش کوچک، ایجاد پارت‌های ۲ تا N زیرمجموعه همان Parent ID با بارکد یکتا و سهم متناسب هزینه‌ها
+                        val createdExtraIngots = mutableListOf<Triple<Long, String, com.example.ui.components.SplitIngotSpec>>()
                         if (cleanIngots.size > 1) {
                             val generatedInBatch = mutableSetOf<String>()
                             val nowTs = System.currentTimeMillis()
@@ -4250,7 +4943,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     additionalReserved = generatedInBatch
                                 )
                                 generatedInBatch.add(com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(partBarcode))
-                                inventoryDao.insertItem(
+                                val extraId = inventoryDao.insertItem(
                                     com.example.data.db.GoldItemEntity(
                                         parentId = familyId,
                                         barcode = partBarcode,
@@ -4275,6 +4968,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         isActive = crucibleItem.isActive
                                     )
                                 )
+                                createdExtraIngots.add(Triple(extraId, partBarcode, spec))
                             }
                         }
 
@@ -4290,7 +4984,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val resolvedOutputMarketVal = if (resolvedMarket18k > 0L) {
                             MoneyMath.toToman(output750Bd.multiply(MoneyMath.bd(resolvedMarket18k), MoneyMath.MATH_CONTEXT))
                         } else 0L
-                        if (existingMeltRecord != null) {
+                        val resolvedMeltBatchId: Long = if (existingMeltRecord != null) {
                             meltBatchDao.updateMeltBatch(
                                 existingMeltRecord.copy(
                                     title = modelDisplayTitle,
@@ -4315,6 +5009,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     notes = listOf(existingMeltRecord.notes, cleanCompletionNote).filter { it.isNotBlank() }.joinToString(" | ")
                                 )
                             )
+                            existingMeltRecord.id
                         } else {
                             meltBatchDao.insertMeltBatch(
                                 com.example.data.db.MeltBatchEntity(
@@ -4348,6 +5043,66 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 )
                             )
                         }
+                        val meltCompletedEvents = mutableListOf<com.example.data.db.InventoryPartEventEntity>()
+                        val firstAssay = firstIngot.assayNumber.trim().ifBlank { cleanAssay }
+                        meltCompletedEvents.add(
+                            buildPartEvent(
+                                itemId = crucibleItem.id,
+                                familyId = familyId,
+                                barcode = crucibleItem.barcode,
+                                itemTitle = modelDisplayTitle,
+                                goldType = "GOLD_MELTED",
+                                eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_COMPLETED,
+                                timestamp = nowDoneTs,
+                                fromLocation = crucibleItem.location,
+                                toLocation = cleanLoc,
+                                fromStatus = crucibleItem.status,
+                                toStatus = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                                quantityBefore = crucibleItem.quantity,
+                                quantityAfter = 1,
+                                weightBefore = crucibleItem.netWeight,
+                                weightAfter = firstIngot.weight,
+                                carat = safeCarat,
+                                assayNumber = firstAssay,
+                                relatedBatchId = resolvedMeltBatchId,
+                                changeSummary = buildString {
+                                    if (cleanIngots.size > 1) append("تکمیل ذوب و تقسیم به ${PersianFormatters.toPersianDigits(cleanIngots.size.toString())} شمش (شمش #۱)")
+                                    else append("تکمیل ذوب و ثبت آبشده آماده فروش")
+                                    if (cleanCompletionNote.isNotBlank()) append(" | $cleanCompletionNote")
+                                }
+                            )
+                        )
+                        createdExtraIngots.forEachIndexed { idx, (extraId, partBarcode, spec) ->
+                            val partNum = idx + 2
+                            val specAssay = spec.assayNumber.trim().ifBlank { cleanAssay }
+                            meltCompletedEvents.add(
+                                buildPartEvent(
+                                    itemId = extraId,
+                                    familyId = familyId,
+                                    barcode = partBarcode,
+                                    itemTitle = modelDisplayTitle,
+                                    goldType = "GOLD_MELTED",
+                                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_MELT_COMPLETED,
+                                    timestamp = nowDoneTs + idx + 1,
+                                    fromLocation = com.example.data.db.GoldItemEntity.LOCATION_MELTING,
+                                    toLocation = cleanLoc,
+                                    fromStatus = com.example.data.db.GoldItemEntity.STATUS_IN_MELTING,
+                                    toStatus = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                                    quantityBefore = 0,
+                                    quantityAfter = 1,
+                                    weightBefore = 0.0,
+                                    weightAfter = spec.weight,
+                                    carat = safeCarat,
+                                    assayNumber = specAssay,
+                                    relatedBatchId = resolvedMeltBatchId,
+                                    changeSummary = buildString {
+                                        append("شمش #${PersianFormatters.toPersianDigits(partNum.toString())} حاصل از تکمیل ذوب بوته ${crucibleItem.barcode}")
+                                        if (spec.notes.trim().isNotBlank()) append(" | ${spec.notes.trim()}")
+                                    }
+                                )
+                            )
+                        }
+                        inventoryPartEventDao.insertEvents(meltCompletedEvents)
                         Pair(null, Pair(cleanIngots.size, safeCarat))
                     }
                 }
@@ -6111,6 +6866,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 invItem.soldSerialBarcodes
                             }
 
+                            val invFamilyId = if (invItem.parentId > 0L) invItem.parentId else invItem.id
+                            val invEffectiveWeightBefore = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(invItem)
+                            val consumedSerialsCsv = if (consumedSerials.isNotEmpty()) {
+                                com.example.data.util.GoldBarcodeUtil.serializeSerialList(consumedSerials)
+                            } else ""
+
                             if (remainingQuantity <= 0 || isMeltedSale) {
                                 val updatedRows = inventoryDao.updateItemReturningCount(
                                     invItem.copy(
@@ -6130,6 +6891,30 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         "⛔ عدم تطابق تعداد ردیف به‌روزرسانی‌شده در انبار برای «${invItem.title}»؛ تراکنش جهت حفظ صحت موجودی بازگردانی شد."
                                     )
                                 }
+                                inventoryPartEventDao.insertEvent(
+                                    buildPartEvent(
+                                        itemId = invItem.id,
+                                        familyId = invFamilyId,
+                                        barcode = invItem.barcode,
+                                        itemTitle = invItem.title,
+                                        goldType = invItem.goldType,
+                                        eventType = com.example.data.db.InventoryPartEventEntity.EVENT_SOLD,
+                                        timestamp = nowTime,
+                                        fromLocation = invItem.location,
+                                        toLocation = invItem.location,
+                                        fromStatus = invItem.status,
+                                        toStatus = com.example.data.db.GoldItemEntity.STATUS_SOLD,
+                                        quantityBefore = invItem.quantity,
+                                        quantityAfter = 0,
+                                        weightBefore = invEffectiveWeightBefore,
+                                        weightAfter = 0.0,
+                                        carat = invItem.carat,
+                                        assayNumber = invItem.assayNumber,
+                                        invoiceNumber = savedInvoice.invoiceNumber,
+                                        affectedSerials = consumedSerialsCsv,
+                                        changeSummary = if (savedInvoice.customerName.isNotBlank()) "فروش کامل به ${savedInvoice.customerName}" else "فروش کامل"
+                                    )
+                                )
                             } else {
                                 val unitWeightInInv = if (invItem.quantity > 0) invItem.weight / invItem.quantity.toDouble() else 0.0
                                 val unitNetInInv = if (invItem.quantity > 0) invItem.netWeight / invItem.quantity.toDouble() else 0.0
@@ -6222,6 +7007,33 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             "⛔ عدم تطابق تعداد ردیف به‌روزرسانی‌شده در انبار برای «${invItem.title}»؛ تراکنش جهت حفظ صحت موجودی بازگردانی شد."
                                         )
                                     }
+                                    val allExhaustedSerials = if (isPackagedBatch) {
+                                        com.example.data.util.GoldBarcodeUtil.serializeSerialList(consumedSerials + activeSerials)
+                                    } else consumedSerialsCsv
+                                    inventoryPartEventDao.insertEvent(
+                                        buildPartEvent(
+                                            itemId = invItem.id,
+                                            familyId = invFamilyId,
+                                            barcode = invItem.barcode,
+                                            itemTitle = invItem.title,
+                                            goldType = invItem.goldType,
+                                            eventType = com.example.data.db.InventoryPartEventEntity.EVENT_SOLD,
+                                            timestamp = nowTime,
+                                            fromLocation = invItem.location,
+                                            toLocation = invItem.location,
+                                            fromStatus = invItem.status,
+                                            toStatus = com.example.data.db.GoldItemEntity.STATUS_SOLD,
+                                            quantityBefore = invItem.quantity,
+                                            quantityAfter = 0,
+                                            weightBefore = invEffectiveWeightBefore,
+                                            weightAfter = 0.0,
+                                            carat = invItem.carat,
+                                            assayNumber = invItem.assayNumber,
+                                            invoiceNumber = savedInvoice.invoiceNumber,
+                                            affectedSerials = allExhaustedSerials,
+                                            changeSummary = if (savedInvoice.customerName.isNotBlank()) "اتمام وزن و فروش کامل به ${savedInvoice.customerName}" else "اتمام وزن و فروش کامل"
+                                        )
+                                    )
                                 } else {
                                     val updatedRows = inventoryDao.updateItemReturningCount(
                                         invItem.copy(
@@ -6239,6 +7051,39 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             "⛔ عدم تطابق تعداد ردیف به‌روزرسانی‌شده در انبار برای «${invItem.title}»؛ تراکنش جهت حفظ صحت موجودی بازگردانی شد."
                                         )
                                     }
+                                    val remEffectiveWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(
+                                        invItem.copy(
+                                            weight = remainingGrossWeight,
+                                            netWeight = remainingNetWeight
+                                        )
+                                    )
+                                    inventoryPartEventDao.insertEvent(
+                                        buildPartEvent(
+                                            itemId = invItem.id,
+                                            familyId = invFamilyId,
+                                            barcode = invItem.barcode,
+                                            itemTitle = invItem.title,
+                                            goldType = invItem.goldType,
+                                            eventType = com.example.data.db.InventoryPartEventEntity.EVENT_PARTIAL_SOLD,
+                                            timestamp = nowTime,
+                                            fromLocation = invItem.location,
+                                            toLocation = invItem.location,
+                                            fromStatus = invItem.status,
+                                            toStatus = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
+                                            quantityBefore = invItem.quantity,
+                                            quantityAfter = remainingQuantity,
+                                            weightBefore = invEffectiveWeightBefore,
+                                            weightAfter = remEffectiveWeight,
+                                            carat = invItem.carat,
+                                            assayNumber = invItem.assayNumber,
+                                            invoiceNumber = savedInvoice.invoiceNumber,
+                                            affectedSerials = consumedSerialsCsv,
+                                            changeSummary = buildString {
+                                                append("فروش جزئی ${PersianFormatters.toPersianDigits(chunkCount.toString())} عدد")
+                                                if (savedInvoice.customerName.isNotBlank()) append(" به ${savedInvoice.customerName}")
+                                            }
+                                        )
+                                    )
                                 }
                             }
                         } else {
@@ -6258,6 +7103,32 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                                     "⛔ خطا در به‌روزرسانی تک‌ردیفه کالای «${strictFallback.item.title}»؛ تراکنش بازگردانی شد."
                                                 )
                                             }
+                                            val fbItem = strictFallback.item
+                                            val fbFamilyId = if (fbItem.parentId > 0L) fbItem.parentId else fbItem.id
+                                            inventoryPartEventDao.insertEvent(
+                                                buildPartEvent(
+                                                    itemId = fbItem.id,
+                                                    familyId = fbFamilyId,
+                                                    barcode = fbItem.barcode,
+                                                    itemTitle = fbItem.title,
+                                                    goldType = fbItem.goldType,
+                                                    eventType = com.example.data.db.InventoryPartEventEntity.EVENT_SOLD,
+                                                    timestamp = nowTime,
+                                                    fromLocation = fbItem.location,
+                                                    toLocation = fbItem.location,
+                                                    fromStatus = fbItem.status,
+                                                    toStatus = com.example.data.db.GoldItemEntity.STATUS_SOLD,
+                                                    quantityBefore = fbItem.quantity,
+                                                    quantityAfter = 0,
+                                                    weightBefore = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(fbItem),
+                                                    weightAfter = 0.0,
+                                                    carat = fbItem.carat,
+                                                    assayNumber = fbItem.assayNumber,
+                                                    invoiceNumber = savedInvoice.invoiceNumber,
+                                                    affectedSerials = if (fbItem.serialBarcodes.isNotBlank() || fbItem.soldSerialBarcodes.isNotBlank()) fallbackCode else "",
+                                                    changeSummary = if (savedInvoice.customerName.isNotBlank()) "فروش به ${savedInvoice.customerName}" else "فروش کالا"
+                                                )
+                                            )
                                         }
                                         is com.example.data.db.InventoryLookupResult.Ambiguous -> {
                                             throw InvoiceValidationAbortException(
@@ -7085,6 +7956,30 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     inventoryDao.updateItem(
                                         invEntity.copy(soldInvoiceNumber = replacementNumber)
                                     )
+                                    val repFamilyId = if (invEntity.parentId > 0L) invEntity.parentId else invEntity.id
+                                    inventoryPartEventDao.insertEvent(
+                                        buildPartEvent(
+                                            itemId = invEntity.id,
+                                            familyId = repFamilyId,
+                                            barcode = invEntity.barcode,
+                                            itemTitle = invEntity.title,
+                                            goldType = invEntity.goldType,
+                                            eventType = com.example.data.db.InventoryPartEventEntity.EVENT_EDITED,
+                                            timestamp = nowTs,
+                                            fromLocation = invEntity.location,
+                                            toLocation = invEntity.location,
+                                            fromStatus = invEntity.status,
+                                            toStatus = invEntity.status,
+                                            quantityBefore = invEntity.quantity,
+                                            quantityAfter = invEntity.quantity,
+                                            weightBefore = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(invEntity),
+                                            weightAfter = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(invEntity),
+                                            carat = invEntity.carat,
+                                            assayNumber = invEntity.assayNumber,
+                                            invoiceNumber = replacementNumber,
+                                            changeSummary = "انتقال مرجع فروش از فاکتور ${liveInvoice.invoiceNumber} به فاکتور جایگزین $replacementNumber"
+                                        )
+                                    )
                                 }
                             }
 
@@ -7412,9 +8307,49 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     accessories = existing?.accessories ?: "",
                                     createdAt = System.currentTimeMillis(),
                                     isActive = inheritedActive,
+                                    assayNumber = existing?.assayNumber?.trim().orEmpty(),
                                     serialBarcodes = retSerials
                                 )
-                                inventoryDao.insertItem(newReturnedBatch)
+                                val retInsertedId = inventoryDao.insertItem(newReturnedBatch)
+                                val retFamilyId = if (targetParentId > 0L) targetParentId else retInsertedId
+                                val retEffectiveWeight = com.example.data.util.InventoryHistoryUtil.resolveEffectiveWeight(newReturnedBatch)
+                                // ثبت رویداد مرجوعی صرفاً یک‌بار روی خود پارت جدید -RET همراه با ارجاع شفاف به بارکد پارت مبدأ
+                                // (تا در تاریخچه کل انبار تکرار ایجاد نشود و روی پارت مبدأ تغییر جعلی تعداد/وزن/وضعیت ثبت نگردد)
+                                inventoryPartEventDao.insertEvent(
+                                    buildPartEvent(
+                                        itemId = retInsertedId,
+                                        familyId = retFamilyId,
+                                        barcode = newReturnedBatch.barcode,
+                                        itemTitle = newReturnedBatch.title,
+                                        goldType = newReturnedBatch.goldType,
+                                        eventType = com.example.data.db.InventoryPartEventEntity.EVENT_RETURNED,
+                                        timestamp = newReturnedBatch.createdAt,
+                                        fromLocation = "",
+                                        toLocation = newReturnedBatch.location,
+                                        fromStatus = com.example.data.db.GoldItemEntity.STATUS_SOLD,
+                                        toStatus = newReturnedBatch.status,
+                                        quantityBefore = 0,
+                                        quantityAfter = newReturnedBatch.quantity,
+                                        weightBefore = 0.0,
+                                        weightAfter = retEffectiveWeight,
+                                        carat = newReturnedBatch.carat,
+                                        assayNumber = newReturnedBatch.assayNumber,
+                                        invoiceNumber = liveInvoice.invoiceNumber,
+                                        relatedBatchId = existing?.id ?: 0L,
+                                        affectedSerials = retSerials,
+                                        changeSummary = buildString {
+                                            append("مرجوعی از فاکتور ${liveInvoice.invoiceNumber}")
+                                            if (existing != null && existing.barcode.isNotBlank()) {
+                                                append(" (پارت مبدأ: ${existing.barcode})")
+                                            }
+                                            if (chunkSerials.size > 1) {
+                                                append(" | سریال‌های مبدأ: ${chunkSerials.joinToString("، ")}")
+                                            }
+                                            if (liveInvoice.customerName.isNotBlank()) append(" • ${liveInvoice.customerName}")
+                                            if (voidReason.trim().isNotBlank()) append(" | علت: ${voidReason.trim()}")
+                                        }
+                                    )
+                                )
                             }
                         }
 
@@ -7983,11 +8918,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         val meltBatches: List<com.example.data.db.MeltBatchEntity> = emptyList(),
         val cheques: List<com.example.data.db.ChequeEntity> = emptyList(),
         val priceAlerts: List<com.example.data.db.PriceAlertEntity> = emptyList(),
-        val storeSettings: com.example.data.backup.DataBackupManager.StoreBackupSettings? = null
+        val storeSettings: com.example.data.backup.DataBackupManager.StoreBackupSettings? = null,
+        val inventoryPartEvents: List<com.example.data.db.InventoryPartEventEntity> = emptyList()
     )
 
     /**
-     * استخراج کلیه داده‌های فروشگاه (مشتریان، فاکتورها، انبار، اعتبارات، ذوب و ری‌گیری، چک‌ها، هشدارها و تنظیمات) جهت پشتیبان‌گیری یکپارچه
+     * استخراج کلیه داده‌های فروشگاه (مشتریان، فاکتورها، انبار، تاریخچه انبار، اعتبارات، ذوب و ری‌گیری، چک‌ها، هشدارها و تنظیمات) جهت پشتیبان‌گیری یکپارچه
      */
     suspend fun getAllDataForBackup(): BackupDataBundle {
         return withContext(Dispatchers.IO) {
@@ -8000,7 +8936,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     meltBatches = emptyList(),
                     cheques = emptyList(),
                     priceAlerts = emptyList(),
-                    storeSettings = buildCurrentStoreBackupSettings()
+                    storeSettings = buildCurrentStoreBackupSettings(),
+                    inventoryPartEvents = emptyList()
                 )
             }
             val app = getApplication<Application>()
@@ -8011,6 +8948,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             val meltBatches = meltBatchDao.getAllMeltBatchesList()
             val cheques = chequeDao.getAllChequesList()
             val priceAlerts = priceAlertDao.getAllAlertsList()
+            val partEvents = inventoryPartEventDao.getAllEventsList()
 
             val profile = SellerProfilePreferences.getProfile(app)
             val storeSettings = com.example.data.backup.DataBackupManager.StoreBackupSettings(
@@ -8035,7 +8973,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 meltBatches = meltBatches,
                 cheques = cheques,
                 priceAlerts = priceAlerts,
-                storeSettings = storeSettings
+                storeSettings = storeSettings,
+                inventoryPartEvents = partEvents
             )
         }
     }
@@ -8071,7 +9010,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 )
             }
             val app = getApplication<Application>()
-            val (customers, invoices, inventory, credits, meltBatches, cheques, priceAlerts) = financialMutex.withLock {
+            val snapRows = financialMutex.withLock {
                 db.withTransaction {
                     val c = customerDao.getAllCustomersList()
                     val i = salesInvoiceDao.getAllInvoicesList()
@@ -8080,6 +9019,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     val mb = meltBatchDao.getAllMeltBatchesList()
                     val ch = chequeDao.getAllChequesList()
                     val pa = priceAlertDao.getAllAlertsList()
+                    val pe = inventoryPartEventDao.getAllEventsList()
                     val refs = com.example.data.util.ProductImageStorage.collectAllReferencedImageRefs(
                         inventory = inv,
                         invoices = i,
@@ -8087,7 +9027,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     )
                     // قفل کردن تمام تصاویر ارجاع‌شده پیش از آزادسازی تراکنش و قفل دیتابیس
                     com.example.data.util.ProductImageStorage.pinImagesForBackup(operationId, refs)
-                    SnapshotRows(c, i, inv, cr, mb, ch, pa)
+                    SnapshotRows(c, i, inv, cr, mb, ch, pa, pe)
                 }
             }
 
@@ -8107,14 +9047,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             )
 
             BackupDataBundle(
-                customers = customers,
-                invoices = invoices,
-                inventory = inventory,
-                customerCredits = credits,
-                meltBatches = meltBatches,
-                cheques = cheques,
-                priceAlerts = priceAlerts,
-                storeSettings = storeSettings
+                customers = snapRows.customers,
+                invoices = snapRows.invoices,
+                inventory = snapRows.inventory,
+                customerCredits = snapRows.credits,
+                meltBatches = snapRows.meltBatches,
+                cheques = snapRows.cheques,
+                priceAlerts = snapRows.priceAlerts,
+                storeSettings = storeSettings,
+                inventoryPartEvents = snapRows.partEvents
             )
         }
     }
@@ -8126,7 +9067,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         val credits: List<com.example.data.db.CustomerCreditEntity>,
         val meltBatches: List<com.example.data.db.MeltBatchEntity>,
         val cheques: List<com.example.data.db.ChequeEntity>,
-        val priceAlerts: List<com.example.data.db.PriceAlertEntity>
+        val priceAlerts: List<com.example.data.db.PriceAlertEntity>,
+        val partEvents: List<com.example.data.db.InventoryPartEventEntity> = emptyList()
     )
 
     private fun buildCurrentStoreBackupSettings(): com.example.data.backup.DataBackupManager.StoreBackupSettings {
@@ -8158,7 +9100,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             customerCreditDao.getCreditsCount() > 0 ||
             meltBatchDao.getMeltBatchesCount() > 0 ||
             chequeDao.getChequesCount() > 0 ||
-            priceAlertDao.getAlertsCount() > 0
+            priceAlertDao.getAlertsCount() > 0 ||
+            inventoryPartEventDao.getEventsCount() > 0
         ) {
             return@withContext true
         }
@@ -8186,7 +9129,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 customerDao.getCustomersCount() +
                 chequeDao.getChequesCount() +
                 meltBatchDao.getMeltBatchesCount() +
-                priceAlertDao.getAlertsCount()
+                priceAlertDao.getAlertsCount() +
+                inventoryPartEventDao.getEventsCount()
             val refs = com.example.data.util.ProductImageStorage.collectAllReferencedImageRefsFromDb(db)
             com.example.data.backup.ZipBackupManager.estimateBackupFromRefs(
                 context = app,
@@ -8251,6 +9195,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     val meltBatchesCount = meltBatchDao.getMeltBatchesCount()
                     val chequesCount = chequeDao.getChequesCount()
                     val priceAlertsCount = priceAlertDao.getAlertsCount()
+                    val inventoryPartEventsCount = inventoryPartEventDao.getEventsCount()
 
                     val tCollectStartNs = System.nanoTime()
                     val refs = com.example.data.util.ProductImageStorage.collectAllReferencedImageRefsFromDb(db)
@@ -8267,7 +9212,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         meltBatchesCount = meltBatchesCount,
                         chequesCount = chequesCount,
                         priceAlertsCount = priceAlertsCount,
-                        storeSettings = storeSettings
+                        storeSettings = storeSettings,
+                        inventoryPartEventsCount = inventoryPartEventsCount
                     )
                     val snap = com.example.data.backup.ZipBackupManager.writeJsonSnapshotPhase(
                         source = pagedSource,
@@ -8863,6 +9809,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         }
                         if (commitResult.restoredAlertsCount > 0) {
                             add("${PersianFormatters.toPersianDigits(commitResult.restoredAlertsCount.toString())} هشدار قیمت")
+                        }
+                        if (commitResult.restoredInventoryPartEventsCount > 0) {
+                            add("${PersianFormatters.toPersianDigits(commitResult.restoredInventoryPartEventsCount.toString())} رویداد تاریخچه انبار")
                         }
                         if (settingsRestored) {
                             add("تنظیمات فروشگاه و لیبل")

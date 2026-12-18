@@ -4,6 +4,7 @@ import com.example.data.db.ChequeEntity
 import com.example.data.db.CustomerCreditEntity
 import com.example.data.db.CustomerEntity
 import com.example.data.db.GoldItemEntity
+import com.example.data.db.InventoryPartEventEntity
 import com.example.data.db.MeltBatchEntity
 import com.example.data.db.PriceAlertEntity
 import com.example.data.db.SalesInvoiceEntity
@@ -451,6 +452,20 @@ internal object BackupRecordValidator {
     fun validatePriceAlert(al: PriceAlertEntity, index1Based: Int) {
         requireFiniteNonNeg(al.targetPrice, "قیمت هدف هشدار شماره $index1Based")
         al.lastTriggeredPrice?.let { requireFinite(it, "آخرین قیمت فعال‌سازی هشدار شماره $index1Based") }
+    }
+
+    fun validateInventoryPartEvent(ev: InventoryPartEventEntity, index1Based: Int) {
+        if (ev.eventType.isBlank()) {
+            throw IllegalArgumentException("نوع رویداد تاریخچه انبار شماره $index1Based خالی است.")
+        }
+        if (ev.quantityBefore < 0 || ev.quantityAfter < 0) {
+            throw IllegalArgumentException("تعداد منفی در رکورد تاریخچه انبار شماره $index1Based")
+        }
+        requireFiniteNonNeg(ev.weightBefore, "وزن قبلی در رکورد تاریخچه انبار شماره $index1Based")
+        requireFiniteNonNeg(ev.weightAfter, "وزن بعدی در رکورد تاریخچه انبار شماره $index1Based")
+        if (ev.carat < 0 || ev.carat > 1000) {
+            throw IllegalArgumentException("عیار نامعتبر (${ev.carat}) در رکورد تاریخچه انبار شماره $index1Based")
+        }
     }
 
     private fun collectAndCheckGoldItemImageRefs(

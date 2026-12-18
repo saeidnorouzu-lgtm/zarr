@@ -203,8 +203,9 @@ class ZarNegarPhase7OptimizationTest {
         CoinType.values().forEach { assertEquals(it, CoinType.valueOf(it.name)) }
         PriceStatus.values().forEach { assertEquals(it, PriceStatus.valueOf(it.name)) }
 
-        assertEquals(35, AppDatabase.DATABASE_VERSION)
+        assertEquals(36, AppDatabase.DATABASE_VERSION)
         assertNotNull(AppDatabase.MIGRATION_34_35)
+        assertNotNull(AppDatabase.MIGRATION_35_36)
 
         val workerClasses = listOf(
             PriceAlertWorker::class.java,

@@ -6,6 +6,7 @@ import com.example.data.db.ChequeEntity
 import com.example.data.db.CustomerCreditEntity
 import com.example.data.db.CustomerEntity
 import com.example.data.db.GoldItemEntity
+import com.example.data.db.InventoryPartEventEntity
 import com.example.data.db.MeltBatchEntity
 import com.example.data.db.PriceAlertEntity
 import com.example.data.db.SalesInvoiceEntity
@@ -103,6 +104,7 @@ internal object BackupJsonStreamReader {
         var meltBatchesCount = 0
         var chequesCount = 0
         var priceAlertsCount = 0
+        var inventoryPartEventsCount = 0
         var totalRecords = 0
 
         val referencedImageRefs = LinkedHashSet<String>()
@@ -292,6 +294,17 @@ internal object BackupJsonStreamReader {
                         }
                     }
 
+                    "inventoryPartEvents" -> {
+                        readArrayOrSkipNull(reader) {
+                            while (reader.hasNext()) {
+                                bumpRecordCount()
+                                inventoryPartEventsCount++
+                                val ev = readInventoryPartEvent(reader)
+                                BackupRecordValidator.validateInventoryPartEvent(ev, inventoryPartEventsCount)
+                            }
+                        }
+                    }
+
                     "storeSettings" -> {
                         storeSettings = if (reader.peek() == JsonToken.NULL) {
                             reader.nextNull()
@@ -319,6 +332,7 @@ internal object BackupJsonStreamReader {
             meltBatchesCount == 0 &&
             chequesCount == 0 &&
             priceAlertsCount == 0 &&
+            inventoryPartEventsCount == 0 &&
             storeSettings == null
         ) {
             throw IllegalArgumentException("فایل پشتیبان فاقد اطلاعات معتبر است.")
@@ -357,7 +371,8 @@ internal object BackupJsonStreamReader {
             chequesCount = chequesCount,
             priceAlertsCount = priceAlertsCount,
             storeSettings = storeSettings,
-            referencedImageRefs = referencedImageRefs
+            referencedImageRefs = referencedImageRefs,
+            inventoryPartEventsCount = inventoryPartEventsCount
         )
     }
 
@@ -444,6 +459,7 @@ internal object BackupJsonStreamReader {
         val meltBatches = ArrayList<MeltBatchEntity>()
         val cheques = ArrayList<ChequeEntity>()
         val priceAlerts = ArrayList<PriceAlertEntity>()
+        val inventoryPartEvents = ArrayList<InventoryPartEventEntity>()
 
         JsonReader(rawReader).use { reader ->
             reader.isLenient = false
@@ -486,6 +502,9 @@ internal object BackupJsonStreamReader {
                     "priceAlerts" -> {
                         readArrayOrSkipNull(reader) { while (reader.hasNext()) priceAlerts.add(readPriceAlert(reader)) }
                     }
+                    "inventoryPartEvents" -> {
+                        readArrayOrSkipNull(reader) { while (reader.hasNext()) inventoryPartEvents.add(readInventoryPartEvent(reader)) }
+                    }
                     "storeSettings" -> {
                         storeSettings = if (reader.peek() == JsonToken.NULL) {
                             reader.nextNull(); null
@@ -513,7 +532,8 @@ internal object BackupJsonStreamReader {
             meltBatches = meltBatches,
             cheques = cheques,
             priceAlerts = priceAlerts,
-            storeSettings = storeSettings
+            storeSettings = storeSettings,
+            inventoryPartEvents = inventoryPartEvents
         )
         if (validatePayload) {
             DataBackupManager.validateBackupPayload(payload)
@@ -564,7 +584,9 @@ internal object BackupJsonStreamReader {
         onChequesBatch: suspend (List<ChequeEntity>) -> Unit,
         onChequesSectionEnd: suspend () -> Unit,
         onPriceAlertsBatch: suspend (List<PriceAlertEntity>) -> Unit,
-        onPriceAlertsSectionEnd: suspend () -> Unit
+        onPriceAlertsSectionEnd: suspend () -> Unit,
+        onInventoryPartEventsBatch: suspend (List<InventoryPartEventEntity>) -> Unit = {},
+        onInventoryPartEventsSectionEnd: suspend () -> Unit = {}
     ): Set<String> {
         val deferred = LinkedHashSet<String>()
         openFileJsonReader(
@@ -615,6 +637,12 @@ internal object BackupJsonStreamReader {
                     "priceAlerts" -> if (canConsumeSection(section)) {
                         streamBatchedArray(reader, batchSize, { readPriceAlert(it) }, onPriceAlertsBatch)
                         onPriceAlertsSectionEnd()
+                    } else {
+                        deferred.add(section); reader.skipValue()
+                    }
+                    "inventoryPartEvents" -> if (canConsumeSection(section)) {
+                        streamBatchedArray(reader, batchSize, { readInventoryPartEvent(it) }, onInventoryPartEventsBatch)
+                        onInventoryPartEventsSectionEnd()
                     } else {
                         deferred.add(section); reader.skipValue()
                     }
@@ -1464,6 +1492,93 @@ internal object BackupJsonStreamReader {
             triggeredAt = triggeredAtRaw.takeIf { it > 0L },
             lastTriggeredPrice = lastTriggeredPriceRaw.takeIf { it >= 0.0 },
             note = note
+        )
+    }
+
+    internal fun readInventoryPartEvent(reader: JsonReader): InventoryPartEventEntity {
+        val now = System.currentTimeMillis()
+        var id = 0L
+        var itemId = 0L
+        var familyId = 0L
+        var barcode = ""
+        var itemTitle = ""
+        var goldType = ""
+        var eventType = ""
+        var timestamp = now
+        var fromLocation = ""
+        var toLocation = ""
+        var fromStatus = ""
+        var toStatus = ""
+        var quantityBefore = 0
+        var quantityAfter = 0
+        var weightBefore = 0.0
+        var weightAfter = 0.0
+        var carat = 0
+        var assayNumber = ""
+        var invoiceNumber = ""
+        var relatedBatchId = 0L
+        var affectedSerials = ""
+        var changeSummary = ""
+        var actorId = ""
+        var actorName = ""
+
+        expectBeginObject(reader)
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "id" -> id = nextLongOrDefault(reader, 0L)
+                "itemId" -> itemId = nextLongOrDefault(reader, 0L)
+                "familyId" -> familyId = nextLongOrDefault(reader, 0L)
+                "barcode" -> barcode = nextStringOrDefault(reader, "")
+                "itemTitle" -> itemTitle = nextStringOrDefault(reader, "")
+                "goldType" -> goldType = nextStringOrDefault(reader, "")
+                "eventType" -> eventType = nextStringOrDefault(reader, "")
+                "timestamp" -> timestamp = nextLongOrDefault(reader, now)
+                "fromLocation" -> fromLocation = nextStringOrDefault(reader, "")
+                "toLocation" -> toLocation = nextStringOrDefault(reader, "")
+                "fromStatus" -> fromStatus = nextStringOrDefault(reader, "")
+                "toStatus" -> toStatus = nextStringOrDefault(reader, "")
+                "quantityBefore" -> quantityBefore = nextIntOrDefault(reader, 0)
+                "quantityAfter" -> quantityAfter = nextIntOrDefault(reader, 0)
+                "weightBefore" -> weightBefore = nextFiniteDoubleStrict(reader, "weightBefore", 0.0, required = false)
+                "weightAfter" -> weightAfter = nextFiniteDoubleStrict(reader, "weightAfter", 0.0, required = false)
+                "carat" -> carat = nextIntOrDefault(reader, 0)
+                "assayNumber" -> assayNumber = nextStringOrDefault(reader, "")
+                "invoiceNumber" -> invoiceNumber = nextStringOrDefault(reader, "")
+                "relatedBatchId" -> relatedBatchId = nextLongOrDefault(reader, 0L)
+                "affectedSerials" -> affectedSerials = nextStringOrDefault(reader, "")
+                "changeSummary" -> changeSummary = nextStringOrDefault(reader, "")
+                "actorId" -> actorId = nextStringOrDefault(reader, "")
+                "actorName" -> actorName = nextStringOrDefault(reader, "")
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+
+        return InventoryPartEventEntity(
+            id = id,
+            itemId = itemId,
+            familyId = familyId,
+            barcode = barcode,
+            itemTitle = itemTitle,
+            goldType = goldType,
+            eventType = eventType,
+            timestamp = timestamp,
+            fromLocation = fromLocation,
+            toLocation = toLocation,
+            fromStatus = fromStatus,
+            toStatus = toStatus,
+            quantityBefore = quantityBefore,
+            quantityAfter = quantityAfter,
+            weightBefore = weightBefore,
+            weightAfter = weightAfter,
+            carat = carat,
+            assayNumber = assayNumber,
+            invoiceNumber = invoiceNumber,
+            relatedBatchId = relatedBatchId,
+            affectedSerials = affectedSerials,
+            changeSummary = changeSummary,
+            actorId = actorId,
+            actorName = actorName
         )
     }
 

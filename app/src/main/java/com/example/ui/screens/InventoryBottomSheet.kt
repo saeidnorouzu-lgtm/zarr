@@ -171,6 +171,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.HistoryEdu
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.PostAdd
@@ -203,6 +204,8 @@ import com.example.ui.components.GoldInputField
 import com.example.ui.components.GoldQuantityInputField
 import com.example.ui.components.ParsianWeightSpinner
 import com.example.ui.components.ThousandsSeparatorVisualTransformation
+import com.example.ui.components.InventoryGlobalHistoryDialog
+import com.example.ui.components.InventoryPartHistoryDialog
 import com.example.ui.components.ModelKardexDialog
 import com.example.ui.components.PdfExportHelper
 import com.example.ui.components.PersianFormatters
@@ -298,6 +301,7 @@ fun InventoryBottomSheet(
     var invoiceHistoryIncludeFamily by remember { mutableStateOf(false) }
     var itemToRestock by remember { mutableStateOf<GoldItemEntity?>(null) }
     var itemForKardex by remember { mutableStateOf<GoldItemEntity?>(null) }
+    var batchForHistory by remember { mutableStateOf<Pair<GoldItemEntity, Int>?>(null) }
     var itemToProcessReturn by remember { mutableStateOf<GoldItemEntity?>(null) }
     var isGroupedByModelView by remember { mutableStateOf(false) }
     var manufacturers by remember { mutableStateOf(listOf("تهران", "اصفهان", "یزد", "تبریز", "مشهد", "کارگاه تابان", "طلاسازی آریا", "متفرقه")) }
@@ -360,6 +364,7 @@ fun InventoryBottomSheet(
         itemForInvoiceHistory == null &&
         itemToRestock == null &&
         itemForKardex == null &&
+        batchForHistory == null &&
         itemToProcessReturn == null
 
     androidx.compose.runtime.DisposableEffect(viewModel, showScannerForLookup) {
@@ -2076,7 +2081,24 @@ fun InventoryBottomSheet(
             },
             onDeleteBatch = { batchToDelete ->
                 viewModel.deleteInventoryItem(batchToDelete.id)
+            },
+            onShowBatchHistory = { batch, partNum ->
+                batchForHistory = batch to partNum
             }
+        )
+    }
+
+    // دیالوگ تاریخچه مستقل پارت (بر پایه رویدادهای ثبت‌شده در دیتابیس)
+    if (batchForHistory != null) {
+        val (selectedBatch, partNum) = batchForHistory!!
+        val liveBatch = remember(allInventory, selectedBatch.id) {
+            allInventory.firstOrNull { it.id == selectedBatch.id } ?: selectedBatch
+        }
+        InventoryPartHistoryDialog(
+            batch = liveBatch,
+            partNumber = partNum,
+            viewModel = viewModel,
+            onDismiss = { batchForHistory = null }
         )
     }
 
@@ -7958,6 +7980,7 @@ private fun InventoryReportDialog(
     var selectedYear by remember { mutableIntStateOf(todayJalali.year) }
     var applyDateFilter by remember { mutableStateOf(false) }
     var includeInactive by remember { mutableStateOf(false) }
+    var showGlobalHistory by remember { mutableStateOf(false) }
 
     var reportData by remember { mutableStateOf<GoldCalculatorViewModel.InventoryReportData?>(null) }
     var isLoading by remember { mutableStateOf(true) }
@@ -8480,6 +8503,39 @@ private fun InventoryReportDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
+                // ورود به بخش مستقل تاریخچه کل تغییرات انبار (همه پارت‌ها و کالاهای حذف‌شده)
+                OutlinedButton(
+                    onClick = { showGlobalHistory = true },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.2.dp, GoldPrimary.copy(alpha = 0.75f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = GoldPrimary.copy(alpha = 0.10f),
+                        contentColor = GoldPrimary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("report_open_global_history_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.History,
+                        contentDescription = "تاریخچه کل تغییرات انبار",
+                        tint = GoldPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "تاریخچه کل تغییرات انبار (همه پارت‌ها و حذف‌شده‌ها)",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
                 // دکمه‌های عملیات خروجی PDF و اکسل
                 Text(
                     text = "خروجی و چاپ گزارش (${PersianFormatters.toPersianDigits(currentItems.size.toString())} ردیف موجودی):",
@@ -8724,6 +8780,13 @@ private fun InventoryReportDialog(
                 }
             }
         }
+    }
+
+    if (showGlobalHistory) {
+        InventoryGlobalHistoryDialog(
+            viewModel = viewModel,
+            onDismiss = { showGlobalHistory = false }
+        )
     }
 }
 

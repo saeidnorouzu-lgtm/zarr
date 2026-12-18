@@ -12,6 +12,7 @@ import com.example.data.db.ChequeEntity
 import com.example.data.db.CustomerCreditEntity
 import com.example.data.db.CustomerEntity
 import com.example.data.db.GoldItemEntity
+import com.example.data.db.InventoryPartEventEntity
 import com.example.data.db.MeltBatchEntity
 import com.example.data.db.PriceAlertEntity
 import com.example.data.db.SalesInvoiceEntity
@@ -63,11 +64,13 @@ object DataBackupManager {
         val chequesCount: Int,
         val priceAlertsCount: Int,
         val storeSettings: StoreBackupSettings? = null,
-        val referencedImageRefs: Set<String> = emptySet()
+        val referencedImageRefs: Set<String> = emptySet(),
+        val inventoryPartEventsCount: Int = 0
     ) {
         val totalRecords: Int
             get() = customersCount + invoicesCount + inventoryCount +
-                customerCreditsCount + meltBatchesCount + chequesCount + priceAlertsCount
+                customerCreditsCount + meltBatchesCount + chequesCount + priceAlertsCount +
+                inventoryPartEventsCount
     }
 
     data class BackupPayload(
@@ -81,7 +84,8 @@ object DataBackupManager {
         val meltBatches: List<MeltBatchEntity> = emptyList(),
         val cheques: List<ChequeEntity> = emptyList(),
         val priceAlerts: List<PriceAlertEntity> = emptyList(),
-        val storeSettings: StoreBackupSettings? = null
+        val storeSettings: StoreBackupSettings? = null,
+        val inventoryPartEvents: List<InventoryPartEventEntity> = emptyList()
     ) {
         fun toSummary(referencedImageRefs: Set<String> = emptySet()): BackupSummary = BackupSummary(
             version = version,
@@ -95,7 +99,8 @@ object DataBackupManager {
             chequesCount = cheques.size,
             priceAlertsCount = priceAlerts.size,
             storeSettings = storeSettings,
-            referencedImageRefs = referencedImageRefs
+            referencedImageRefs = referencedImageRefs,
+            inventoryPartEventsCount = inventoryPartEvents.size
         )
     }
 
@@ -111,7 +116,8 @@ object DataBackupManager {
         meltBatches: List<MeltBatchEntity> = emptyList(),
         cheques: List<ChequeEntity> = emptyList(),
         priceAlerts: List<PriceAlertEntity> = emptyList(),
-        storeSettings: StoreBackupSettings? = null
+        storeSettings: StoreBackupSettings? = null,
+        inventoryPartEvents: List<InventoryPartEventEntity> = emptyList()
     ): String {
         val now = System.currentTimeMillis()
         val jalali = PersianFormatters.getShamsiDateDaysAgo(0)
@@ -124,7 +130,8 @@ object DataBackupManager {
             meltBatches = meltBatches,
             cheques = cheques,
             priceAlerts = priceAlerts,
-            storeSettings = storeSettings
+            storeSettings = storeSettings,
+            inventoryPartEvents = inventoryPartEvents
         )
         val sw = StringWriter(16 * 1024)
         JsonWriter(sw).use { writer ->
@@ -494,6 +501,7 @@ object DataBackupManager {
             payload.meltBatches.isEmpty() &&
             payload.cheques.isEmpty() &&
             payload.priceAlerts.isEmpty() &&
+            payload.inventoryPartEvents.isEmpty() &&
             payload.storeSettings == null
         ) {
             throw IllegalArgumentException("فایل پشتیبان فاقد اطلاعات معتبر است.")
@@ -569,6 +577,10 @@ object DataBackupManager {
 
         payload.priceAlerts.forEachIndexed { idx, al ->
             BackupRecordValidator.validatePriceAlert(al, idx + 1)
+        }
+
+        payload.inventoryPartEvents.forEachIndexed { idx, ev ->
+            BackupRecordValidator.validateInventoryPartEvent(ev, idx + 1)
         }
     }
 

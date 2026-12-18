@@ -94,10 +94,10 @@ interface InventoryDao {
     @Query("DELETE FROM inventory WHERE id = :id")
     suspend fun deleteById(id: Long)
 
-    @Query("SELECT id, title, location, status, isActive FROM inventory WHERE id = :id LIMIT 1")
+    @Query("SELECT id, parentId, barcode, title, goldType, location, status, isActive, quantity, weight, netWeight, carat, assayNumber FROM inventory WHERE id = :id LIMIT 1")
     suspend fun getLocationSnapshotById(id: Long): InventoryLocationSnapshot?
 
-    @Query("SELECT id, title, location, status, isActive FROM inventory WHERE id IN (:ids)")
+    @Query("SELECT id, parentId, barcode, title, goldType, location, status, isActive, quantity, weight, netWeight, carat, assayNumber FROM inventory WHERE id IN (:ids)")
     suspend fun getLocationSnapshotsByIds(ids: List<Long>): List<InventoryLocationSnapshot>
 
     @Query(
@@ -256,8 +256,16 @@ data class InventoryMergeRef(
 
 data class InventoryLocationSnapshot(
     val id: Long,
+    val parentId: Long = 0L,
+    val barcode: String = "",
     val title: String,
+    val goldType: String = "",
     val location: String,
     val status: String,
-    val isActive: Boolean
+    val isActive: Boolean,
+    val quantity: Int = 1,
+    val weight: Double = 0.0,
+    val netWeight: Double = 0.0,
+    val carat: Int = 750,
+    val assayNumber: String = ""
 )
