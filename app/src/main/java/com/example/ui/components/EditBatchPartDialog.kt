@@ -64,6 +64,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.VisualTransformation
@@ -108,7 +109,8 @@ fun EditBatchPartDialog(
     batchIndex: Int,
     existingOtherBarcodes: Set<String> = emptySet(),
     onDismiss: () -> Unit,
-    onSave: (GoldItemEntity) -> Unit
+    onSave: (GoldItemEntity) -> Unit,
+    onSaveWithInitialLocation: ((updated: GoldItemEntity, initialLocation: String) -> Unit)? = null
 ) {
     val colors = LocalAppColors.current
     val context = LocalContext.current
@@ -117,8 +119,9 @@ fun EditBatchPartDialog(
     }
     val isBatchEditBlocked = partEditDecision is com.example.data.util.InventoryStockChecker.EditDecision.Blocked
 
+    val initialLocationSnapshot = remember(batch.id) { batch.location.trim() }
     var barcodeInput by remember { mutableStateOf(batch.barcode) }
-    var location by remember { mutableStateOf(batch.location) }
+    var location by remember(batch.id) { mutableStateOf(batch.location) }
     var quantityInput by remember { mutableStateOf(batch.quantity.toString()) }
     val isIngotInitial = batch.title.trim().startsWith("شمش") ||
         batch.goldType.trim() == "شمش" ||
@@ -422,6 +425,7 @@ fun EditBatchPartDialog(
                                 FilterChip(
                                     selected = isLocSel,
                                     onClick = { location = loc },
+                                    modifier = Modifier.testTag("edit_batch_location_chip_$loc"),
                                     label = { Text(loc, fontSize = 11.sp, fontWeight = if (isLocSel) FontWeight.Bold else FontWeight.Normal) },
                                     colors = FilterChipDefaults.filterChipColors(
                                         selectedContainerColor = ModernBlue.copy(alpha = 0.25f),
@@ -875,7 +879,9 @@ fun EditBatchPartDialog(
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary),
                                 shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("edit_batch_save_button")
                             ) {
                                 Text("ذخیره تغییرات پارت", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
@@ -1004,8 +1010,13 @@ fun EditBatchPartDialog(
                                 stoneWeight = stoneWeightInput
                             )
 
-                            onSave(updated)
+                            if (onSaveWithInitialLocation != null) {
+                                onSaveWithInitialLocation(updated, initialLocationSnapshot)
+                            } else {
+                                onSave(updated)
+                            }
                         },
+                        modifier = Modifier.testTag("edit_batch_confirm_save_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary),
                         shape = RoundedCornerShape(8.dp)
                     ) {

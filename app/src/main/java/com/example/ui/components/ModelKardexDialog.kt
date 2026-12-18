@@ -229,6 +229,7 @@ fun ModelKardexDialog(
     onProcessReturnedBatch: (GoldItemEntity) -> Unit = {},
     onShowBarcode: (GoldItemEntity) -> Unit = {},
     onEditBatch: (GoldItemEntity) -> Unit = {},
+    onEditBatchWithInitialLocation: ((updated: GoldItemEntity, initialLocation: String) -> Unit)? = null,
     onChangeBatchLocation: (GoldItemEntity, String) -> Unit = { _, _ -> },
     onCompleteRepair: (batch: GoldItemEntity, finalGrossWeight: Double, finalStoneWeight: Double, targetLocation: String, notes: String) -> Unit = { _, _, _, _, _ -> },
     onCompleteMelting: (GoldItemEntity) -> Unit = {},
@@ -1741,7 +1742,13 @@ fun ModelKardexDialog(
             onSave = { updated ->
                 batchToEdit = null
                 onEditBatch(updated)
-            }
+            },
+            onSaveWithInitialLocation = if (onEditBatchWithInitialLocation != null) {
+                { updated, initialLocation ->
+                    batchToEdit = null
+                    onEditBatchWithInitialLocation(updated, initialLocation)
+                }
+            } else null
         )
     }
 

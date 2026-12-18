@@ -1778,6 +1778,10 @@ fun InventoryBottomSheet(
             onSave = { updated ->
                 viewModel.updateInventoryItem(updated)
                 batchToEditPart = null
+            },
+            onSaveWithInitialLocation = { updated, initialLocation ->
+                viewModel.updateInventoryItem(updated, initialLocation = initialLocation)
+                batchToEditPart = null
             }
         )
     }
@@ -2063,6 +2067,9 @@ fun InventoryBottomSheet(
             },
             onEditBatch = { updatedBatch ->
                 viewModel.updateInventoryItem(updatedBatch)
+            },
+            onEditBatchWithInitialLocation = { updatedBatch, initialLocation ->
+                viewModel.updateInventoryItem(updatedBatch, initialLocation = initialLocation)
             },
             onChangeBatchLocation = { batch, newLoc ->
                 viewModel.updateInventoryItemLocation(batch.id, newLoc)

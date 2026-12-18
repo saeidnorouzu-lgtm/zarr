@@ -103,6 +103,14 @@ data class LocationTransferResult(
     val hasChanges: Boolean get() = movedIds.isNotEmpty()
 }
 
+data class InventoryItemUpdateResult(
+    val itemId: Long,
+    val succeeded: Boolean,
+    val isLocationConflict: Boolean = false,
+    val resolvedLocation: String? = null,
+    val message: String = ""
+)
+
 data class CalculatorUiState(
     val invoiceMode: InvoiceMode = InvoiceMode.SELL,
     val goldPriceInput: String = "23100000",
@@ -483,6 +491,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
     @androidx.annotation.VisibleForTesting
     internal var onBeforeLocationChunkUpdateForTest: ((chunkIndex: Int, chunkIds: List<Long>) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var onBeforeInventoryItemUpdateForTest: ((id: Long) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    @Volatile
+    internal var lastBatchTransferJobForTest: kotlinx.coroutines.Job? = null
 
     @androidx.annotation.VisibleForTesting
     internal fun isFinancialMutexLockedForTest(): Boolean = financialMutex.isLocked
@@ -2385,6 +2400,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             )
                         }
                         onBeforeLocationUpdateForTest?.invoke(id)
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
                         val updatedRows = inventoryDao.updateLocationByIdIfAvailable(
                             id = id,
                             newLocation = cleanLoc,
@@ -2434,7 +2450,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     ) {
         val cleanLoc = newLocation.trim()
         val distinctIds = ids.distinct()
-        viewModelScope.launch(Dispatchers.IO) {
+        lastBatchTransferJobForTest = viewModelScope.launch(Dispatchers.IO) {
             if (!ensureDbCompatible()) {
                 notifyLocationTransferResult(
                     LocationTransferResult(
@@ -2523,6 +2539,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         var totalUpdated = 0
                         idsToMove.chunked(500).forEachIndexed { chunkIndex, chunk ->
                             onBeforeLocationChunkUpdateForTest?.invoke(chunkIndex, chunk)
+                            kotlinx.coroutines.currentCoroutineContext().ensureActive()
                             val updatedInChunk = inventoryDao.updateLocationByIdsIfAvailable(
                                 ids = chunk,
                                 newLocation = cleanLoc,
@@ -2926,17 +2943,60 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    fun updateInventoryItem(item: com.example.data.db.GoldItemEntity) {
+    private suspend fun notifyInventoryItemUpdateResult(
+        result: InventoryItemUpdateResult,
+        onResult: ((InventoryItemUpdateResult) -> Unit)?
+    ) {
+        if (onResult != null) {
+            withContext(Dispatchers.Main) {
+                try {
+                    onResult(result)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("GoldCalculatorViewModel", "Inventory item update callback failed: ${e::class.java.simpleName}")
+                }
+            }
+        }
+        if (result.message.isNotBlank()) {
+            try {
+                _toastEvents.emit(result.message)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun updateInventoryItem(
+        item: com.example.data.db.GoldItemEntity,
+        initialLocation: String? = null,
+        onResult: ((InventoryItemUpdateResult) -> Unit)? = null
+    ) {
         val imageProtectToken = if (item.imageUri.isNotBlank()) {
             "upd_inv_${java.util.UUID.randomUUID()}".also { token ->
                 com.example.data.util.ProductImageStorage.protectImages(token, listOf(item.imageUri))
             }
         } else null
         viewModelScope.launch(Dispatchers.IO) {
+            data class UpdateTxOutcome(
+                val result: InventoryItemUpdateResult,
+                val replacedImageCandidate: String? = null
+            )
+
             try {
-                if (!ensureDbCompatible()) return@launch
-                val updateResult = financialMutex.withLock {
+                if (!ensureDbCompatible()) {
+                    notifyInventoryItemUpdateResult(
+                        InventoryItemUpdateResult(itemId = item.id, succeeded = false),
+                        onResult
+                    )
+                    return@launch
+                }
+                val updateOutcome = financialMutex.withLock {
                     db.withTransaction {
+                        onBeforeInventoryItemUpdateForTest?.invoke(item.id)
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+
                         val normalizedBarcode = com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(item.barcode)
                             .ifBlank { item.barcode.trim() }
                         val isPackaged = com.example.data.util.GoldBarcodeUtil.isPackagedSerialCategory(
@@ -2964,40 +3024,109 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         } else {
                             item.copy(barcode = normalizedBarcode)
                         }
+
+                        val existingBeforeEdit = inventoryDao.getItemById(syncedItem.id)
+                        val baselineLocation = initialLocation?.trim()?.takeIf { it.isNotBlank() }
+                        if (existingBeforeEdit == null && baselineLocation != null) {
+                            val missingMsg = "⛔ این کالا در انبار یافت نشد یا حذف شده است."
+                            return@withTransaction UpdateTxOutcome(
+                                result = InventoryItemUpdateResult(
+                                    itemId = syncedItem.id,
+                                    succeeded = false,
+                                    message = missingMsg
+                                )
+                            )
+                        }
+
+                        val resolvedItem = if (existingBeforeEdit != null && baselineLocation != null) {
+                            val liveLocation = existingBeforeEdit.location.trim()
+                            val requestedLocation = syncedItem.location.trim().ifBlank { baselineLocation }
+                            val userChangedLocation = requestedLocation != baselineLocation
+                            val dbLocationChanged = liveLocation != baselineLocation
+                            if (userChangedLocation && dbLocationChanged) {
+                                val conflictMsg = "⛔ تعارض تغییر موقعیت: موقعیت این پارت هم‌زمان در انبار از «$baselineLocation» به «$liveLocation» تغییر کرده است. تغییرات برای جلوگیری از بازنویسی ذخیره نشد."
+                                return@withTransaction UpdateTxOutcome(
+                                    result = InventoryItemUpdateResult(
+                                        itemId = syncedItem.id,
+                                        succeeded = false,
+                                        isLocationConflict = true,
+                                        resolvedLocation = liveLocation,
+                                        message = conflictMsg
+                                    )
+                                )
+                            }
+                            val effectiveLocation = if (userChangedLocation) {
+                                if (requestedLocation !in com.example.data.db.GoldItemEntity.ALL_LOCATIONS) {
+                                    val invalidLocMsg = "⛔ موقعیت انتخاب‌شده («$requestedLocation») معتبر نیست."
+                                    return@withTransaction UpdateTxOutcome(
+                                        result = InventoryItemUpdateResult(
+                                            itemId = syncedItem.id,
+                                            succeeded = false,
+                                            resolvedLocation = liveLocation,
+                                            message = invalidLocMsg
+                                        )
+                                    )
+                                }
+                                requestedLocation
+                            } else {
+                                existingBeforeEdit.location.takeIf { it.isNotBlank() } ?: requestedLocation
+                            }
+                            syncedItem.copy(location = effectiveLocation)
+                        } else {
+                            syncedItem
+                        }
+
                         val conflictCode = com.example.data.db.DatabaseTargetedQueries.findBarcodeOrSerialConflictToken(
                             inventoryDao = inventoryDao,
-                            candidateBaseBarcode = syncedItem.barcode,
-                            quantity = syncedItem.quantity,
+                            candidateBaseBarcode = resolvedItem.barcode,
+                            quantity = resolvedItem.quantity,
                             isPackaged = isPackaged,
-                            excludeItemId = syncedItem.id,
-                            candidateSerialsOverride = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(syncedItem).toList()
+                            excludeItemId = resolvedItem.id,
+                            candidateSerialsOverride = com.example.data.util.GoldBarcodeUtil.resolveAllBatchBarcodes(resolvedItem).toList()
                         )
                         if (conflictCode != null) {
-                            return@withTransaction Pair("❌ خطا: بارکد یا سریال «$conflictCode» قبلاً برای کالای دیگری در انبار ثبت شده است.", null as String?)
+                            val barcodeErrMsg = "❌ خطا: بارکد یا سریال «$conflictCode» قبلاً برای کالای دیگری در انبار ثبت شده است."
+                            return@withTransaction UpdateTxOutcome(
+                                result = InventoryItemUpdateResult(
+                                    itemId = resolvedItem.id,
+                                    succeeded = false,
+                                    resolvedLocation = existingBeforeEdit?.location,
+                                    message = barcodeErrMsg
+                                )
+                            )
                         }
-                        val existingBeforeEdit = inventoryDao.getItemById(syncedItem.id)
+
                         val oldImageRef = existingBeforeEdit?.imageUri?.takeIf { it.isNotBlank() }
                         val editDecision = if (existingBeforeEdit != null) {
                             com.example.data.util.InventoryStockChecker.checkEditPermission(
                                 existingItem = existingBeforeEdit,
-                                updatedItem = syncedItem,
+                                updatedItem = resolvedItem,
                                 activeInvoiceCartItems = _uiState.value.invoiceGoldItems
                             )
                         } else {
-                            com.example.data.util.InventoryStockChecker.checkBatchPartEditPermission(syncedItem)
+                            com.example.data.util.InventoryStockChecker.checkBatchPartEditPermission(resolvedItem)
                         }
                         if (editDecision is com.example.data.util.InventoryStockChecker.EditDecision.Blocked) {
-                            return@withTransaction Pair("⛔ ${editDecision.reason}", null as String?)
+                            val blockedMsg = "⛔ ${editDecision.reason}"
+                            return@withTransaction UpdateTxOutcome(
+                                result = InventoryItemUpdateResult(
+                                    itemId = resolvedItem.id,
+                                    succeeded = false,
+                                    resolvedLocation = existingBeforeEdit?.location,
+                                    message = blockedMsg
+                                )
+                            )
                         }
-                        inventoryDao.updateItem(syncedItem)
-                        val familyId = if (syncedItem.parentId > 0L) syncedItem.parentId else syncedItem.id
+
+                        inventoryDao.updateItem(resolvedItem)
+                        val familyId = if (resolvedItem.parentId > 0L) resolvedItem.parentId else resolvedItem.id
                         val linkedBatch = meltBatchDao.getByFamilyId(familyId)
                         if (linkedBatch != null) {
                             val familyBatches = inventoryDao.getFamilyItems(familyId)
                                 .filter { (if (it.parentId > 0L) it.parentId else it.id) == familyId }
                             val totalFamilyMeltingFee = familyBatches.sumOf { it.meltingFee.coerceAtLeast(0L) }
                             val totalFamilyBurnedExpense = familyBatches.sumOf { it.burnedExpense.coerceAtLeast(0L) }
-                            val newBurnedNonStone = if (totalFamilyBurnedExpense > 0L || syncedItem.burnedExpense == 0L) {
+                            val newBurnedNonStone = if (totalFamilyBurnedExpense > 0L || resolvedItem.burnedExpense == 0L) {
                                 totalFamilyBurnedExpense
                             } else {
                                 linkedBatch.lostPurchaseWageTotal + linkedBatch.lostAccessoriesTotal
@@ -3024,28 +3153,42 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val replacedImageCandidate = if (
                             oldImageRef != null &&
                             com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(oldImageRef) !=
-                            com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(syncedItem.imageUri)
+                            com.example.data.util.ProductImageStorage.normalizeToCanonicalRef(resolvedItem.imageUri)
                         ) oldImageRef else null
-                        Pair(null as String?, replacedImageCandidate)
+                        UpdateTxOutcome(
+                            result = InventoryItemUpdateResult(
+                                itemId = resolvedItem.id,
+                                succeeded = true,
+                                resolvedLocation = resolvedItem.location,
+                                message = "مشخصات کالا در انبار به‌روزرسانی شد."
+                            ),
+                            replacedImageCandidate = replacedImageCandidate
+                        )
                     }
                 }
-                val (errorOrNull, replacedImageCandidate) = updateResult
-                if (errorOrNull == null && replacedImageCandidate != null) {
+                if (updateOutcome.result.succeeded && updateOutcome.replacedImageCandidate != null) {
                     runCatching {
                         com.example.data.util.ProductImageStorage.deleteImagesIfUnreferenced(
                             context = getApplication(),
                             db = db,
-                            candidateRefs = listOf(replacedImageCandidate),
+                            candidateRefs = listOf(updateOutcome.replacedImageCandidate),
                             dbLock = financialMutex
                         )
                     }
                 }
-                _toastEvents.emit(errorOrNull ?: "مشخصات کالا در انبار به‌روزرسانی شد.")
+                notifyInventoryItemUpdateResult(updateOutcome.result, onResult)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("GoldCalculatorViewModel", "updateInventoryItem failed: ${e::class.java.simpleName}")
-                _toastEvents.emit("⛔ خطا در به‌روزرسانی کالا؛ تغییرات لغو شد.")
+                notifyInventoryItemUpdateResult(
+                    InventoryItemUpdateResult(
+                        itemId = item.id,
+                        succeeded = false,
+                        message = "⛔ خطا در به‌روزرسانی کالا؛ تغییرات لغو شد."
+                    ),
+                    onResult
+                )
             } finally {
                 if (imageProtectToken != null) {
                     com.example.data.util.ProductImageStorage.unprotectImages(imageProtectToken)

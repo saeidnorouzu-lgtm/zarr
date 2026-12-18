@@ -9,23 +9,31 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.db.AppDatabase
 import com.example.data.db.GoldItemEntity
 import com.example.data.model.GoldType
 import com.example.data.model.InvoiceGoldItem
+import com.example.ui.components.EditBatchPartDialog
 import com.example.ui.components.LocalExternalBarcodeManager
 import com.example.ui.screens.StocktakingAuditDialog
 import com.example.ui.screens.applyStocktakingBatchMoveResult
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.viewmodel.GoldCalculatorViewModel
+import com.example.ui.viewmodel.InventoryItemUpdateResult
 import com.example.ui.viewmodel.InvoiceMode
 import com.example.ui.viewmodel.LocationTransferResult
 import kotlinx.coroutines.CompletableDeferred
@@ -74,6 +82,8 @@ class ZarNegarInventoryLocationTransferTest {
         try {
             vm.onBeforeLocationUpdateForTest = null
             vm.onBeforeLocationChunkUpdateForTest = null
+            vm.onBeforeInventoryItemUpdateForTest = null
+            vm.lastBatchTransferJobForTest = null
             vm.onAppForegroundChanged(false)
         } catch (_: Exception) {
         }
@@ -893,9 +903,9 @@ class ZarNegarInventoryLocationTransferTest {
         composeTestRule.waitUntil(5000L) {
             runCatching {
                 composeTestRule.onNodeWithTag("stocktaking_feedback_banner").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("stocktaking_batch_move_open_button").assertIsEnabled()
             }.isSuccess
         }
-        composeTestRule.onNodeWithText("انتقال گروهی موقعیت", substring = true).assertIsDisplayed()
         assertEquals(GoldItemEntity.LOCATION_SHOWCASE, runBlocking { db.inventoryDao().getItemById(id1)!!.location })
 
         // 2) Retry transfer and let it SUCCEED while dialog stays open -> item 1 moves, banner confirms, movable list empties
@@ -943,5 +953,394 @@ class ZarNegarInventoryLocationTransferTest {
         }
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals(GoldItemEntity.LOCATION_SAFE, runBlocking { db.inventoryDao().getItemById(id2)!!.location })
+    }
+
+    @Test
+    fun `stale EditBatchPartDialog save after concurrent location transfer preserves new DB location and saves weight and notes`() {
+        val initialBatch = runBlocking {
+            val id = db.inventoryDao().insertItem(
+                sampleItem(
+                    barcode = "STALE-EDIT-1",
+                    title = "دستبند تست ویرایش",
+                    weight = 4.0,
+                    stoneWeight = 0.0,
+                    location = GoldItemEntity.LOCATION_SHOWCASE,
+                    notes = "اجرت خرید: 5% | یادداشت قدیم"
+                )
+            )
+            db.inventoryDao().getItemById(id)!!
+        }
+        val vm = createTrackedViewModel()
+        val updateResultRef = AtomicReference<InventoryItemUpdateResult?>()
+        val updateLatch = AtomicReference(CountDownLatch(1))
+
+        composeTestRule.setContent {
+            MyApplicationTheme(darkTheme = false) {
+                EditBatchPartDialog(
+                    batch = initialBatch,
+                    batchIndex = 1,
+                    onDismiss = {},
+                    onSave = { updated -> vm.updateInventoryItem(updated) },
+                    onSaveWithInitialLocation = { updated, initialLoc ->
+                        vm.updateInventoryItem(updated, initialLocation = initialLoc) { res ->
+                            updateResultRef.set(res)
+                            updateLatch.get().countDown()
+                        }
+                    }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // While EditBatchPartDialog is open with stale initialBatch (SHOWCASE), transfer item to SAFE
+        val transferLatch = CountDownLatch(1)
+        val transferResultRef = AtomicReference<LocationTransferResult?>()
+        vm.updateInventoryItemLocation(initialBatch.id, GoldItemEntity.LOCATION_SAFE) { res ->
+            transferResultRef.set(res)
+            transferLatch.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(transferLatch))
+        assertTrue(transferResultRef.get()!!.succeeded)
+
+        // User edits weight (4.0 -> 6.25) and purchase wage note WITHOUT touching location chip
+        val weightField = composeTestRule.onNode(
+            hasSetTextAction() and hasAnyAncestor(hasTestTag("input_${"وزن کل (گرم) *".take(6)}"))
+        )
+        val purchaseWageField = composeTestRule.onNode(
+            hasSetTextAction() and hasAnyAncestor(hasTestTag("input_${"اجرت ساخت خرید".take(6)}"))
+        )
+        weightField.performScrollTo()
+        weightField.performTextClearance()
+        weightField.performTextInput("6.25")
+        purchaseWageField.performScrollTo()
+        purchaseWageField.performTextClearance()
+        purchaseWageField.performTextInput("9")
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("edit_batch_save_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("edit_batch_confirm_save_button").performClick()
+
+        assertTrue(awaitLatchWithMainLooper(updateLatch.get()))
+        val updateRes = updateResultRef.get()!!
+        assertTrue(updateRes.succeeded)
+        assertFalse(updateRes.isLocationConflict)
+        assertEquals(GoldItemEntity.LOCATION_SAFE, updateRes.resolvedLocation)
+
+        val persisted = runBlocking { db.inventoryDao().getItemById(initialBatch.id)!! }
+        assertEquals(GoldItemEntity.LOCATION_SAFE, persisted.location)
+        assertEquals(6.25, persisted.weight, 0.001)
+        assertEquals(6.25, persisted.netWeight, 0.001)
+        assertTrue(persisted.notes.contains("اجرت خرید: 9%"))
+        assertTrue(persisted.notes.contains("یادداشت قدیم"))
+    }
+
+    @Test
+    fun `intentional location change from EditBatchPartDialog succeeds when DB location was not changed concurrently`() {
+        val initialBatch = runBlocking {
+            val id = db.inventoryDao().insertItem(
+                sampleItem(
+                    barcode = "INTENT-EDIT-1",
+                    title = "مدال انتخاب موقعیت",
+                    weight = 3.5,
+                    stoneWeight = 0.0,
+                    location = GoldItemEntity.LOCATION_SHOWCASE
+                )
+            )
+            db.inventoryDao().getItemById(id)!!
+        }
+        val vm = createTrackedViewModel()
+        val updateResultRef = AtomicReference<InventoryItemUpdateResult?>()
+        val updateLatch = CountDownLatch(1)
+
+        composeTestRule.setContent {
+            MyApplicationTheme(darkTheme = false) {
+                EditBatchPartDialog(
+                    batch = initialBatch,
+                    batchIndex = 1,
+                    onDismiss = {},
+                    onSave = { updated -> vm.updateInventoryItem(updated) },
+                    onSaveWithInitialLocation = { updated, initialLoc ->
+                        vm.updateInventoryItem(updated, initialLocation = initialLoc) { res ->
+                            updateResultRef.set(res)
+                            updateLatch.countDown()
+                        }
+                    }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // User intentionally selects کارگاه and changes weight 3.5 -> 5.5
+        composeTestRule.onNodeWithTag("edit_batch_location_chip_${GoldItemEntity.LOCATION_WORKSHOP}")
+            .performScrollTo()
+            .performClick()
+        val weightField = composeTestRule.onNode(
+            hasSetTextAction() and hasAnyAncestor(hasTestTag("input_${"وزن کل (گرم) *".take(6)}"))
+        )
+        weightField.performScrollTo()
+        weightField.performTextClearance()
+        weightField.performTextInput("5.5")
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("edit_batch_save_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("edit_batch_confirm_save_button").performClick()
+
+        assertTrue(awaitLatchWithMainLooper(updateLatch))
+        val updateRes = updateResultRef.get()!!
+        assertTrue(updateRes.succeeded)
+        assertFalse(updateRes.isLocationConflict)
+        assertEquals(GoldItemEntity.LOCATION_WORKSHOP, updateRes.resolvedLocation)
+
+        val persisted = runBlocking { db.inventoryDao().getItemById(initialBatch.id)!! }
+        assertEquals(GoldItemEntity.LOCATION_WORKSHOP, persisted.location)
+        assertEquals(5.5, persisted.weight, 0.001)
+    }
+
+    @Test
+    fun `concurrent location change in form and DB triggers conflict detection inside financialMutex without silent overwrite`() = runBlocking {
+        val id = db.inventoryDao().insertItem(
+            sampleItem(
+                barcode = "CONFLICT-EDIT-1",
+                title = "انگشتر تعارض موقعیت",
+                weight = 4.25,
+                stoneWeight = 0.25,
+                location = GoldItemEntity.LOCATION_SHOWCASE,
+                notes = "یادداشت اصلی"
+            )
+        )
+        val staleFormSnapshot = db.inventoryDao().getItemById(id)!!
+        val vm = createTrackedViewModel()
+
+        // Concurrent transfer moves DB location from SHOWCASE -> SAFE
+        val transferLatch = CountDownLatch(1)
+        vm.updateInventoryItemLocation(id, GoldItemEntity.LOCATION_SAFE) {
+            transferLatch.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(transferLatch))
+        assertEquals(GoldItemEntity.LOCATION_SAFE, db.inventoryDao().getItemById(id)!!.location)
+
+        // Meanwhile user modified form location from SHOWCASE -> WORKSHOP along with weight & notes
+        val enteredHook = CountDownLatch(1)
+        val releaseHook = CountDownLatch(1)
+        var mutexHeldDuringComparison = false
+        vm.onBeforeInventoryItemUpdateForTest = { targetId ->
+            if (targetId == id) {
+                mutexHeldDuringComparison = vm.isFinancialMutexLockedForTest()
+                enteredHook.countDown()
+                releaseHook.await(5, TimeUnit.SECONDS)
+            }
+        }
+
+        val conflictResRef = AtomicReference<InventoryItemUpdateResult?>()
+        val conflictLatch = CountDownLatch(1)
+        val toastCollected = CompletableDeferred<String>()
+        val toastJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            vm.toastEvents.take(1).collect { msg -> toastCollected.complete(msg) }
+        }
+
+        vm.updateInventoryItem(
+            item = staleFormSnapshot.copy(
+                location = GoldItemEntity.LOCATION_WORKSHOP,
+                weight = 9.0,
+                netWeight = 8.75,
+                notes = "تغییر همزمان"
+            ),
+            initialLocation = GoldItemEntity.LOCATION_SHOWCASE
+        ) { res ->
+            conflictResRef.set(res)
+            conflictLatch.countDown()
+        }
+
+        assertTrue(enteredHook.await(5, TimeUnit.SECONDS))
+        assertTrue(mutexHeldDuringComparison)
+        releaseHook.countDown()
+
+        assertTrue(awaitLatchWithMainLooper(conflictLatch))
+        val res = conflictResRef.get()!!
+        assertFalse(res.succeeded)
+        assertTrue(res.isLocationConflict)
+        assertEquals(GoldItemEntity.LOCATION_SAFE, res.resolvedLocation)
+        assertTrue(res.message.contains("تعارض"))
+
+        val toastMsg = kotlinx.coroutines.withTimeout(5_000L) { toastCollected.await() }
+        toastJob.cancel()
+        assertTrue(toastMsg.contains("تعارض"))
+
+        // DB state must remain completely untouched (location = SAFE, original weight/notes preserved)
+        val after = db.inventoryDao().getItemById(id)!!
+        assertEquals(GoldItemEntity.LOCATION_SAFE, after.location)
+        assertEquals(4.25, after.weight, 0.001)
+        assertEquals("یادداشت اصلی", after.notes)
+        assertFalse(vm.isFinancialMutexLockedForTest())
+    }
+
+    @Test
+    fun `real coroutine cancellation mid-batch rolls back chunk 0 updates and releases financialMutex`() = runBlocking {
+        val ids = (1..650).map { idx ->
+            db.inventoryDao().insertItem(
+                sampleItem(
+                    barcode = "CANCEL-CHUNK-$idx",
+                    title = "قطعه لغو #$idx",
+                    location = GoldItemEntity.LOCATION_SHOWCASE
+                )
+            )
+        }
+        val vm = createTrackedViewModel()
+        assertTrue(vm.ensureDbCompatible())
+        val chunk1Reached = CountDownLatch(1)
+        val releaseChunk1 = CountDownLatch(1)
+        vm.onBeforeLocationChunkUpdateForTest = { chunkIndex, _ ->
+            if (chunkIndex == 1) {
+                chunk1Reached.countDown()
+                releaseChunk1.await(5, TimeUnit.SECONDS)
+            }
+        }
+
+        val callbackInvoked = AtomicBoolean(false)
+        vm.updateMultipleItemsLocation(ids, GoldItemEntity.LOCATION_SAFE) {
+            callbackInvoked.set(true)
+        }
+
+        // Wait until chunk 0 (500 rows) has executed inside SQLite transaction and paused before chunk 1
+        assertTrue(chunk1Reached.await(10, TimeUnit.SECONDS))
+        assertTrue(vm.isFinancialMutexLockedForTest())
+
+        val transferJob = vm.lastBatchTransferJobForTest
+        assertNotNull(transferJob)
+        transferJob!!.cancel()
+        releaseChunk1.countDown()
+        transferJob.join()
+
+        assertTrue(transferJob.isCancelled)
+        assertFalse(callbackInvoked.get())
+
+        // Verify financialMutex was released cleanly (cannot deadlock even if postReadyRecoveryJob briefly touches it)
+        vm.onBeforeLocationChunkUpdateForTest = null
+        val acquiredAfterCancel = kotlinx.coroutines.withTimeout(5_000L) {
+            vm.runWithFinancialMutexForTest { true }
+        }
+        assertTrue(acquiredAfterCancel)
+        assertFalse(vm.isFinancialMutexLockedForTest())
+
+        // Verify full rollback of all 650 rows (including first 500 in chunk 0)
+        val locationsAfterCancel = db.inventoryDao().getLocationSnapshotsByIds(ids.take(500)) +
+            db.inventoryDao().getLocationSnapshotsByIds(ids.drop(500))
+        assertEquals(650, locationsAfterCancel.size)
+        assertTrue(locationsAfterCancel.all { it.location == GoldItemEntity.LOCATION_SHOWCASE })
+
+        val followUpLatch = CountDownLatch(1)
+        val followUpRef = AtomicReference<LocationTransferResult?>()
+        vm.updateInventoryItemLocation(ids.first(), GoldItemEntity.LOCATION_WORKSHOP) { res ->
+            followUpRef.set(res)
+            followUpLatch.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(followUpLatch))
+        assertTrue(followUpRef.get()!!.succeeded)
+        assertEquals(GoldItemEntity.LOCATION_WORKSHOP, db.inventoryDao().getItemById(ids.first())!!.location)
+    }
+
+    @Test
+    fun `file-backed Room reopen simulation after rollback preserves original pre-rollback locations on disk`() = runBlocking {
+        // Simulation test for Room persistence across close/reopen of the SQLite DB file (not physical power-loss proof)
+        val ids = (1..600).map { idx ->
+            db.inventoryDao().insertItem(
+                sampleItem(
+                    barcode = "REOPEN-RB-$idx",
+                    location = GoldItemEntity.LOCATION_SHOWCASE
+                )
+            )
+        }
+        val vm = createTrackedViewModel()
+        vm.onBeforeLocationChunkUpdateForTest = { chunkIndex, _ ->
+            if (chunkIndex == 1) {
+                throw IllegalStateException("Forced chunk #1 abort before commit")
+            }
+        }
+
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<LocationTransferResult?>()
+        vm.updateMultipleItemsLocation(ids, GoldItemEntity.LOCATION_SAFE) { res ->
+            resultRef.set(res)
+            latch.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(latch))
+        assertFalse(resultRef.get()!!.succeeded)
+
+        // Close ViewModel & file-backed Room instance WITHOUT deleting the SQLite file, then reopen from disk
+        clearViewModel(vm)
+        createdViewModels.remove(vm)
+        resetAppDatabaseSingleton()
+        db = AppDatabase.getInstance(app)
+
+        val reopenedSnapshots = ids.chunked(500).flatMap { db.inventoryDao().getLocationSnapshotsByIds(it) }
+        assertEquals(600, reopenedSnapshots.size)
+        assertTrue(reopenedSnapshots.all { it.location == GoldItemEntity.LOCATION_SHOWCASE })
+    }
+
+    @Test
+    fun `file-backed Room reopen simulation after commit preserves all transferred locations on disk`() = runBlocking {
+        // Simulation test for Room persistence across close/reopen of the SQLite DB file after successful commit
+        val ids = (1..650).map { idx ->
+            db.inventoryDao().insertItem(
+                sampleItem(
+                    barcode = "REOPEN-CM-$idx",
+                    location = GoldItemEntity.LOCATION_SHOWCASE
+                )
+            )
+        }
+        val vm = createTrackedViewModel()
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<LocationTransferResult?>()
+        vm.updateMultipleItemsLocation(ids, GoldItemEntity.LOCATION_SAFE) { res ->
+            resultRef.set(res)
+            latch.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(latch, timeoutMs = 15_000L))
+        val res = resultRef.get()!!
+        assertTrue(res.succeeded)
+        assertEquals(650, res.movedIds.size)
+
+        // Close ViewModel & file-backed Room instance WITHOUT deleting the SQLite file, then reopen from disk
+        clearViewModel(vm)
+        createdViewModels.remove(vm)
+        resetAppDatabaseSingleton()
+        db = AppDatabase.getInstance(app)
+
+        val reopenedSnapshots = ids.chunked(500).flatMap { db.inventoryDao().getLocationSnapshotsByIds(it) }
+        assertEquals(650, reopenedSnapshots.size)
+        assertTrue(reopenedSnapshots.all { it.location == GoldItemEntity.LOCATION_SAFE })
+    }
+
+    @Test
+    fun `benchmark batch location transfer for 10, 100 and 1000 records`() = runBlocking {
+        val vm = createTrackedViewModel()
+        vm.ensureDbCompatible()
+
+        for (batchSize in listOf(10, 100, 1000)) {
+            clearDatabase()
+            val ids = (1..batchSize).map { idx ->
+                db.inventoryDao().insertItem(
+                    sampleItem(
+                        barcode = "BENCH-$batchSize-$idx",
+                        location = GoldItemEntity.LOCATION_SHOWCASE
+                    )
+                )
+            }
+            val latch = CountDownLatch(1)
+            val resultRef = AtomicReference<LocationTransferResult?>()
+            val startNs = System.nanoTime()
+            vm.updateMultipleItemsLocation(ids, GoldItemEntity.LOCATION_SAFE) { res ->
+                resultRef.set(res)
+                latch.countDown()
+            }
+            assertTrue("Timeout on benchmark batchSize=$batchSize", awaitLatchWithMainLooper(latch, timeoutMs = 30_000L))
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+            val res = resultRef.get()!!
+            assertTrue(res.succeeded)
+            assertEquals(batchSize, res.movedIds.size)
+            println("INV01_BENCHMARK records=$batchSize duration_ms=${"%.2f".format(elapsedMs)}")
+        }
     }
 }
