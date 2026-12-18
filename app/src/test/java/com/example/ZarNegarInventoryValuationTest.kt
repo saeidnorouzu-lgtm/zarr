@@ -5,11 +5,13 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Looper
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.barcode.ExternalBarcodeManager
 import com.example.data.db.AppDatabase
@@ -17,8 +19,13 @@ import com.example.data.db.GoldItemEntity
 import com.example.data.db.MarketPriceEntity
 import com.example.data.model.CoinType
 import com.example.data.model.GoldType
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import com.example.data.model.MarketIconType
 import com.example.data.model.MarketItem
+import com.example.data.model.MarketSymbols
 import com.example.data.model.PriceStatus
 import com.example.data.util.InventoryListProcessor
 import com.example.data.util.InventoryStockChecker
@@ -1589,6 +1596,227 @@ class ZarNegarInventoryValuationTest {
                 )
             )
         }
+    }
+
+    // =========================================================================
+    // سناریو ۳۲: وجود نماد «geram» در MarketSymbols.ALL_SYMBOLS، بازیابی آفلاین از Room
+    //             (هم کلید اصلی و هم alias) و ارزش‌گذاری کامل سکه گرمی
+    // =========================================================================
+    @Test
+    fun t32_gramCoinInMarketSymbolsRestoresFromRoomAndValuesComplete() {
+        val geramInfo = MarketSymbols.ALL_SYMBOLS.firstOrNull { it.key == "geram" }
+        assertNotNull("نماد «geram» (سکه گرمی) باید در MarketSymbols.ALL_SYMBOLS ثبت شده باشد", geramInfo)
+        assertEquals(0.0, geramInfo!!.defaultPrice, 0.0)
+        assertTrue("نماد سکه گرمی تا پیش از دریافت قیمت واقعی باید isHiddenUntilLive = true باشد", geramInfo.isHiddenUntilLive)
+
+        val gramCoinItems = listOf(
+            bankCoinItem(id = 1L, barcode = "CG-100", title = "سکه گرمی", quantity = 2)
+        )
+
+        // ۱. نصب اولیه (دیتابیس خالی، آفلاین): قیمت سکه گرمی باید ۰ و SAMPLE باشد و ارزش‌گذاری UNAVAILABLE شود
+        setOfflineNetwork()
+        val freshVm = createTrackedViewModel()
+        waitUntil {
+            freshVm.startupState.value is StartupState.Ready &&
+                freshVm.uiState.value.isMarketPricesLoadedFromDb
+        }
+        val initialGeram = freshVm.uiState.value.marketItems.firstOrNull { it.symbolKey == "geram" }
+        assertNotNull(initialGeram)
+        assertEquals(0.0, initialGeram!!.price, 0.0)
+        assertEquals(PriceStatus.SAMPLE, initialGeram.status)
+
+        val initialValuation = InventoryValuationUtil.calculateValuation(
+            physicallyPresentItems = gramCoinItems,
+            marketItems = freshVm.uiState.value.marketItems,
+            nowMs = baseNowMs
+        )
+        assertEquals(InventoryValuationStatus.UNAVAILABLE, initialValuation.status)
+        assertNull(initialValuation.totalValueToman)
+
+        // ۲. ذخیره قیمت واقعی «geram» در Room و اجرای مجدد آفلاین -> بازیابی STALE و ارزش‌گذاری COMPLETE
+        val savedTs = baseNowMs - 4 * 3600 * 1000L
+        runBlocking {
+            db.marketPriceDao().insertOrUpdatePrice(
+                MarketPriceEntity(
+                    symbolKey = "geram",
+                    title = "سکه گرمی",
+                    price = 15_500_000.0,
+                    priceFormatted = "۱۵,۵۰۰,۰۰۰",
+                    changePercent = 0.0,
+                    sparklinePoints = "",
+                    currency = "تومان",
+                    lastUpdatedTimestamp = savedTs,
+                    sourceTimestamp = savedTs,
+                    fetchTimestamp = savedTs
+                )
+            )
+        }
+
+        val restartedVm = createTrackedViewModel()
+        waitUntil {
+            restartedVm.startupState.value is StartupState.Ready &&
+                restartedVm.uiState.value.isMarketPricesLoadedFromDb
+        }
+        val restoredGeram = restartedVm.uiState.value.marketItems.firstOrNull { it.symbolKey == "geram" }
+        assertNotNull(restoredGeram)
+        assertEquals(15_500_000.0, restoredGeram!!.price, 0.0)
+        assertEquals(PriceStatus.STALE, restoredGeram.status)
+        assertEquals(savedTs, restoredGeram.sourceTimestamp)
+
+        val restoredValuation = InventoryValuationUtil.calculateValuation(
+            physicallyPresentItems = gramCoinItems,
+            marketItems = restartedVm.uiState.value.marketItems,
+            nowMs = baseNowMs
+        )
+        assertEquals(InventoryValuationStatus.COMPLETE, restoredValuation.status)
+        assertEquals(31_000_000L, restoredValuation.totalValueToman)
+        assertTrue(restoredValuation.usesStalePrice)
+        assertEquals(savedTs, restoredValuation.oldestEffectiveTimestampMs)
+
+        // ۳. بازیابی از کلید جایگزین قدیمی «gerami» در صورت نبود کلید «geram» در دیتابیس
+        runBlocking {
+            clearDatabase()
+            db.marketPriceDao().insertOrUpdatePrice(
+                MarketPriceEntity(
+                    symbolKey = "gerami",
+                    title = "سکه گرمی",
+                    price = 16_000_000.0,
+                    priceFormatted = "۱۶,۰۰۰,۰۰۰",
+                    changePercent = 0.0,
+                    sparklinePoints = "",
+                    currency = "تومان",
+                    lastUpdatedTimestamp = savedTs,
+                    sourceTimestamp = savedTs,
+                    fetchTimestamp = savedTs
+                )
+            )
+        }
+        val aliasVm = createTrackedViewModel()
+        waitUntil {
+            aliasVm.startupState.value is StartupState.Ready &&
+                aliasVm.uiState.value.isMarketPricesLoadedFromDb
+        }
+        val aliasRestored = aliasVm.uiState.value.marketItems.firstOrNull { it.symbolKey == "geram" }
+        assertNotNull(aliasRestored)
+        assertEquals(16_000_000.0, aliasRestored!!.price, 0.0)
+        assertEquals(PriceStatus.STALE, aliasRestored.status)
+    }
+
+    // =========================================================================
+    // سناریو ۳۳: چیدمان دو‌ردیفه بنر روی صفحه باریک ۳۶۰dp بدون فشردگی یا بریدگی مبلغ میلیاردی
+    // =========================================================================
+    @Test
+    fun t33_summaryBannerTwoRowLayoutPreventsNarrowScreenClipping() {
+        val stateHolder = androidx.compose.runtime.mutableStateOf(
+            InventoryValuationResult(
+                status = InventoryValuationStatus.PARTIAL,
+                totalValueToman = 605_862_500_000L,
+                pricedItemCount = 900,
+                unpricedItemCount = 100,
+                totalItemCount = 1_000,
+                pricedUnitCount = 900,
+                unpricedUnitCount = 100,
+                totalUnitCount = 1_000,
+                usesStalePrice = true,
+                oldestEffectiveTimestampMs = staleSourceTs,
+                newestEffectiveTimestampMs = staleSourceTs
+            )
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp)) {
+                    InventoryStatsSummaryBanner(
+                        availableCount = 1_000,
+                        availableWeight = 2_450.75,
+                        valuation = stateHolder.value,
+                        timeZone = tehranTz
+                    )
+                }
+            }
+        }
+
+        fun assertNoVisualOverflow(tag: String, requireSingleLine: Boolean) {
+            val node = composeTestRule.onNodeWithTag(tag).assertIsDisplayed().fetchSemanticsNode()
+            val results = mutableListOf<TextLayoutResult>()
+            val action = node.config[SemanticsActions.GetTextLayoutResult].action
+            assertNotNull("Semantics action GetTextLayoutResult برای $tag باید موجود باشد", action)
+            assertTrue(action!!.invoke(results))
+            assertTrue("حداقل یک TextLayoutResult برای $tag انتظار می‌رفت", results.isNotEmpty())
+            val layout = results.first()
+            val lastLine = layout.lineCount - 1
+            assertTrue("حداقل یک خط برای $tag باید چیدمان شده باشد", layout.lineCount >= 1)
+            assertFalse(
+                "متن $tag نباید با سه نقطه (…) بریده شود (lineCount=${layout.lineCount}, size=${layout.size})",
+                layout.isLineEllipsized(lastLine)
+            )
+            assertEquals(
+                "تمام کاراکترهای متن $tag باید به‌صورت کامل و بدون حذف در چیدمان دیده شوند",
+                layout.layoutInput.text.length,
+                layout.getLineEnd(lastLine, visibleEnd = true)
+            )
+            if (requireSingleLine) {
+                assertEquals("مبلغ $tag باید در یک خط کامل نمایش داده شود", 1, layout.lineCount)
+            }
+        }
+
+        // ۱. حالت PARTIAL با برچسب طولانی و مبلغ ۶۰۵ میلیاردی
+        val partialRowBounds = composeTestRule.onNodeWithTag("inventory_valuation_value_row")
+            .assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        val partialLabelBounds = composeTestRule.onNodeWithTag("inventory_valuation_label_text")
+            .assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        val partialValueBounds = composeTestRule.onNodeWithTag("inventory_valuation_value_text")
+            .assertIsDisplayed()
+            .assertTextContains(PersianFormatters.formatCurrency(605_862_500_000L), substring = true)
+            .fetchSemanticsNode().boundsInRoot
+
+        assertNoVisualOverflow("inventory_valuation_value_text", requireSingleLine = true)
+        assertNoVisualOverflow("inventory_valuation_label_text", requireSingleLine = false)
+        assertTrue(
+            "مبلغ و برچسب باید کاملاً درون ردیف دوم قرار گیرند و همپوشانی نداشته باشند " +
+                "(row=$partialRowBounds, label=$partialLabelBounds, value=$partialValueBounds)",
+            partialValueBounds.width > 0f &&
+                partialLabelBounds.width > 0f &&
+                partialValueBounds.left >= partialRowBounds.left - 1f &&
+                partialValueBounds.right <= partialRowBounds.right + 1f &&
+                (partialLabelBounds.right <= partialValueBounds.left + 1f ||
+                    partialValueBounds.right <= partialLabelBounds.left + 1f)
+        )
+
+        // ۲. حالت COMPLETE با مبلغ میلیاردی
+        stateHolder.value = stateHolder.value.copy(
+            status = InventoryValuationStatus.COMPLETE,
+            pricedItemCount = 1_000,
+            unpricedItemCount = 0,
+            pricedUnitCount = 1_000,
+            unpricedUnitCount = 0
+        )
+        composeTestRule.waitForIdle()
+
+        val completeRowBounds = composeTestRule.onNodeWithTag("inventory_valuation_value_row")
+            .assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        val completeLabelBounds = composeTestRule.onNodeWithTag("inventory_valuation_label_text")
+            .assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        val completeValueBounds = composeTestRule.onNodeWithTag("inventory_valuation_value_text")
+            .assertIsDisplayed()
+            .assertTextContains(PersianFormatters.formatCurrency(605_862_500_000L), substring = true)
+            .fetchSemanticsNode().boundsInRoot
+
+        assertNoVisualOverflow("inventory_valuation_value_text", requireSingleLine = true)
+        assertNoVisualOverflow("inventory_valuation_label_text", requireSingleLine = false)
+        assertTrue(
+            "مبلغ و برچسب در حالت COMPLETE باید بدون همپوشانی درون ردیف دوم قرار گیرند",
+            completeValueBounds.width > 0f &&
+                completeLabelBounds.width > 0f &&
+                completeValueBounds.left >= completeRowBounds.left - 1f &&
+                completeValueBounds.right <= completeRowBounds.right + 1f &&
+                (completeLabelBounds.right <= completeValueBounds.left + 1f ||
+                    completeValueBounds.right <= completeLabelBounds.left + 1f)
+        )
     }
 
     private fun summarizeMs(samples: DoubleArray): Triple<Double, Double, Double> {

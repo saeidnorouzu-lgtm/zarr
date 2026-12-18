@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -38,9 +39,11 @@ private val BannerAmberWarn = Color(0xFFF59E0B)
 /**
  * روبان فشرده آمار کلیدی موجودی انبار و نمایش شفاف وضعیت ارزش‌گذاری تخمینی (INV-02).
  *
- * - در حالت عادی و کامل آنلاین، ظاهر فشرده تک‌سطری قبلی حفظ می‌شود.
+ * - ردیف اول: تعداد موجود و وزن خالص (با فضای کافی در تمام عرض‌های موبایل).
+ * - ردیف دوم تمام‌عرض: عنوان و مبلغ ارزش‌گذاری (از بریدگی یا فشردگی مبالغ میلیاردی و عنوان «ارزش اقلام قیمت‌گذاری‌شده»
+ *   در عرض‌های باریک موبایل کاملاً جلوگیری می‌کند).
  * - در حالت آفلاین/قدیمی (STALE)، تاریخ و ساعت واقعی آخرین قیمت ذخیره‌شده نمایش داده می‌شود.
- * - در حالت ناقص (PARTIAL)، عنوان «ارزش اقلام قیمت‌گذاری‌شده» و پیام دقیق تعداد اقلام ناموجود نمایش داده می‌شود.
+ * - در حالت ناقص (PARTIAL)، پیام دقیق تعداد اقلام/واحدهای بدون قیمت نمایش داده می‌شود.
  * - در حالت نبود قیمت معتبر برای انبار غیرخالی (UNAVAILABLE)، هرگز عدد ۰ به‌عنوان ارزش واقعی نمایش داده نمی‌شود.
  */
 @Composable
@@ -58,10 +61,11 @@ fun InventoryStatsSummaryBanner(
             .clip(RoundedCornerShape(8.dp))
             .background(colors.cardElevated)
             .border(1.dp, colors.cardBorder, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
             .testTag("inventory_stats_summary_card"),
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        // ردیف ۱: تعداد موجود و وزن خالص
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -99,129 +103,132 @@ fun InventoryStatsSummaryBanner(
                     color = BannerGoldPrimary
                 )
             }
+        }
 
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .height(14.dp)
-                    .background(colors.cardBorder)
-            )
+        HorizontalDivider(
+            thickness = 0.6.dp,
+            color = colors.cardBorder.copy(alpha = 0.7f)
+        )
 
+        // ردیف ۲ تمام‌عرض: عنوان با weight(1f) و مبلغ بدون weight (اولویت اندازه‌گیری با مبلغ تا در موبایل باریک هرگز بریده نشود)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("inventory_valuation_value_row"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             when (valuation.status) {
                 InventoryValuationStatus.LOADING -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.testTag("inventory_valuation_value_row")
-                    ) {
-                        Text(
-                            InventoryValuationUtil.LABEL_ESTIMATED_VALUE,
-                            fontSize = 10.5.sp,
-                            color = colors.textSecondary,
-                            modifier = Modifier.testTag("inventory_valuation_label_text")
-                        )
-                        Text(
-                            InventoryValuationUtil.MESSAGE_LOADING,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("inventory_valuation_value_text")
-                        )
-                    }
+                    Text(
+                        InventoryValuationUtil.LABEL_ESTIMATED_VALUE,
+                        fontSize = 10.5.sp,
+                        color = colors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("inventory_valuation_label_text")
+                    )
+                    Text(
+                        InventoryValuationUtil.MESSAGE_LOADING,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("inventory_valuation_value_text")
+                    )
                 }
                 InventoryValuationStatus.EMPTY_INVENTORY -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.testTag("inventory_valuation_value_row")
-                    ) {
-                        Text(
-                            InventoryValuationUtil.LABEL_ESTIMATED_VALUE,
-                            fontSize = 10.5.sp,
-                            color = colors.textSecondary,
-                            modifier = Modifier.testTag("inventory_valuation_label_text")
-                        )
-                        Text(
-                            "${PersianFormatters.formatCurrency(0L)} ت",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("inventory_valuation_value_text")
-                        )
-                    }
+                    Text(
+                        InventoryValuationUtil.LABEL_ESTIMATED_VALUE,
+                        fontSize = 10.5.sp,
+                        color = colors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("inventory_valuation_label_text")
+                    )
+                    Text(
+                        "${PersianFormatters.formatCurrency(0L)} ت",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("inventory_valuation_value_text")
+                    )
                 }
                 InventoryValuationStatus.COMPLETE -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.testTag("inventory_valuation_value_row")
-                    ) {
-                        Text(
-                            InventoryValuationUtil.LABEL_ESTIMATED_VALUE,
-                            fontSize = 10.5.sp,
-                            color = colors.textSecondary,
-                            modifier = Modifier.testTag("inventory_valuation_label_text")
-                        )
-                        Text(
-                            "${PersianFormatters.formatCurrency(valuation.totalValueToman ?: 0L)} ت",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("inventory_valuation_value_text")
-                        )
-                    }
+                    Text(
+                        InventoryValuationUtil.LABEL_ESTIMATED_VALUE,
+                        fontSize = 10.5.sp,
+                        color = colors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("inventory_valuation_label_text")
+                    )
+                    Text(
+                        "${PersianFormatters.formatCurrency(valuation.totalValueToman ?: 0L)} ت",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("inventory_valuation_value_text")
+                    )
                 }
                 InventoryValuationStatus.PARTIAL -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.testTag("inventory_valuation_value_row")
-                    ) {
-                        Text(
-                            InventoryValuationUtil.LABEL_PARTIAL_VALUE,
-                            fontSize = 10.sp,
-                            color = BannerAmberWarn,
-                            modifier = Modifier.testTag("inventory_valuation_label_text")
-                        )
-                        Text(
-                            "${PersianFormatters.formatCurrency(valuation.totalValueToman ?: 0L)} ت",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("inventory_valuation_value_text")
-                        )
-                    }
+                    Text(
+                        InventoryValuationUtil.LABEL_PARTIAL_VALUE,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = BannerAmberWarn,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("inventory_valuation_label_text")
+                    )
+                    Text(
+                        "${PersianFormatters.formatCurrency(valuation.totalValueToman ?: 0L)} ت",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("inventory_valuation_value_text")
+                    )
                 }
                 InventoryValuationStatus.UNAVAILABLE -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.testTag("inventory_valuation_value_row")
-                    ) {
-                        Text(
-                            InventoryValuationUtil.LABEL_ESTIMATED_VALUE,
-                            fontSize = 10.5.sp,
-                            color = colors.textSecondary,
-                            modifier = Modifier.testTag("inventory_valuation_label_text")
-                        )
-                        Text(
-                            "نامشخص",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = BannerAmberWarn,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("inventory_valuation_value_text")
-                        )
-                    }
+                    Text(
+                        InventoryValuationUtil.LABEL_ESTIMATED_VALUE,
+                        fontSize = 10.5.sp,
+                        color = colors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("inventory_valuation_label_text")
+                    )
+                    Text(
+                        "نامشخص",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BannerAmberWarn,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("inventory_valuation_value_text")
+                    )
                 }
             }
         }

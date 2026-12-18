@@ -3688,7 +3688,7 @@ private fun MarketDashboardSection(
             items = items.filter { item ->
                 val info = MarketSymbols.ALL_SYMBOLS.find { it.key == item.symbolKey || it.key == item.id }
                 info?.category == SymbolCategory.GOLD_AND_COIN ||
-                        item.symbolKey in listOf("gold18", "gold24", "mesghal", "coin", "bahar", "nim", "rob", "ons", "abshodeh", "sekkeh", "gerami", "gold_18k", "gold_24k", "full_coin", "bahar_coin", "half_coin", "quarter_coin", "gerami_coin", "gold_melted")
+                        item.symbolKey in listOf("gold18", "gold24", "mesghal", "coin", "bahar", "nim", "rob", "geram", "ons", "abshodeh", "sekkeh", "gerami", "gold_18k", "gold_24k", "full_coin", "bahar_coin", "half_coin", "quarter_coin", "gerami_coin", "gold_melted")
             }
         } else if (selectedCategory == "ارزها") {
             items = items.filter { item ->

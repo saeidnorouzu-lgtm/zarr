@@ -602,7 +602,7 @@ fun YieldCalculatorBottomSheet(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            val isCoin = selectedSymbolKey in listOf("coin", "bahar", "nim", "rob", "gerami")
+                            val isCoin = selectedSymbolKey in listOf("coin", "bahar", "nim", "rob", "geram", "gerami")
                             val quantityPresets = if (isCoin) {
                                 listOf("1" to "۱ عدد", "2" to "۲ عدد", "5" to "۵ عدد", "10" to "۱۰ عدد", "20" to "۲۰ عدد")
                             } else if (selectedSymbolKey in listOf("dollar", "tether", "eur", "aed")) {

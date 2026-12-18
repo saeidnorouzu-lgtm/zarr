@@ -2860,7 +2860,7 @@ fun MarketDashboardCard(
             // مثقال طلا / آبشده
             key == "mesghal" || key == "abshodeh" || title.contains("مثقال") || title.contains("آبشده") || title.contains("مظنه") -> R.drawable.img_item_mesghal
             // سکه امامی
-            key == "coin" || title.contains("امامی") || (title.contains("سکه") && !title.contains("بهار") && !title.contains("نیم") && !title.contains("ربع") && !title.contains("گرامی") && !title.contains("قدیم")) -> R.drawable.img_item_emami
+            key == "coin" || title.contains("امامی") || (title.contains("سکه") && !title.contains("بهار") && !title.contains("نیم") && !title.contains("ربع") && !title.contains("گرامی") && !title.contains("گرمی") && !title.contains("قدیم")) -> R.drawable.img_item_emami
             // سکه بهار آزادی
             key == "bahar" || title.contains("بهار") -> R.drawable.img_item_bahar
             // سکه طرح قدیم
@@ -2869,6 +2869,8 @@ fun MarketDashboardCard(
             key == "nim" || title.contains("نیم") -> R.drawable.img_item_nim
             // ربع سکه
             key == "rob" || title.contains("ربع") -> R.drawable.img_item_rob
+            // سکه گرمی
+            key == "geram" || key == "gerami" || key == "gerami_coin" || title.contains("گرمی") || title.contains("گرامی") -> R.drawable.img_item_rob
             // تتر گلد / انس طلا
             key == "xaut" || key == "ons" || title.contains("تتر گلد") || title.contains("انس طلا") -> R.drawable.img_item_usdtgold
             // بیت کوین

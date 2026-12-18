@@ -264,7 +264,8 @@ fun InventoryBottomSheet(
 ) {
     val colors = LocalAppColors.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val allInventory by viewModel.inventoryFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val rawInventory by viewModel.inventoryFlow.collectAsStateWithLifecycle(initialValue = null)
+    val allInventory = rawInventory ?: emptyList()
     val invoiceDbInvalidationTick by viewModel.salesInvoicesInvalidationFlow.collectAsStateWithLifecycle(initialValue = 0L)
     val allMeltBatches by viewModel.meltBatchesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val sheetState = rememberModalBottomSheetState(
@@ -422,13 +423,14 @@ fun InventoryBottomSheet(
     var statsSnapshot by remember { mutableStateOf(InventoryStatsSnapshot()) }
     var hasComputedInventoryStats by remember { mutableStateOf(false) }
     LaunchedEffect(
-        allInventory,
+        rawInventory,
         uiState.inventoryStatusFilter,
         uiState.inventoryLocationFilter,
         uiState.inventoryCategories
     ) {
+        val loadedInventory = rawInventory ?: return@LaunchedEffect
         statsSnapshot = InventoryListProcessor.computeStatsAsync(
-            allInventory = allInventory,
+            allInventory = loadedInventory,
             statusFilter = uiState.inventoryStatusFilter,
             locationFilter = uiState.inventoryLocationFilter,
             categories = uiState.inventoryCategories

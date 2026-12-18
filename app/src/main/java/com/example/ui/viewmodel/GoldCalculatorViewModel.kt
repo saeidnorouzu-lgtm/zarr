@@ -987,6 +987,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             ?: when (key) {
                                 "gold18" -> cachedMap["gold_18k"]
                                 "gold24" -> cachedMap["geram24"] ?: cachedMap["gold_24k"]
+                                "geram" -> cachedMap["gerami"] ?: cachedMap["gerami_coin"] ?: cachedMap["gram_coin"] ?: cachedMap["coin_gram"]
                                 else -> null
                             }
                         if (cached != null && cached.price.isFinite() && cached.price > 0.0) {

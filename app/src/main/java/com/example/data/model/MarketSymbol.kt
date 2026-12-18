@@ -76,6 +76,15 @@ object MarketSymbols {
             iconType = MarketIconType.QUARTER_COIN
         ),
         MarketSymbolInfo(
+            key = "geram",
+            title = "سکه گرمی",
+            category = SymbolCategory.GOLD_AND_COIN,
+            unit = "تومان",
+            defaultPrice = 0.0,
+            iconType = MarketIconType.QUARTER_COIN,
+            isHiddenUntilLive = true
+        ),
+        MarketSymbolInfo(
             key = "ons",
             title = "انس طلا",
             category = SymbolCategory.GOLD_AND_COIN,
