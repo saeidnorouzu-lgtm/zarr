@@ -290,9 +290,9 @@ object WidgetDataSyncHelper {
                     async(Dispatchers.IO) {
                         concurrencyLimiter.withPermit {
                             try {
-                                val cached = db.marketPriceDao().getPriceBySymbol(symKey)
-                                val fallbackBase = cached?.price ?: MarketSymbols.getSymbolInfo(symKey).defaultPrice
+                                val fallbackBase = MarketSymbols.getSymbolInfo(symKey).defaultPrice
 
+                                // درخواست شبکه کاملاً خارج از تراکنش دیتابیس اجرا می‌شود
                                 val resp = GoldChartApiClient.fetchChartData(
                                     symbol = symKey,
                                     period = "24h",
@@ -300,43 +300,27 @@ object WidgetDataSyncHelper {
                                     fast = true
                                 )
 
-                                val decision = com.example.data.util.InventoryValuationUtil.validateIncomingMarketQuote(
-                                    expectedSymbolKey = symKey,
-                                    responseSymbol = resp.symbol,
-                                    isSuccess = resp.isSuccess,
-                                    incomingPrice = resp.latestPrice,
-                                    incomingChangePercent = resp.changePercent,
-                                    incomingPoints = resp.points,
-                                    incomingSourceTimestamp = resp.latestQuoteTimestamp,
-                                    existingPrice = cached?.price,
-                                    existingSourceTimestamp = cached?.sourceTimestamp,
-                                    existingFetchTimestamp = cached?.fetchTimestamp,
-                                    nowMs = nowMs
+                                val fetchTs = System.currentTimeMillis()
+                                val writeResult = com.example.data.db.MarketPriceAtomicWriter.upsertQuoteAtomically(
+                                    db = db,
+                                    request = com.example.data.db.IncomingMarketQuoteRequest(
+                                        expectedSymbolKey = symKey,
+                                        responseSymbol = resp.symbol,
+                                        isSuccess = resp.isSuccess,
+                                        incomingPrice = resp.latestPrice,
+                                        incomingChangePercent = resp.changePercent,
+                                        incomingPoints = resp.points,
+                                        incomingSourceTimestamp = resp.latestQuoteTimestamp,
+                                        fetchTimestamp = fetchTs,
+                                        fallbackTitle = fallbackTitle,
+                                        fallbackCurrency = unit
+                                    )
                                 )
 
-                                if (decision.accepted) {
-                                    val formattedPrice = PersianFormatters.formatCurrency(decision.sanitizedPrice)
-                                    val srcTs = decision.normalizedSourceTimestamp
-                                    val entity = MarketPriceEntity(
-                                        symbolKey = symKey,
-                                        title = fallbackTitle,
-                                        price = decision.sanitizedPrice,
-                                        priceFormatted = formattedPrice,
-                                        changePercent = decision.sanitizedChangePercent,
-                                        sparklinePoints = if (decision.sanitizedPoints.isNotEmpty()) {
-                                            decision.sanitizedPoints.joinToString(",")
-                                        } else {
-                                            cached?.sparklinePoints ?: ""
-                                        },
-                                        currency = unit,
-                                        lastUpdatedTimestamp = srcTs,
-                                        sourceTimestamp = srcTs,
-                                        fetchTimestamp = nowMs
-                                    )
-                                    db.marketPriceDao().insertOrUpdatePrice(entity)
+                                if (writeResult.wasWritten) {
                                     updatedCount.incrementAndGet()
                                 } else {
-                                    Log.d(TAG, "Skipped writing widget quote for $symKey (${decision.reason})")
+                                    Log.d(TAG, "Skipped writing widget quote for $symKey (${writeResult.decision.reason})")
                                 }
                             } catch (e: CancellationException) {
                                 throw e

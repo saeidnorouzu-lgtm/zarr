@@ -1157,38 +1157,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                 val cachedList = marketPriceDao.getAllPrices()
                 if (cachedList.isNotEmpty()) {
                     val cachedMap = cachedList.associateBy { it.symbolKey }
-                    val currentItems = _uiState.value.marketItems.ifEmpty { buildDefaultMarketItems() }
-                    val updatedItems = currentItems.map { item ->
-                        val key = item.symbolKey.ifEmpty { item.id }
-                        val cached = cachedMap[key]
-                            ?: when (key) {
-                                "gold18" -> cachedMap["gold_18k"]
-                                "gold24" -> cachedMap["geram24"] ?: cachedMap["gold_24k"]
-                                "geram" -> cachedMap["gerami"] ?: cachedMap["gerami_coin"] ?: cachedMap["gram_coin"] ?: cachedMap["coin_gram"]
-                                else -> null
-                            }
-                        if (cached != null && cached.price.isFinite() && cached.price > 0.0) {
-                            val pts = if (cached.sparklinePoints.isNotBlank()) {
-                                cached.sparklinePoints.split(",").mapNotNull { it.trim().toFloatOrNull() }
-                            } else emptyList()
-                            val srcTs = cached.sourceTimestamp // صفر یعنی نامشخص
-                            val fetTs = cached.fetchTimestamp   // صفر یعنی نامشخص
-                            val cachedStatus = if (srcTs > 0 || fetTs > 0) PriceStatus.STALE else PriceStatus.SAMPLE
-                            item.copy(
-                                price = cached.price,
-                                priceFormatted = cached.priceFormatted.ifBlank { PersianFormatters.formatCurrency(cached.price) },
-                                changePercent = cached.changePercent,
-                                sparklinePoints = if (pts.isNotEmpty()) pts else item.sparklinePoints,
-                                currency = cached.currency.ifBlank { item.currency },
-                                status = cachedStatus,
-                                sourceTimestamp = srcTs,
-                                fetchTimestamp = fetTs
-                            )
-                        } else {
-                            item
-                        }
-                    }
-
+                    val nowMs = System.currentTimeMillis()
                     val latestCachedTs = cachedList
                         .filter { it.price.isFinite() && it.price > 0.0 }
                         .maxOfOrNull { maxOf(it.fetchTimestamp, it.sourceTimestamp, it.lastUpdatedTimestamp) }
@@ -1204,14 +1173,30 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         "" to ""
                     }
 
-                    // بروزرسانی اقلام بازار از کش دیتابیس بدون تغییر تکست‌باکس قیمت طلا
-                    // طبق درخواست، تکست‌باکس قیمت فقط با کلیک کاربر روی لیبل خودش بروز می‌شود
+                    // بروزرسانی اقلام بازار از کش دیتابیس بدون بازنویسی قیمت زنده/جدیدتری که هم‌زمان در حافظه نشسته است
                     _uiState.update { state ->
+                        val baseItems = state.marketItems.ifEmpty { buildDefaultMarketItems() }
+                        val mergedItems = baseItems.map { item ->
+                            val key = item.symbolKey.ifEmpty { item.id }
+                            val cached = cachedMap[key]
+                                ?: when (key) {
+                                    "gold18" -> cachedMap["gold_18k"]
+                                    "gold24" -> cachedMap["geram24"] ?: cachedMap["gold_24k"]
+                                    "geram" -> cachedMap["gerami"] ?: cachedMap["gerami_coin"] ?: cachedMap["gram_coin"] ?: cachedMap["coin_gram"]
+                                    else -> null
+                                }
+                            if (cached != null && cached.price.isFinite() && cached.price > 0.0 && cached.price < Long.MAX_VALUE.toDouble()) {
+                                mergeMarketItemWithCachedEntity(item, cached, nowMs)
+                            } else {
+                                item
+                            }
+                        }
+                        val keepExistingLabel = state.isMarketLive && state.lastMarketUpdateTime.isNotBlank()
                         state.copy(
-                            marketItems = updatedItems,
-                            lastMarketUpdateTime = cachedTimeLabel.ifBlank { state.lastMarketUpdateTime },
-                            lastMarketUpdateDateLabel = cachedDateLabel.ifBlank { state.lastMarketUpdateDateLabel },
-                            hasCachedMarketPrices = updatedItems.any { it.price.isFinite() && it.price > 0.0 && it.status == PriceStatus.STALE },
+                            marketItems = mergedItems,
+                            lastMarketUpdateTime = if (keepExistingLabel) state.lastMarketUpdateTime else cachedTimeLabel.ifBlank { state.lastMarketUpdateTime },
+                            lastMarketUpdateDateLabel = if (keepExistingLabel) state.lastMarketUpdateDateLabel else cachedDateLabel.ifBlank { state.lastMarketUpdateDateLabel },
+                            hasCachedMarketPrices = mergedItems.any { it.price.isFinite() && it.price > 0.0 && (it.status == PriceStatus.STALE || it.status == PriceStatus.VALID) },
                             isMarketPricesLoadedFromDb = true
                         )
                     }
@@ -1360,20 +1345,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     }.awaitAll()
                 }
 
-                val existingDbPrices = marketPriceDao.getAllPrices().associateBy { it.symbolKey }
-                val updatedItems = mutableListOf<MarketItem>()
-                val changedEntitiesToSave = mutableListOf<MarketPriceEntity>()
-                var successCount = 0
-
-                for ((item, resp) in fetchResults) {
+                val commitNowMs = System.currentTimeMillis()
+                val quoteRequests = fetchResults.map { (item, resp) ->
                     val symKey = item.symbolKey.ifEmpty { item.id }
-                    val dbEntity = existingDbPrices[symKey]
-                    val baseline = com.example.data.util.InventoryValuationUtil.pickFresherStoredBaseline(
-                        inMemoryItem = item,
-                        dbEntity = dbEntity,
-                        nowMs = nowMs
-                    )
-                    val decision = com.example.data.util.InventoryValuationUtil.validateIncomingMarketQuote(
+                    com.example.data.db.IncomingMarketQuoteRequest(
                         expectedSymbolKey = symKey,
                         responseSymbol = resp.symbol,
                         isSuccess = resp.isSuccess,
@@ -1381,119 +1356,142 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         incomingChangePercent = resp.changePercent,
                         incomingPoints = resp.points,
                         incomingSourceTimestamp = resp.latestQuoteTimestamp,
-                        existingPrice = baseline?.price,
-                        existingSourceTimestamp = baseline?.sourceTimestamp,
-                        existingFetchTimestamp = baseline?.fetchTimestamp,
-                        nowMs = nowMs
+                        fetchTimestamp = commitNowMs,
+                        fallbackTitle = item.title,
+                        fallbackCurrency = item.currency
                     )
-
-                    if (decision.accepted) {
-                        successCount++
-                        // زمان نقل‌قول منبع (اگر از سرور نیامده باشد یا پیش از ۲۰۲۰ باشد، صفر ثبت می‌شود و زمان حال فرض نمی‌شود)
-                        val sourceTs = decision.normalizedSourceTimestamp
-                        val isFresh = isPriceFresh(sourceTs, nowMs)
-                        val resolvedStatus = if (isFresh) PriceStatus.VALID else PriceStatus.STALE
-
-                        val safeOpenPrice = if (resp.openPrice.isFinite() && resp.openPrice > 0.0) resp.openPrice else 0.0
-                        val rawChangeAmount = if (safeOpenPrice > 0.0) {
-                            decision.sanitizedPrice - safeOpenPrice
-                        } else if (decision.sanitizedChangePercent != 0.0 && decision.sanitizedChangePercent > -99.9) {
-                            decision.sanitizedPrice - (decision.sanitizedPrice / (1.0 + (decision.sanitizedChangePercent / 100.0)))
-                        } else {
-                            0.0
-                        }
-                        val calcChangeAmount = if (rawChangeAmount.isFinite()) rawChangeAmount else 0.0
-
-                        val updatedItem = item.copy(
-                            price = decision.sanitizedPrice,
-                            priceFormatted = PersianFormatters.formatCurrency(decision.sanitizedPrice),
-                            changePercent = decision.sanitizedChangePercent,
-                            changeAmount = calcChangeAmount,
-                            sparklinePoints = if (decision.sanitizedPoints.isNotEmpty()) decision.sanitizedPoints else item.sparklinePoints,
-                            status = resolvedStatus,
-                            sourceTimestamp = sourceTs,
-                            fetchTimestamp = nowMs
-                        )
-                        updatedItems.add(updatedItem)
-
-                        changedEntitiesToSave.add(
-                            MarketPriceEntity(
-                                symbolKey = symKey,
-                                title = updatedItem.title,
-                                price = updatedItem.price,
-                                priceFormatted = updatedItem.priceFormatted,
-                                changePercent = updatedItem.changePercent,
-                                sparklinePoints = updatedItem.sparklinePoints.joinToString(","),
-                                currency = updatedItem.currency,
-                                lastUpdatedTimestamp = sourceTs,
-                                sourceTimestamp = sourceTs,
-                                fetchTimestamp = nowMs
-                            )
-                        )
-                    } else {
-                        // محافظت در برابر بازنویسی قیمت جدیدتر با پاسخ قدیمی‌تر یا نامعتبر سرور
-                        val preservedItem = if (baseline != null && baseline.fromDb && dbEntity != null) {
-                            val pts = if (dbEntity.sparklinePoints.isNotBlank()) {
-                                dbEntity.sparklinePoints.split(",").mapNotNull { it.trim().toFloatOrNull() }
-                            } else {
-                                item.sparklinePoints
-                            }
-                            val dbSrcTs = baseline.sourceTimestamp
-                            val dbStatus = if (isPriceFresh(dbSrcTs, nowMs)) PriceStatus.VALID else PriceStatus.STALE
-                            item.copy(
-                                price = dbEntity.price,
-                                priceFormatted = dbEntity.priceFormatted.ifBlank { PersianFormatters.formatCurrency(dbEntity.price) },
-                                changePercent = if (dbEntity.changePercent.isFinite()) dbEntity.changePercent else 0.0,
-                                sparklinePoints = if (pts.isNotEmpty()) pts else item.sparklinePoints,
-                                status = dbStatus,
-                                sourceTimestamp = dbSrcTs,
-                                fetchTimestamp = baseline.fetchTimestamp
-                            )
-                        } else if (
-                            decision.reason == com.example.data.util.InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_OLDER_THAN_EXISTING ||
-                            decision.reason == com.example.data.util.InventoryValuationUtil.IncomingQuoteDecisionReason.REJECTED_MISSING_TIMESTAMP_VS_EXISTING
-                        ) {
-                            val keptStatus = if (item.status == PriceStatus.VALID && !isPriceFresh(item.sourceTimestamp, nowMs)) {
-                                PriceStatus.STALE
-                            } else {
-                                item.status
-                            }
-                            item.copy(status = keptStatus)
-                        } else {
-                            // در صورت خطای سرور یا پاسخ نامعتبر برای یک نماد خاص، اگر قبلاً زنده بود به کش STALE تنزل می‌یابد
-                            val fallbackStatus = if (item.status == PriceStatus.VALID) PriceStatus.STALE else item.status
-                            item.copy(status = fallbackStatus)
-                        }
-                        updatedItems.add(preservedItem)
-                    }
                 }
 
-                if (successCount > 0) {
-                    val completedNowMs = System.currentTimeMillis()
-                    lastSuccessfulMarketFetchEpochMs.set(completedNowMs)
-                    if (changedEntitiesToSave.isNotEmpty()) {
-                        marketPriceDao.insertOrUpdatePrices(changedEntitiesToSave)
-                    }
+                // اعتبارسنجی نهایی و ذخیره اتمیک در یک تراکنش (یک بار خواندن + یک بار نوشتن دسته‌ای بدون N+1)
+                val writeResults = com.example.data.db.MarketPriceAtomicWriter.upsertQuotesAtomically(db, quoteRequests)
+                val candidateItems = mutableListOf<MarketItem>()
+                val candidateByKey = LinkedHashMap<String, MarketItem>(writeResults.size)
+                val writtenKeys = HashSet<String>(writeResults.size)
+                var successCount = 0
+                var hasAuthoritativeNewerDbOrOlderRejection = false
 
-                    val nowFormatted = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-                    val todayDateLbl = PersianFormatters.getTodayShamsiDayAndMonth()
-                    val anyTrulyLive = updatedItems.any { it.status == PriceStatus.VALID }
-                    _uiState.update {
-                        it.copy(
-                            marketItems = updatedItems,
-                            isMarketUpdating = if (activeMarketFetchToken.get() == fetchToken) false else it.isMarketUpdating,
+                for (index in fetchResults.indices) {
+                    val (item, resp) = fetchResults[index]
+                    val writeResult = writeResults[index]
+                    val symKey = item.symbolKey.ifEmpty { item.id }
+                    val persisted = writeResult.persistedEntity
+
+                    val resolvedItem = if (writeResult.wasWritten && persisted != null) {
+                        successCount++
+                        writtenKeys.add(symKey)
+                        val sourceTs = persisted.sourceTimestamp
+                        val resolvedStatus = if (isPriceFresh(sourceTs, commitNowMs)) PriceStatus.VALID else PriceStatus.STALE
+                        val calcChangeAmount = computeMarketChangeAmount(
+                            price = persisted.price,
+                            changePercent = persisted.changePercent,
+                            openPrice = resp.openPrice
+                        )
+                        val persistedPts = parseMarketSparklinePoints(persisted.sparklinePoints)
+                        item.copy(
+                            price = persisted.price,
+                            priceFormatted = persisted.priceFormatted.ifBlank { PersianFormatters.formatCurrency(persisted.price) },
+                            changePercent = if (persisted.changePercent.isFinite()) persisted.changePercent else 0.0,
+                            changeAmount = calcChangeAmount,
+                            sparklinePoints = persistedPts,
+                            currency = persisted.currency.ifBlank { item.currency },
+                            status = resolvedStatus,
+                            sourceTimestamp = sourceTs,
+                            fetchTimestamp = persisted.fetchTimestamp
+                        )
+                    } else if (persisted != null && persisted.price.isFinite() && persisted.price > 0.0 && persisted.price < Long.MAX_VALUE.toDouble()) {
+                        val dbSrcValid = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(persisted.sourceTimestamp, commitNowMs)
+                        val dbFetValid = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(persisted.fetchTimestamp, commitNowMs)
+                        val dbSrcTs = if (dbSrcValid) persisted.sourceTimestamp else 0L
+                        val dbFetTs = if (dbFetValid) persisted.fetchTimestamp else 0L
+                        val itemSrcValid = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(item.sourceTimestamp, commitNowMs)
+                        val adoptedStrictlyNewerFromDb = (dbSrcValid && (!itemSrcValid || dbSrcTs > item.sourceTimestamp)) ||
+                            (!dbSrcValid && !itemSrcValid && dbFetValid && dbFetTs > item.fetchTimestamp)
+                        if (adoptedStrictlyNewerFromDb) {
+                            hasAuthoritativeNewerDbOrOlderRejection = true
+                        }
+                        val dbStatus = if (adoptedStrictlyNewerFromDb) {
+                            if (isPriceFresh(dbSrcTs, commitNowMs)) PriceStatus.VALID
+                            else if (dbSrcTs > 0L || dbFetTs > 0L) PriceStatus.STALE
+                            else PriceStatus.SAMPLE
+                        } else {
+                            // پاسخ سرور برای این نماد قدیمی‌تر/بدون زمان/نامعتبر بوده و رکورد جدیدتری هم در DB وجود نداشته: نمایش صادقانه STALE
+                            if (dbSrcTs > 0L || dbFetTs > 0L) PriceStatus.STALE else PriceStatus.SAMPLE
+                        }
+                        val safeDbChangePercent = if (persisted.changePercent.isFinite()) persisted.changePercent else 0.0
+                        val dbChangeAmount = computeMarketChangeAmount(persisted.price, safeDbChangePercent)
+                        val dbPts = parseMarketSparklinePoints(persisted.sparklinePoints)
+                        val sameQuoteAsMemory = item.price == persisted.price && item.sourceTimestamp == dbSrcTs
+                        item.copy(
+                            price = persisted.price,
+                            priceFormatted = persisted.priceFormatted.ifBlank { PersianFormatters.formatCurrency(persisted.price) },
+                            changePercent = safeDbChangePercent,
+                            changeAmount = dbChangeAmount,
+                            sparklinePoints = if (dbPts.isNotEmpty()) dbPts else if (sameQuoteAsMemory) item.sparklinePoints else emptyList(),
+                            currency = persisted.currency.ifBlank { item.currency },
+                            status = dbStatus,
+                            sourceTimestamp = dbSrcTs,
+                            fetchTimestamp = dbFetTs
+                        )
+                    } else {
+                        // هیچ رکورد معتبری در دیتابیس وجود ندارد و پاسخ دریافتی رد شده است
+                        val fallbackStatus = if (item.status == PriceStatus.VALID) PriceStatus.STALE else item.status
+                        item.copy(status = fallbackStatus)
+                    }
+                    candidateItems.add(resolvedItem)
+                    candidateByKey[symKey] = resolvedItem
+                }
+
+                val completedNowMs = System.currentTimeMillis()
+                val nowFormatted = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                val todayDateLbl = PersianFormatters.getTodayShamsiDayAndMonth()
+                var mergedFinalItems: List<MarketItem> = candidateItems
+
+                _uiState.update { state ->
+                    val merged = if (state.marketItems.isEmpty()) {
+                        candidateItems
+                    } else {
+                        state.marketItems.map { inStateItem ->
+                            val symKey = inStateItem.symbolKey.ifEmpty { inStateItem.id }
+                            val candidate = candidateByKey[symKey] ?: return@map inStateItem
+                            mergeMarketItemPreferringFresher(
+                                current = inStateItem,
+                                candidate = candidate,
+                                candidateWasWritten = symKey in writtenKeys,
+                                nowMs = completedNowMs
+                            )
+                        }
+                    }
+                    mergedFinalItems = merged
+                    val anyTrulyLive = merged.any { it.status == PriceStatus.VALID }
+                    val hasAnyRealPrice = merged.any { it.price.isFinite() && it.price > 0.0 && (it.status == PriceStatus.VALID || it.status == PriceStatus.STALE) }
+                    if (successCount > 0) {
+                        state.copy(
+                            marketItems = merged,
+                            isMarketUpdating = if (activeMarketFetchToken.get() == fetchToken) false else state.isMarketUpdating,
                             isNetworkConnected = true,
                             isMarketLive = anyTrulyLive,
                             lastMarketUpdateTime = PersianFormatters.toPersianDigits(nowFormatted),
                             lastMarketUpdateDateLabel = todayDateLbl,
-                            hasCachedMarketPrices = true
+                            hasCachedMarketPrices = hasAnyRealPrice || state.hasCachedMarketPrices
+                        )
+                    } else {
+                        state.copy(
+                            marketItems = if (merged.isNotEmpty()) merged else state.marketItems,
+                            isMarketUpdating = if (activeMarketFetchToken.get() == fetchToken) false else state.isMarketUpdating,
+                            isMarketLive = false,
+                            hasCachedMarketPrices = hasAnyRealPrice || state.hasCachedMarketPrices
                         )
                     }
+                }
 
-                    // بررسی هشدارهای قیمت صرفاً با نمادهای دارای وضعیت VALID و تازگی اثبات‌شده (هرگز STALE یا SAMPLE ارسال نمی‌شود)
-                    val verifiedValidItems = updatedItems.filter {
+                if (successCount > 0) {
+                    lastSuccessfulMarketFetchEpochMs.set(completedNowMs)
+
+                    // بررسی هشدارهای قیمت صرفاً با نمادهای نهایی دارای وضعیت VALID و تازگی اثبات‌شده
+                    val verifiedValidItems = mergedFinalItems.filter {
                         it.status == PriceStatus.VALID &&
                             it.price > 0.0 &&
+                            it.price.isFinite() &&
                             isPriceFresh(it.sourceTimestamp, completedNowMs)
                     }
                     if (verifiedValidItems.isNotEmpty()) {
@@ -1518,12 +1516,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
 
                     true
                 } else {
-                    _uiState.update {
-                        it.copy(
-                            marketItems = if (updatedItems.isNotEmpty()) updatedItems else it.marketItems,
-                            isMarketUpdating = if (activeMarketFetchToken.get() == fetchToken) false else it.isMarketUpdating,
-                            isMarketLive = false
-                        )
+                    if (hasAuthoritativeNewerDbOrOlderRejection) {
+                        try {
+                            WidgetDataSyncHelper.refreshAllWidgetProviders(getApplication())
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w("GoldCalculatorViewModel", "Widget refresh failed after authoritative DB sync: ${e::class.java.simpleName}")
+                        }
                     }
                     false
                 }
@@ -1545,6 +1545,129 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                     _uiState.update { it.copy(isMarketUpdating = false) }
                 }
             }
+        }
+    }
+
+    private fun parseMarketSparklinePoints(raw: String): List<Float> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(",").mapNotNull { token ->
+            token.trim().toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+        }
+    }
+
+    private fun computeMarketChangeAmount(
+        price: Double,
+        changePercent: Double,
+        openPrice: Double = 0.0
+    ): Double {
+        if (!price.isFinite() || price <= 0.0) return 0.0
+        val safeOpenPrice = if (openPrice.isFinite() && openPrice > 0.0) openPrice else 0.0
+        val raw = if (safeOpenPrice > 0.0) {
+            price - safeOpenPrice
+        } else if (changePercent.isFinite() && changePercent != 0.0 && changePercent > -99.9) {
+            price - (price / (1.0 + (changePercent / 100.0)))
+        } else {
+            0.0
+        }
+        return if (raw.isFinite()) raw else 0.0
+    }
+
+    private fun mergeMarketItemWithCachedEntity(
+        current: MarketItem,
+        cached: MarketPriceEntity,
+        nowMs: Long
+    ): MarketItem {
+        val currentHasValidSrc = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(current.sourceTimestamp, nowMs)
+        val currentHasValidFet = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(current.fetchTimestamp, nowMs)
+        val currentHasLiveQuote = (current.status == PriceStatus.VALID || current.status == PriceStatus.STALE) &&
+            current.price.isFinite() && current.price > 0.0 && current.price < Long.MAX_VALUE.toDouble() &&
+            (currentHasValidSrc || currentHasValidFet)
+
+        val cachedSrcValid = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(cached.sourceTimestamp, nowMs)
+        val cachedFetValid = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(cached.fetchTimestamp, nowMs)
+        val normalizedCachedSrc = if (cachedSrcValid) cached.sourceTimestamp else 0L
+        val normalizedCachedFet = if (cachedFetValid) cached.fetchTimestamp else 0L
+
+        val keepCurrent = when {
+            !currentHasLiveQuote -> false
+            currentHasValidSrc && cachedSrcValid -> {
+                current.sourceTimestamp > normalizedCachedSrc ||
+                    (current.sourceTimestamp == normalizedCachedSrc && current.status == PriceStatus.VALID) ||
+                    (current.sourceTimestamp == normalizedCachedSrc && current.fetchTimestamp >= normalizedCachedFet)
+            }
+            currentHasValidSrc && !cachedSrcValid -> true
+            !currentHasValidSrc && cachedSrcValid -> false
+            else -> current.fetchTimestamp >= normalizedCachedFet
+        }
+        if (keepCurrent) return current
+
+        val pts = parseMarketSparklinePoints(cached.sparklinePoints)
+        val safeChangePercent = if (cached.changePercent.isFinite()) cached.changePercent else 0.0
+        val cachedStatus = if (normalizedCachedSrc > 0L || normalizedCachedFet > 0L) PriceStatus.STALE else PriceStatus.SAMPLE
+        val sameQuote = current.price == cached.price && current.sourceTimestamp == normalizedCachedSrc
+        return current.copy(
+            price = cached.price,
+            priceFormatted = cached.priceFormatted.ifBlank { PersianFormatters.formatCurrency(cached.price) },
+            changePercent = safeChangePercent,
+            changeAmount = computeMarketChangeAmount(cached.price, safeChangePercent),
+            sparklinePoints = if (pts.isNotEmpty()) pts else if (sameQuote) current.sparklinePoints else emptyList(),
+            currency = cached.currency.ifBlank { current.currency },
+            status = cachedStatus,
+            sourceTimestamp = normalizedCachedSrc,
+            fetchTimestamp = normalizedCachedFet
+        )
+    }
+
+    private fun mergeMarketItemPreferringFresher(
+        current: MarketItem,
+        candidate: MarketItem,
+        candidateWasWritten: Boolean,
+        nowMs: Long
+    ): MarketItem {
+        val currentHasValidSrc = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(current.sourceTimestamp, nowMs)
+        val currentHasValidFet = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(current.fetchTimestamp, nowMs)
+        val currentHasRealQuote = (current.status == PriceStatus.VALID || current.status == PriceStatus.STALE) &&
+            current.price.isFinite() && current.price > 0.0 && current.price < Long.MAX_VALUE.toDouble() &&
+            (currentHasValidSrc || currentHasValidFet)
+
+        val candHasValidSrc = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(candidate.sourceTimestamp, nowMs)
+        val candHasValidFet = com.example.data.util.InventoryValuationUtil.isValidPriceTimestamp(candidate.fetchTimestamp, nowMs)
+        val candHasRealQuote = (candidate.status == PriceStatus.VALID || candidate.status == PriceStatus.STALE) &&
+            candidate.price.isFinite() && candidate.price > 0.0 && candidate.price < Long.MAX_VALUE.toDouble() &&
+            (candHasValidSrc || candHasValidFet)
+
+        if (!candHasRealQuote) {
+            return if (currentHasRealQuote) {
+                val safeStatus = if (current.status == PriceStatus.VALID && !isPriceFresh(current.sourceTimestamp, nowMs)) {
+                    PriceStatus.STALE
+                } else {
+                    current.status
+                }
+                current.copy(status = safeStatus)
+            } else {
+                candidate
+            }
+        }
+        if (!currentHasRealQuote) return candidate
+
+        val currentIsStrictlyNewer = when {
+            currentHasValidSrc && candHasValidSrc -> {
+                current.sourceTimestamp > candidate.sourceTimestamp ||
+                    (current.sourceTimestamp == candidate.sourceTimestamp && !candidateWasWritten && current.fetchTimestamp > candidate.fetchTimestamp)
+            }
+            currentHasValidSrc && !candHasValidSrc -> true
+            !currentHasValidSrc && candHasValidSrc -> false
+            else -> current.fetchTimestamp > candidate.fetchTimestamp
+        }
+        return if (currentIsStrictlyNewer) {
+            val safeStatus = if (current.status == PriceStatus.VALID && !isPriceFresh(current.sourceTimestamp, nowMs)) {
+                PriceStatus.STALE
+            } else {
+                current.status
+            }
+            current.copy(status = safeStatus)
+        } else {
+            candidate
         }
     }
 
@@ -2666,7 +2789,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             title = snapshot.title,
                             goldType = snapshot.goldType,
                             netWeight = snapshot.netWeight,
-                            weight = snapshot.weight
+                            weight = snapshot.weight,
+                            stoneWeight = snapshot.stoneWeight
                         )
                         inventoryPartEventDao.insertEvent(
                             buildPartEvent(
@@ -2849,7 +2973,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     title = snap.title,
                                     goldType = snap.goldType,
                                     netWeight = snap.netWeight,
-                                    weight = snap.weight
+                                    weight = snap.weight,
+                                    stoneWeight = snap.stoneWeight
                                 )
                                 buildPartEvent(
                                     itemId = snap.id,

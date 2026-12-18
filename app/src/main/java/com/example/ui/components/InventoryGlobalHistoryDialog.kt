@@ -228,6 +228,7 @@ fun InventoryGlobalHistoryDialogContent(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        ExternalBarcodeDialogWindowHook(enabled = true)
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Box(
                 modifier = Modifier

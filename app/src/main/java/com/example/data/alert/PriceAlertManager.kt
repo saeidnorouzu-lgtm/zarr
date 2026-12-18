@@ -406,15 +406,9 @@ object PriceAlertManager {
         try {
             Log.d(TAG, "Checking ${activeAlerts.size} active alerts (symbolsNeedingNetwork=${symbolsNeedingNetwork.size}, online=$isOnline)...")
 
-            val dbPrices = if (symbolsNeedingNetwork.isNotEmpty() && isOnline) {
-                db.marketPriceDao().getAllPrices().associateBy { it.symbolKey }
-            } else {
-                emptyMap()
-            }
-
             if (symbolsNeedingNetwork.isNotEmpty() && isOnline) {
                 for (symbolKey in symbolsNeedingNetwork) {
-                    val cachedDbEntity = dbPrices[symbolKey]
+                    // درخواست شبکه کاملاً خارج از تراکنش دیتابیس اجرا می‌شود
                     val chartData = try {
                         GoldChartApiClient.fetchChartData(
                             symbol = symbolKey,
@@ -427,32 +421,42 @@ object PriceAlertManager {
                         null
                     }
 
+                    if (chartData == null) {
+                        Log.d(TAG, "No response received for $symbolKey; preserving DB cache without triggering alert.")
+                        continue
+                    }
+
                     val fetchTs = clockMsProvider()
-                    val decision = if (chartData != null) {
-                        com.example.data.util.InventoryValuationUtil.validateIncomingMarketQuote(
-                            expectedSymbolKey = symbolKey,
-                            responseSymbol = chartData.symbol,
-                            isSuccess = chartData.isSuccess,
-                            incomingPrice = chartData.latestPrice,
-                            incomingChangePercent = chartData.changePercent,
-                            incomingPoints = chartData.points,
-                            incomingSourceTimestamp = chartData.latestQuoteTimestamp,
-                            existingPrice = cachedDbEntity?.price,
-                            existingSourceTimestamp = cachedDbEntity?.sourceTimestamp,
-                            existingFetchTimestamp = cachedDbEntity?.fetchTimestamp,
-                            nowMs = fetchTs
+                    val writeResult = try {
+                        com.example.data.db.MarketPriceAtomicWriter.upsertQuoteAtomically(
+                            db = db,
+                            request = com.example.data.db.IncomingMarketQuoteRequest(
+                                expectedSymbolKey = symbolKey,
+                                responseSymbol = chartData.symbol,
+                                isSuccess = chartData.isSuccess,
+                                incomingPrice = chartData.latestPrice,
+                                incomingChangePercent = chartData.changePercent,
+                                incomingPoints = chartData.points,
+                                incomingSourceTimestamp = chartData.latestQuoteTimestamp,
+                                fetchTimestamp = fetchTs,
+                                fallbackTitle = chartData.symbolTitle?.takeIf { it.isNotBlank() } ?: "",
+                                fallbackCurrency = ""
+                            )
                         )
-                    } else {
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed atomic DB update for $symbolKey: ${e.message}")
                         null
                     }
 
-                    if (chartData != null && decision != null && decision.accepted) {
-                        val srcTs = decision.normalizedSourceTimestamp
+                    val authoritative = writeResult?.persistedEntity
+                    if (writeResult != null && writeResult.wasWritten && authoritative != null) {
+                        val srcTs = authoritative.sourceTimestamp
                         val isFreshQuote = com.example.ui.viewmodel.GoldCalculatorViewModel.isPriceFresh(srcTs, fetchTs)
-
-                        if (isFreshQuote) {
+                        if (isFreshQuote && authoritative.price.isFinite() && authoritative.price > 0.0) {
                             latestVerifiedFreshPrices[symbolKey] = VerifiedQuote(
-                                price = decision.sanitizedPrice,
+                                price = authoritative.price,
                                 sourceTimestamp = srcTs
                             )
                         } else {
@@ -461,34 +465,10 @@ object PriceAlertManager {
                                 "Ignoring non-fresh/unverified quote for $symbolKey (srcTs=$srcTs, now=$fetchTs) for alert triggering."
                             )
                         }
-
-                        // ذخیره در دیتابیس با Timestamp صادقانه جهت نمایش آفلاین (بدون جعل تازگی و بدون بازنویسی قیمت جدیدتر)
-                        try {
-                            val sparkStr = if (decision.sanitizedPoints.isNotEmpty()) {
-                                decision.sanitizedPoints.joinToString(",")
-                            } else {
-                                cachedDbEntity?.sparklinePoints.orEmpty()
-                            }
-                            db.marketPriceDao().insertOrUpdatePrice(
-                                MarketPriceEntity(
-                                    symbolKey = symbolKey,
-                                    title = chartData.symbolTitle?.takeIf { it.isNotBlank() } ?: cachedDbEntity?.title ?: symbolKey,
-                                    price = decision.sanitizedPrice,
-                                    priceFormatted = PersianFormatters.formatCurrency(decision.sanitizedPrice),
-                                    changePercent = decision.sanitizedChangePercent,
-                                    sparklinePoints = sparkStr,
-                                    currency = cachedDbEntity?.currency ?: "تومان",
-                                    lastUpdatedTimestamp = srcTs,
-                                    sourceTimestamp = srcTs,
-                                    fetchTimestamp = fetchTs
-                                )
-                            )
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Failed updating DB with fetched price: ${e.message}")
-                        }
                     } else {
-                        // در صورت قطع شبکه، خطای API یا پاسخ قدیمی‌تر/نامعتبر، قیمت جدیدتر دیتابیس حفظ شده و هشدار فعال نمی‌شود
-                        Log.d(TAG, "No valid newer live price for $symbolKey (reason=${decision?.reason}); preserving DB cache.")
+                        // در صورت قطع شبکه، خطای API، نبود Timestamp یا پاسخ قدیمی‌تر/نامعتبر،
+                        // قیمت جدیدتر دیتابیس دست‌نخورده حفظ می‌شود و هشدار با پاسخ ردشده یا کش قبلی فعال نمی‌شود
+                        Log.d(TAG, "No accepted newer live price for $symbolKey (reason=${writeResult?.decision?.reason}); preserving DB cache without triggering alert.")
                     }
                 }
             }

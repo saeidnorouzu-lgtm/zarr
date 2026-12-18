@@ -78,20 +78,22 @@ object InventoryHistoryUtil {
 
     fun resolveEffectiveWeight(item: GoldItemEntity): Double {
         if (InventoryStockChecker.isStandardBankCoin(item)) return 0.0
-        return if (item.netWeight > 0.0) item.netWeight else item.weight.coerceAtLeast(0.0)
+        return InventoryStockChecker.resolveEffectiveNetWeight(item)
     }
 
     fun resolveEffectiveWeight(
         title: String,
         goldType: String,
         netWeight: Double,
-        weight: Double
+        weight: Double,
+        stoneWeight: Double = 0.0
     ): Double {
         val probe = GoldItemEntity(
             barcode = "",
             title = title,
             goldType = goldType,
             weight = weight,
+            stoneWeight = stoneWeight,
             netWeight = netWeight
         )
         return resolveEffectiveWeight(probe)

@@ -227,7 +227,11 @@ object GoldChartApiClient {
 
             // Symbol info
             val symbolObj = dataObj.optJSONObject("symbol")
+            val symId = symbolObj?.optString("id")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
             val symTitle = symbolObj?.optString("title")
+            val effectiveResponseSymbol = symId ?: symbol
 
             // Latest price info
             val latestObj = dataObj.optJSONObject("latest")
@@ -396,7 +400,7 @@ object GoldChartApiClient {
                 }
 
                 return ChartResponseData(
-                    symbol = symbol,
+                    symbol = effectiveResponseSymbol,
                     period = period,
                     points = floatPoints,
                     latestPrice = last,
@@ -417,7 +421,7 @@ object GoldChartApiClient {
                 val explicitMax = statsObj?.optDouble("highest_price", Double.NaN)?.takeIf { !it.isNaN() && it > 0 } ?: p
                 val explicitMin = statsObj?.optDouble("lowest_price", Double.NaN)?.takeIf { !it.isNaN() && it > 0 } ?: p
                 return ChartResponseData(
-                    symbol = symbol,
+                    symbol = effectiveResponseSymbol,
                     period = period,
                     points = singlePoints,
                     latestPrice = p,
