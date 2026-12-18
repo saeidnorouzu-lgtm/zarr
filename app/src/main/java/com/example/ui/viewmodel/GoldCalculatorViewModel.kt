@@ -500,6 +500,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
     internal var lastBatchTransferJobForTest: kotlinx.coroutines.Job? = null
 
     @androidx.annotation.VisibleForTesting
+    internal var onBatchTransferTxDurationForTest: ((txDurationNs: Long) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
     internal fun isFinancialMutexLockedForTest(): Boolean = financialMutex.isLocked
 
     @androidx.annotation.VisibleForTesting
@@ -2485,7 +2488,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             }
             val result = try {
                 financialMutex.withLock {
-                    db.withTransaction {
+                    val txMeasureHook = onBatchTransferTxDurationForTest
+                    val txStartNs = if (txMeasureHook != null) System.nanoTime() else 0L
+                    val txResult = db.withTransaction {
                         val snapshotsById = distinctIds
                             .chunked(500)
                             .flatMap { chunk -> inventoryDao.getLocationSnapshotsByIds(chunk) }
@@ -2575,6 +2580,10 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             message = successMessage
                         )
                     }
+                    if (txMeasureHook != null) {
+                        txMeasureHook.invoke(System.nanoTime() - txStartNs)
+                    }
+                    txResult
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -3043,7 +3052,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             val requestedLocation = syncedItem.location.trim().ifBlank { baselineLocation }
                             val userChangedLocation = requestedLocation != baselineLocation
                             val dbLocationChanged = liveLocation != baselineLocation
-                            if (userChangedLocation && dbLocationChanged) {
+                            if (
+                                userChangedLocation &&
+                                dbLocationChanged &&
+                                requestedLocation != liveLocation
+                            ) {
                                 val conflictMsg = "⛔ تعارض تغییر موقعیت: موقعیت این پارت هم‌زمان در انبار از «$baselineLocation» به «$liveLocation» تغییر کرده است. تغییرات برای جلوگیری از بازنویسی ذخیره نشد."
                                 return@withTransaction UpdateTxOutcome(
                                     result = InventoryItemUpdateResult(

@@ -84,6 +84,7 @@ class ZarNegarInventoryLocationTransferTest {
             vm.onBeforeLocationChunkUpdateForTest = null
             vm.onBeforeInventoryItemUpdateForTest = null
             vm.lastBatchTransferJobForTest = null
+            vm.onBatchTransferTxDurationForTest = null
             vm.onAppForegroundChanged(false)
         } catch (_: Exception) {
         }
@@ -1314,11 +1315,107 @@ class ZarNegarInventoryLocationTransferTest {
     }
 
     @Test
+    fun `concurrent location change to same destination in form and DB succeeds without conflict and saves other edits`() = runBlocking {
+        val id = db.inventoryDao().insertItem(
+            sampleItem(
+                barcode = "SAME-DEST-EDIT-1",
+                title = "انگشتر مقصد مشترک",
+                weight = 4.25,
+                stoneWeight = 0.25,
+                location = GoldItemEntity.LOCATION_SHOWCASE,
+                notes = "یادداشت اولیه"
+            )
+        )
+        val staleFormSnapshot = db.inventoryDao().getItemById(id)!!
+        val vm = createTrackedViewModel()
+
+        // Concurrent transfer moves DB location from SHOWCASE -> SAFE
+        val transferLatch = CountDownLatch(1)
+        val transferResRef = AtomicReference<LocationTransferResult?>()
+        vm.updateInventoryItemLocation(id, GoldItemEntity.LOCATION_SAFE) { res ->
+            transferResRef.set(res)
+            transferLatch.countDown()
+        }
+        assertTrue(awaitLatchWithMainLooper(transferLatch))
+        assertTrue(transferResRef.get()!!.succeeded)
+        assertEquals(GoldItemEntity.LOCATION_SAFE, db.inventoryDao().getItemById(id)!!.location)
+
+        // Meanwhile user also changed location in stale form from SHOWCASE -> SAFE along with weight & notes
+        val updateResRef = AtomicReference<InventoryItemUpdateResult?>()
+        val updateLatch = CountDownLatch(1)
+        val toastCollected = CompletableDeferred<String>()
+        val toastJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            vm.toastEvents.take(1).collect { msg -> toastCollected.complete(msg) }
+        }
+
+        vm.updateInventoryItem(
+            item = staleFormSnapshot.copy(
+                location = GoldItemEntity.LOCATION_SAFE,
+                weight = 7.5,
+                stoneWeight = 0.5,
+                netWeight = 7.0,
+                notes = "یادداشت جدید با مقصد مشترک"
+            ),
+            initialLocation = GoldItemEntity.LOCATION_SHOWCASE
+        ) { res ->
+            updateResRef.set(res)
+            updateLatch.countDown()
+        }
+
+        assertTrue(awaitLatchWithMainLooper(updateLatch))
+        val res = updateResRef.get()!!
+        assertTrue(res.succeeded)
+        assertFalse(res.isLocationConflict)
+        assertEquals(GoldItemEntity.LOCATION_SAFE, res.resolvedLocation)
+        assertFalse(res.message.contains("تعارض"))
+
+        val toastMsg = kotlinx.coroutines.withTimeout(5_000L) { toastCollected.await() }
+        toastJob.cancel()
+        assertFalse(toastMsg.contains("تعارض"))
+
+        val persisted = db.inventoryDao().getItemById(id)!!
+        assertEquals(GoldItemEntity.LOCATION_SAFE, persisted.location)
+        assertEquals(7.5, persisted.weight, 0.001)
+        assertEquals(0.5, persisted.stoneWeight, 0.001)
+        assertEquals(7.0, persisted.netWeight, 0.001)
+        assertEquals("یادداشت جدید با مقصد مشترک", persisted.notes)
+        assertFalse(vm.isFinancialMutexLockedForTest())
+    }
+
+    private fun awaitLatchWithoutSleep(latch: CountDownLatch, timeoutMs: Long = 30_000L): Boolean {
+        val mainShadow = Shadows.shadowOf(Looper.getMainLooper())
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (latch.count > 0 && System.nanoTime() < deadlineNs) {
+            mainShadow.idle()
+            Thread.onSpinWait()
+        }
+        mainShadow.idle()
+        return latch.count == 0L
+    }
+
+    private fun computeStatsMs(samplesNs: List<Long>): Triple<Double, Double, Double> {
+        val sortedMs = samplesNs.sorted().map { it / 1_000_000.0 }
+        val minMs = sortedMs.first()
+        val maxMs = sortedMs.last()
+        val n = sortedMs.size
+        val medianMs = if (n % 2 == 1) {
+            sortedMs[n / 2]
+        } else {
+            (sortedMs[n / 2 - 1] + sortedMs[n / 2]) / 2.0
+        }
+        return Triple(minMs, medianMs, maxMs)
+    }
+
+    @Test
     fun `benchmark batch location transfer for 10, 100 and 1000 records`() = runBlocking {
         val vm = createTrackedViewModel()
-        vm.ensureDbCompatible()
+        assertTrue(vm.ensureDbCompatible())
+
+        val warmupRuns = 2
+        val measuredRuns = 10
 
         for (batchSize in listOf(10, 100, 1000)) {
+            // Prepare DB records completely outside timed iterations
             clearDatabase()
             val ids = (1..batchSize).map { idx ->
                 db.inventoryDao().insertItem(
@@ -1328,19 +1425,70 @@ class ZarNegarInventoryLocationTransferTest {
                     )
                 )
             }
-            val latch = CountDownLatch(1)
-            val resultRef = AtomicReference<LocationTransferResult?>()
-            val startNs = System.nanoTime()
-            vm.updateMultipleItemsLocation(ids, GoldItemEntity.LOCATION_SAFE) { res ->
-                resultRef.set(res)
-                latch.countDown()
+
+            val txSamplesNs = mutableListOf<Long>()
+            val callbackSamplesNs = mutableListOf<Long>()
+            val latestTxDurationNs = java.util.concurrent.atomic.AtomicLong(-1L)
+            vm.onBatchTransferTxDurationForTest = { txNs ->
+                latestTxDurationNs.set(txNs)
             }
-            assertTrue("Timeout on benchmark batchSize=$batchSize", awaitLatchWithMainLooper(latch, timeoutMs = 30_000L))
-            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
-            val res = resultRef.get()!!
-            assertTrue(res.succeeded)
-            assertEquals(batchSize, res.movedIds.size)
-            println("INV01_BENCHMARK records=$batchSize duration_ms=${"%.2f".format(elapsedMs)}")
+
+            var currentLocation = GoldItemEntity.LOCATION_SHOWCASE
+            val totalRuns = warmupRuns + measuredRuns
+            for (runIndex in 0 until totalRuns) {
+                val targetLocation = if (currentLocation == GoldItemEntity.LOCATION_SHOWCASE) {
+                    GoldItemEntity.LOCATION_SAFE
+                } else {
+                    GoldItemEntity.LOCATION_SHOWCASE
+                }
+
+                latestTxDurationNs.set(-1L)
+                val latch = CountDownLatch(1)
+                val resultRef = AtomicReference<LocationTransferResult?>()
+                val callbackEndNs = java.util.concurrent.atomic.AtomicLong(0L)
+
+                val startNs = System.nanoTime()
+                vm.updateMultipleItemsLocation(ids, targetLocation) { res ->
+                    val endNs = System.nanoTime()
+                    callbackEndNs.set(endNs)
+                    resultRef.set(res)
+                    latch.countDown()
+                }
+                assertTrue(
+                    "Timeout on benchmark batchSize=$batchSize run=$runIndex",
+                    awaitLatchWithoutSleep(latch, timeoutMs = 30_000L)
+                )
+
+                val res = resultRef.get()!!
+                assertTrue(res.succeeded)
+                assertEquals(batchSize, res.movedIds.size)
+                assertTrue("Benchmark iteration must not be No-op", res.alreadyAtTargetIds.isEmpty())
+
+                val txNs = latestTxDurationNs.get()
+                assertTrue("DB transaction duration must be captured", txNs > 0L)
+                val cbNs = callbackEndNs.get() - startNs
+                assertTrue("Callback end-to-end duration must be positive", cbNs > 0L)
+
+                if (runIndex >= warmupRuns) {
+                    txSamplesNs.add(txNs)
+                    callbackSamplesNs.add(cbNs)
+                }
+                currentLocation = targetLocation
+            }
+            vm.onBatchTransferTxDurationForTest = null
+
+            assertEquals(measuredRuns, txSamplesNs.size)
+            assertEquals(measuredRuns, callbackSamplesNs.size)
+
+            val (txMin, txMed, txMax) = computeStatsMs(txSamplesNs)
+            val (cbMin, cbMed, cbMax) = computeStatsMs(callbackSamplesNs)
+            println(
+                String.format(
+                    java.util.Locale.US,
+                    "INV01_BENCHMARK records=%d warmup=%d runs=%d tx_min_ms=%.3f tx_median_ms=%.3f tx_max_ms=%.3f cb_min_ms=%.3f cb_median_ms=%.3f cb_max_ms=%.3f",
+                    batchSize, warmupRuns, measuredRuns, txMin, txMed, txMax, cbMin, cbMed, cbMax
+                )
+            )
         }
     }
 }
