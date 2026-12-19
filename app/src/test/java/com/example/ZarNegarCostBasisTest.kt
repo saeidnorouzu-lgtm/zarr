@@ -1,11 +1,17 @@
 package com.example
 
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
 import com.example.data.backup.BackupJsonStreamReader
 import com.example.data.backup.BackupJsonStreamWriter
 import com.example.data.backup.BackupRecordValidator
+import com.example.data.db.AppDatabase
 import com.example.data.db.GoldItemEntity
 import com.example.data.db.InventoryPartEventEntity
+import com.example.data.db.SalesInvoiceEntity
 import com.example.data.util.InventoryCostBasisUtil
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -501,30 +507,454 @@ class ZarNegarCostBasisTest {
         assertEquals(0L, alloc.allocatedCost)
     }
 
+    private fun createInMemoryDb(): AppDatabase {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        return Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+    }
+
+    private fun testInvoice(
+        number: String,
+        replaces: String = "",
+        replacedBy: String = ""
+    ) = SalesInvoiceEntity(
+        invoiceNumber = number,
+        dateShamsi = "1405/09/28",
+        customerName = "مشتری تست",
+        customerPhone = "09120000000",
+        itemTitle = "کالای تست",
+        goldType = "GOLD_18K",
+        grossWeight = 10.0,
+        netGoldWeight = 10.0,
+        pricePerGram = 10_000_000L,
+        finalPrice = 100_000_000L,
+        replacesInvoiceNumber = replaces,
+        replacedByInvoiceNumber = replacedBy
+    )
+
     @Test
-    fun `sequential partial returns preserve proportional cost from recorded sale event`() {
-        val r1 = InventoryCostBasisUtil.allocateCostForReturn(
-            sourceItem = null,
-            returnedQuantity = 4,
-            returnedNetWeight = 4.0,
-            saleEventAllocatedCost = 100_000_000L,
-            saleEventStatus = GoldItemEntity.COST_BASIS_COMPLETE,
-            saleEventQuantity = 10,
-            saleEventWeight = 10.0
-        )
-        val r2 = InventoryCostBasisUtil.allocateCostForReturn(
-            sourceItem = null,
-            returnedQuantity = 6,
-            returnedNetWeight = 6.0,
-            saleEventAllocatedCost = 100_000_000L,
-            saleEventStatus = GoldItemEntity.COST_BASIS_COMPLETE,
-            saleEventQuantity = 10,
-            saleEventWeight = 10.0
-        )
-        assertEquals(40_000_000L, r1.allocatedCost)
-        assertEquals(60_000_000L, r2.allocatedCost)
-        assertEquals(100_000_000L, r1.allocatedCost + r2.allocatedCost)
-        assertEquals(GoldItemEntity.COST_BASIS_COMPLETE, r1.status)
-        assertEquals(GoldItemEntity.COST_BASIS_COMPLETE, r2.status)
+    fun `sequential partial returns across 3-hop replacement invoice chain preserve exact root cost with zero rounding drift`() = runBlocking {
+        val db = createInMemoryDb()
+        try {
+            val invDao = db.inventoryDao()
+            val salesDao = db.salesInvoiceDao()
+            val eventDao = db.inventoryPartEventDao()
+
+            // پس از فروش، بهای اولیه پارت مبدأ عمداً به مقدار متفاوتی تغییر داده می‌شود تا اثبات شود
+            // هیچ‌یک از مرجوعی‌ها به sourceItem.initialCostBasis بازگشت (fallback) نمی‌کنند.
+            val sourceId = invDao.insertItem(
+                GoldItemEntity(
+                    barcode = "PAR-CHAIN-10",
+                    title = "سکه پارسیان ۱۰ عددی",
+                    goldType = "PARSIAN",
+                    weight = 10.0,
+                    carat = 750,
+                    netWeight = 10.0,
+                    quantity = 0,
+                    initialQuantity = 10,
+                    initialNetWeight = 10.0,
+                    purchasePricePerGram = 10_000_000L,
+                    initialCostBasis = 999_999_999L,
+                    remainingCostBasis = 0L,
+                    costBasisStatus = GoldItemEntity.COST_BASIS_COMPLETE,
+                    status = GoldItemEntity.STATUS_SOLD
+                )
+            )
+            val sourceItem = invDao.getItemById(sourceId)!!
+
+            salesDao.insertInvoice(testInvoice("INV-100", replacedBy = "INV-200"))
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = sourceId,
+                    familyId = sourceId,
+                    barcode = "PAR-CHAIN-10",
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_SOLD,
+                    timestamp = 1_760_000_001_000L,
+                    quantityBefore = 10,
+                    quantityAfter = 0,
+                    weightBefore = 10.0,
+                    weightAfter = 0.0,
+                    invoiceNumber = "INV-100",
+                    costBasisAllocated = 100_000_001L,
+                    costBasisStatus = GoldItemEntity.COST_BASIS_COMPLETE
+                )
+            )
+
+            suspend fun allocateFromDb(invoiceNumber: String, qty: Int, weight: Double) =
+                InventoryCostBasisUtil.allocateCostForReturnWithHistory(
+                    sourceItem = sourceItem,
+                    invoiceNumber = invoiceNumber,
+                    returnedQuantity = qty,
+                    returnedNetWeight = weight,
+                    lookupReplacesInvoiceNumber = { invNum ->
+                        salesDao.getInvoicesByNumberTrimmedIgnoreCase(invNum)
+                            .firstOrNull()?.replacesInvoiceNumber.orEmpty()
+                    },
+                    lookupSaleEvent = { itemId, invNum ->
+                        eventDao.getLatestSaleEventForItemAndInvoice(itemId, invNum)
+                    },
+                    lookupPriorReturns = { srcId, chain ->
+                        eventDao.getReturnedEventsForSourceItemAndInvoices(srcId, chain)
+                    }
+                )
+
+            // مرجوعی اول: ۳ عدد از INV-100
+            val r1 = allocateFromDb("INV-100", qty = 3, weight = 3.0)
+            assertEquals(GoldItemEntity.COST_BASIS_COMPLETE, r1.status)
+            assertEquals(30_000_000L, r1.allocatedCost)
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = 1001L,
+                    familyId = sourceId,
+                    barcode = "PAR-CHAIN-10-RET1",
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_RETURNED,
+                    timestamp = 1_760_000_002_000L,
+                    quantityBefore = 0,
+                    quantityAfter = 3,
+                    weightBefore = 0.0,
+                    weightAfter = 3.0,
+                    invoiceNumber = "INV-100",
+                    relatedBatchId = sourceId,
+                    costBasisAllocated = r1.allocatedCost,
+                    costBasisStatus = r1.status
+                )
+            )
+
+            // فاکتور جایگزین INV-200 برای ۷ عدد باقی‌مانده + رویداد EDITED بدون هزینه
+            salesDao.insertInvoice(testInvoice("INV-200", replaces = "INV-100", replacedBy = "INV-300"))
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = sourceId,
+                    familyId = sourceId,
+                    barcode = "PAR-CHAIN-10",
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_EDITED,
+                    timestamp = 1_760_000_002_500L,
+                    invoiceNumber = "INV-200",
+                    costBasisAllocated = 0L,
+                    costBasisStatus = ""
+                )
+            )
+
+            // مرجوعی دوم: ۳ عدد از INV-200 (۳ از ۷ باقی‌مانده)
+            val r2 = allocateFromDb("INV-200", qty = 3, weight = 3.0)
+            assertEquals(GoldItemEntity.COST_BASIS_COMPLETE, r2.status)
+            assertEquals(30_000_000L, r2.allocatedCost)
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = 1002L,
+                    familyId = sourceId,
+                    barcode = "PAR-CHAIN-10-RET2",
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_RETURNED,
+                    timestamp = 1_760_000_003_000L,
+                    quantityBefore = 0,
+                    quantityAfter = 3,
+                    weightBefore = 0.0,
+                    weightAfter = 3.0,
+                    invoiceNumber = "INV-200",
+                    relatedBatchId = sourceId,
+                    costBasisAllocated = r2.allocatedCost,
+                    costBasisStatus = r2.status
+                )
+            )
+
+            // فاکتور جایگزین INV-300 برای ۴ عدد باقی‌مانده
+            salesDao.insertInvoice(testInvoice("INV-300", replaces = "INV-200"))
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = sourceId,
+                    familyId = sourceId,
+                    barcode = "PAR-CHAIN-10",
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_EDITED,
+                    timestamp = 1_760_000_003_500L,
+                    invoiceNumber = "INV-300",
+                    costBasisAllocated = 0L,
+                    costBasisStatus = ""
+                )
+            )
+
+            // مرجوعی سوم: ۴ عدد نهایی از INV-300 باید دقیقاً باقیمانده را دریافت کند (صفر خطای گردکردن)
+            val r3 = allocateFromDb("INV-300", qty = 4, weight = 4.0)
+            assertEquals(GoldItemEntity.COST_BASIS_COMPLETE, r3.status)
+            assertEquals(40_000_001L, r3.allocatedCost)
+            assertEquals(100_000_001L, r1.allocatedCost + r2.allocatedCost + r3.allocatedCost)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `weighted single-unit partial returns across replacement chain conserve exact cost`() = runBlocking {
+        val db = createInMemoryDb()
+        try {
+            val invDao = db.inventoryDao()
+            val salesDao = db.salesInvoiceDao()
+            val eventDao = db.inventoryPartEventDao()
+
+            val sourceId = invDao.insertItem(
+                GoldItemEntity(
+                    barcode = "MELT-W-10",
+                    title = "طلای آبشده ۱۰ گرمی",
+                    goldType = "GOLD_MELTED",
+                    weight = 10.0,
+                    carat = 750,
+                    netWeight = 10.0,
+                    quantity = 0,
+                    initialQuantity = 1,
+                    initialNetWeight = 10.0,
+                    purchasePricePerGram = 10_000_000L,
+                    initialCostBasis = 888_888_888L, // sentinel to catch any accidental fallback
+                    remainingCostBasis = 0L,
+                    costBasisStatus = GoldItemEntity.COST_BASIS_COMPLETE,
+                    status = GoldItemEntity.STATUS_SOLD
+                )
+            )
+            val sourceItem = invDao.getItemById(sourceId)!!
+
+            salesDao.insertInvoice(testInvoice("INV-W1", replacedBy = "INV-W2"))
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = sourceId,
+                    familyId = sourceId,
+                    barcode = sourceItem.barcode,
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_SOLD,
+                    timestamp = 1_760_000_010_000L,
+                    quantityBefore = 1,
+                    quantityAfter = 0,
+                    weightBefore = 10.0,
+                    weightAfter = 0.0,
+                    invoiceNumber = "INV-W1",
+                    costBasisAllocated = 100_000_001L,
+                    costBasisStatus = GoldItemEntity.COST_BASIS_COMPLETE
+                )
+            )
+
+            suspend fun allocateWeight(invNo: String, weight: Double) =
+                InventoryCostBasisUtil.allocateCostForReturnWithHistory(
+                    sourceItem = sourceItem,
+                    invoiceNumber = invNo,
+                    returnedQuantity = 1,
+                    returnedNetWeight = weight,
+                    lookupReplacesInvoiceNumber = { num ->
+                        salesDao.getInvoicesByNumberTrimmedIgnoreCase(num)
+                            .firstOrNull()?.replacesInvoiceNumber.orEmpty()
+                    },
+                    lookupSaleEvent = { itemId, num ->
+                        eventDao.getLatestSaleEventForItemAndInvoice(itemId, num)
+                    },
+                    lookupPriorReturns = { srcId, chain ->
+                        eventDao.getReturnedEventsForSourceItemAndInvoices(srcId, chain)
+                    }
+                )
+
+            val r1 = allocateWeight("INV-W1", 3.3)
+            assertEquals(33_000_000L, r1.allocatedCost)
+            assertTrue(r1.allocatedCost < 100_000_001L)
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = 2001L,
+                    familyId = sourceId,
+                    barcode = "MELT-W-10-RET1",
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_RETURNED,
+                    timestamp = 1_760_000_011_000L,
+                    quantityBefore = 0,
+                    quantityAfter = 1,
+                    weightBefore = 0.0,
+                    weightAfter = 3.3,
+                    invoiceNumber = "INV-W1",
+                    relatedBatchId = sourceId,
+                    costBasisAllocated = r1.allocatedCost,
+                    costBasisStatus = r1.status
+                )
+            )
+
+            salesDao.insertInvoice(testInvoice("INV-W2", replaces = "INV-W1", replacedBy = "INV-W3"))
+            val r2 = allocateWeight("INV-W2", 3.3)
+            assertEquals(33_000_000L, r2.allocatedCost)
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = 2002L,
+                    familyId = sourceId,
+                    barcode = "MELT-W-10-RET2",
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_RETURNED,
+                    timestamp = 1_760_000_012_000L,
+                    quantityBefore = 0,
+                    quantityAfter = 1,
+                    weightBefore = 0.0,
+                    weightAfter = 3.3,
+                    invoiceNumber = "INV-W2",
+                    relatedBatchId = sourceId,
+                    costBasisAllocated = r2.allocatedCost,
+                    costBasisStatus = r2.status
+                )
+            )
+
+            salesDao.insertInvoice(testInvoice("INV-W3", replaces = "INV-W2"))
+            val r3 = allocateWeight("INV-W3", 3.4)
+            assertEquals(34_000_001L, r3.allocatedCost)
+            assertEquals(100_000_001L, r1.allocatedCost + r2.allocatedCost + r3.allocatedCost)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `replacement chain cycle terminates cleanly and UNKNOWN propagates without fallback`() = runBlocking {
+        val db = createInMemoryDb()
+        try {
+            val invDao = db.inventoryDao()
+            val salesDao = db.salesInvoiceDao()
+            val eventDao = db.inventoryPartEventDao()
+
+            // ۱) محافظت در برابر چرخه در زنجیره فاکتورهای جایگزین
+            salesDao.insertInvoice(testInvoice("INV-A", replaces = "INV-B"))
+            salesDao.insertInvoice(testInvoice("INV-B", replaces = "INV-A"))
+            val cyclicChain = InventoryCostBasisUtil.resolveInvoiceReplacementChain(
+                startInvoiceNumber = "INV-A",
+                lookupReplacesInvoiceNumber = { num ->
+                    salesDao.getInvoicesByNumberTrimmedIgnoreCase(num)
+                        .firstOrNull()?.replacesInvoiceNumber.orEmpty()
+                }
+            )
+            assertEquals(listOf("INV-A", "INV-B"), cyclicChain)
+
+            val sourceId = invDao.insertItem(
+                GoldItemEntity(
+                    barcode = "UNK-CHAIN",
+                    title = "دستبند",
+                    goldType = "GOLD_18K",
+                    weight = 5.0,
+                    netWeight = 5.0,
+                    quantity = 0,
+                    initialQuantity = 2,
+                    initialNetWeight = 5.0,
+                    purchasePricePerGram = 10_000_000L,
+                    initialCostBasis = 50_000_000L,
+                    remainingCostBasis = 0L,
+                    costBasisStatus = GoldItemEntity.COST_BASIS_COMPLETE,
+                    status = GoldItemEntity.STATUS_SOLD
+                )
+            )
+            val sourceItem = invDao.getItemById(sourceId)!!
+
+            // ۲) رویداد فروش ریشه با وضعیت UNKNOWN نباید به initialCostBasis بازگردد
+            salesDao.insertInvoice(testInvoice("INV-U1", replacedBy = "INV-U2"))
+            salesDao.insertInvoice(testInvoice("INV-U2", replaces = "INV-U1"))
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = sourceId,
+                    familyId = sourceId,
+                    barcode = sourceItem.barcode,
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_SOLD,
+                    timestamp = 1_760_000_020_000L,
+                    quantityBefore = 2,
+                    quantityAfter = 0,
+                    weightBefore = 5.0,
+                    weightAfter = 0.0,
+                    invoiceNumber = "INV-U1",
+                    costBasisAllocated = 0L,
+                    costBasisStatus = GoldItemEntity.COST_BASIS_UNKNOWN
+                )
+            )
+            val unknownRootAlloc = InventoryCostBasisUtil.allocateCostForReturnWithHistory(
+                sourceItem = sourceItem,
+                invoiceNumber = "INV-U2",
+                returnedQuantity = 1,
+                returnedNetWeight = 2.5,
+                lookupReplacesInvoiceNumber = { num ->
+                    salesDao.getInvoicesByNumberTrimmedIgnoreCase(num)
+                        .firstOrNull()?.replacesInvoiceNumber.orEmpty()
+                },
+                lookupSaleEvent = { itemId, num ->
+                    eventDao.getLatestSaleEventForItemAndInvoice(itemId, num)
+                },
+                lookupPriorReturns = { srcId, chain ->
+                    eventDao.getReturnedEventsForSourceItemAndInvoices(srcId, chain)
+                }
+            )
+            assertFalse(unknownRootAlloc.isKnown)
+            assertEquals(GoldItemEntity.COST_BASIS_UNKNOWN, unknownRootAlloc.status)
+            assertEquals(0L, unknownRootAlloc.allocatedCost)
+
+            // ۳) اگر حتی یک مرجوعی قبلی در زنجیره UNKNOWN باشد، مرجوعی بعدی باید امن به UNKNOWN تبدیل شود
+            salesDao.insertInvoice(testInvoice("INV-P1", replacedBy = "INV-P2"))
+            salesDao.insertInvoice(testInvoice("INV-P2", replaces = "INV-P1"))
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = sourceId,
+                    familyId = sourceId,
+                    barcode = sourceItem.barcode,
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_SOLD,
+                    timestamp = 1_760_000_030_000L,
+                    quantityBefore = 2,
+                    quantityAfter = 0,
+                    weightBefore = 5.0,
+                    weightAfter = 0.0,
+                    invoiceNumber = "INV-P1",
+                    costBasisAllocated = 50_000_000L,
+                    costBasisStatus = GoldItemEntity.COST_BASIS_COMPLETE
+                )
+            )
+            eventDao.insertEvent(
+                InventoryPartEventEntity(
+                    itemId = 3001L,
+                    familyId = sourceId,
+                    barcode = "UNK-CHAIN-RET1",
+                    itemTitle = sourceItem.title,
+                    goldType = sourceItem.goldType,
+                    eventType = InventoryPartEventEntity.EVENT_RETURNED,
+                    timestamp = 1_760_000_031_000L,
+                    quantityBefore = 0,
+                    quantityAfter = 1,
+                    weightBefore = 0.0,
+                    weightAfter = 2.5,
+                    invoiceNumber = "INV-P1",
+                    relatedBatchId = sourceId,
+                    costBasisAllocated = 0L,
+                    costBasisStatus = GoldItemEntity.COST_BASIS_UNKNOWN
+                )
+            )
+            val poisonedChainAlloc = InventoryCostBasisUtil.allocateCostForReturnWithHistory(
+                sourceItem = sourceItem,
+                invoiceNumber = "INV-P2",
+                returnedQuantity = 1,
+                returnedNetWeight = 2.5,
+                lookupReplacesInvoiceNumber = { num ->
+                    salesDao.getInvoicesByNumberTrimmedIgnoreCase(num)
+                        .firstOrNull()?.replacesInvoiceNumber.orEmpty()
+                },
+                lookupSaleEvent = { itemId, num ->
+                    eventDao.getLatestSaleEventForItemAndInvoice(itemId, num)
+                },
+                lookupPriorReturns = { srcId, chain ->
+                    eventDao.getReturnedEventsForSourceItemAndInvoices(srcId, chain)
+                }
+            )
+            assertFalse(poisonedChainAlloc.isKnown)
+            assertEquals(GoldItemEntity.COST_BASIS_UNKNOWN, poisonedChainAlloc.status)
+            assertEquals(0L, poisonedChainAlloc.allocatedCost)
+        } finally {
+            db.close()
+        }
     }
 }

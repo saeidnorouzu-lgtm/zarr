@@ -8561,20 +8561,31 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 }
 
                                 val retNetWeight = item.netWeight * chunkRatio
-                                val saleEventForReturn = if (existing != null && liveInvoice.invoiceNumber.isNotBlank()) {
-                                    inventoryPartEventDao.getLatestSaleEventForItemAndInvoice(
-                                        itemId = existing.id,
-                                        invoiceNumber = liveInvoice.invoiceNumber
-                                    )
-                                } else null
-                                val retCostAlloc = com.example.data.util.InventoryCostBasisUtil.allocateCostForReturn(
+                                val retCostAlloc = com.example.data.util.InventoryCostBasisUtil.allocateCostForReturnWithHistory(
                                     sourceItem = existing,
+                                    invoiceNumber = liveInvoice.invoiceNumber,
                                     returnedQuantity = chunkCount,
                                     returnedNetWeight = retNetWeight,
-                                    saleEventAllocatedCost = saleEventForReturn?.costBasisAllocated,
-                                    saleEventStatus = saleEventForReturn?.costBasisStatus.orEmpty(),
-                                    saleEventQuantity = saleEventForReturn?.let { (it.quantityBefore - it.quantityAfter).coerceAtLeast(0) } ?: 0,
-                                    saleEventWeight = saleEventForReturn?.let { (it.weightBefore - it.weightAfter).coerceAtLeast(0.0) } ?: 0.0
+                                    lookupReplacesInvoiceNumber = { invNum ->
+                                        if (invNum.equals(liveInvoice.invoiceNumber, ignoreCase = true)) {
+                                            liveInvoice.replacesInvoiceNumber
+                                        } else {
+                                            salesInvoiceDao.getInvoicesByNumberTrimmedIgnoreCase(invNum)
+                                                .firstOrNull()?.replacesInvoiceNumber.orEmpty()
+                                        }
+                                    },
+                                    lookupSaleEvent = { itemId, invNum ->
+                                        inventoryPartEventDao.getLatestSaleEventForItemAndInvoice(
+                                            itemId = itemId,
+                                            invoiceNumber = invNum
+                                        )
+                                    },
+                                    lookupPriorReturns = { sourceItemId, chain ->
+                                        inventoryPartEventDao.getReturnedEventsForSourceItemAndInvoices(
+                                            sourceItemId = sourceItemId,
+                                            invoiceNumbers = chain
+                                        )
+                                    }
                                 )
                                 val retIsBankCoin = com.example.data.util.InventoryCostBasisUtil.isStandardBankCoin(retCategory, retTitle, returnBarcode)
 

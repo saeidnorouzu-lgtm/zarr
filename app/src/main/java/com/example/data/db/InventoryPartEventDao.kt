@@ -126,6 +126,19 @@ interface InventoryPartEventDao {
         invoiceNumber: String
     ): InventoryPartEventEntity?
 
+    @Query(
+        """
+        SELECT * FROM inventory_part_events
+        WHERE relatedBatchId = :sourceItemId
+          AND eventType = 'RETURNED'
+          AND invoiceNumber IN (:invoiceNumbers)
+        """
+    )
+    suspend fun getReturnedEventsForSourceItemAndInvoices(
+        sourceItemId: Long,
+        invoiceNumbers: List<String>
+    ): List<InventoryPartEventEntity>
+
     /**
      * کوئری صفحه‌بندی‌شده برای بخش «تاریخچه کل تغییرات انبار» (پوشش همه پارت‌ها، همه خانواده‌ها و پارت‌های حذف‌شده).
      * پشتیبانی از صفحه‌بندی کلیدی (Keyset Cursor) جهت جلوگیری از تکرار ردیف هنگام درج هم‌زمان + جستجوی دوزبانه ارقام فارسی/انگلیسی.

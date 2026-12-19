@@ -359,20 +359,29 @@ object InventoryCostBasisUtil {
         val isEventKnown = saleEventStatus == GoldItemEntity.COST_BASIS_COMPLETE ||
             saleEventStatus == GoldItemEntity.COST_BASIS_PARTIAL
         if (isEventKnown && saleEventAllocatedCost != null && saleEventAllocatedCost >= 0L) {
-            val isFullOfEvent = (saleEventQuantity > 0 && returnedQuantity >= saleEventQuantity) ||
-                (saleEventWeight > 0.0 && returnedNetWeight >= saleEventWeight - 0.0001) ||
-                (saleEventQuantity <= 0 && saleEventWeight <= 0.0)
+            val qtyExhausted = saleEventQuantity > 0 && returnedQuantity >= saleEventQuantity
+            val weightExhausted = saleEventWeight > 0.0 && returnedNetWeight >= saleEventWeight - 0.0001
+            val isFullOfEvent = when {
+                saleEventQuantity > 1 -> qtyExhausted
+                saleEventWeight > 0.0 && returnedNetWeight > 0.0 -> weightExhausted
+                saleEventQuantity > 0 -> qtyExhausted
+                else -> true
+            }
             if (isFullOfEvent) {
                 return ReturnCostAllocation(saleEventAllocatedCost, saleEventStatus, true)
             }
             val ratioBd = when {
-                saleEventQuantity > 0 && returnedQuantity > 0 -> {
+                saleEventQuantity > 1 && returnedQuantity > 0 -> {
                     BigDecimal.valueOf(returnedQuantity.coerceAtMost(saleEventQuantity).toLong())
                         .divide(BigDecimal.valueOf(saleEventQuantity.toLong()), 12, RoundingMode.HALF_UP)
                 }
                 saleEventWeight > 0.0 && returnedNetWeight > 0.0 -> {
                     BigDecimal.valueOf(returnedNetWeight.coerceAtMost(saleEventWeight))
                         .divide(BigDecimal.valueOf(saleEventWeight), 12, RoundingMode.HALF_UP)
+                }
+                saleEventQuantity > 0 && returnedQuantity > 0 -> {
+                    BigDecimal.valueOf(returnedQuantity.coerceAtMost(saleEventQuantity).toLong())
+                        .divide(BigDecimal.valueOf(saleEventQuantity.toLong()), 12, RoundingMode.HALF_UP)
                 }
                 else -> BigDecimal.ZERO
             }
@@ -413,6 +422,96 @@ object InventoryCostBasisUtil {
         }
 
         return ReturnCostAllocation(0L, GoldItemEntity.COST_BASIS_UNKNOWN, false)
+    }
+
+    /**
+     * استخراج زنجیره فاکتورهای جایگزین از فاکتور فعلی تا فاکتور فروش اصلی (با محافظت در برابر چرخه).
+     */
+    suspend fun resolveInvoiceReplacementChain(
+        startInvoiceNumber: String,
+        lookupReplacesInvoiceNumber: suspend (String) -> String,
+        maxDepth: Int = 50
+    ): List<String> {
+        val result = ArrayList<String>()
+        val visited = HashSet<String>()
+        var current = startInvoiceNumber.trim()
+        var steps = 0
+        while (current.isNotEmpty() && steps < maxDepth) {
+            val key = current.lowercase()
+            if (!visited.add(key)) break
+            result.add(current)
+            val prev = lookupReplacesInvoiceNumber(current).trim()
+            if (prev.isEmpty()) break
+            current = prev
+            steps++
+        }
+        return result
+    }
+
+    /**
+     * تخصیص دقیق هزینه تاریخی فروش برای مرجوعی‌های متوالی و فاکتورهای جایگزین،
+     * با کسر مرجوعی‌های قبلی همین پارت در کل زنجیره فاکتور و حذف اختلاف گردکردن تجمعی.
+     */
+    suspend fun allocateCostForReturnWithHistory(
+        sourceItem: GoldItemEntity?,
+        invoiceNumber: String,
+        returnedQuantity: Int,
+        returnedNetWeight: Double,
+        lookupReplacesInvoiceNumber: suspend (String) -> String,
+        lookupSaleEvent: suspend (itemId: Long, invoiceNumber: String) -> com.example.data.db.InventoryPartEventEntity?,
+        lookupPriorReturns: suspend (sourceItemId: Long, invoiceNumbers: List<String>) -> List<com.example.data.db.InventoryPartEventEntity>
+    ): ReturnCostAllocation {
+        if (sourceItem != null && invoiceNumber.isNotBlank()) {
+            val chain = resolveInvoiceReplacementChain(invoiceNumber, lookupReplacesInvoiceNumber)
+            var rootSaleEvent: com.example.data.db.InventoryPartEventEntity? = null
+            for (invNum in chain) {
+                val found = lookupSaleEvent(sourceItem.id, invNum)
+                if (found != null) {
+                    rootSaleEvent = found
+                    break
+                }
+            }
+            if (rootSaleEvent != null) {
+                if (rootSaleEvent.costBasisStatus == GoldItemEntity.COST_BASIS_UNKNOWN) {
+                    return ReturnCostAllocation(0L, GoldItemEntity.COST_BASIS_UNKNOWN, false)
+                }
+                val isEventKnown = rootSaleEvent.costBasisStatus == GoldItemEntity.COST_BASIS_COMPLETE ||
+                    rootSaleEvent.costBasisStatus == GoldItemEntity.COST_BASIS_PARTIAL
+                if (isEventKnown) {
+                    val priorReturns = lookupPriorReturns(sourceItem.id, chain)
+                    val anyPriorUnknown = priorReturns.any { it.costBasisStatus == GoldItemEntity.COST_BASIS_UNKNOWN }
+                    if (anyPriorUnknown) {
+                        return ReturnCostAllocation(0L, GoldItemEntity.COST_BASIS_UNKNOWN, false)
+                    }
+                    val origQty = (rootSaleEvent.quantityBefore - rootSaleEvent.quantityAfter).coerceAtLeast(0)
+                    val origWeight = (rootSaleEvent.weightBefore - rootSaleEvent.weightAfter).coerceAtLeast(0.0)
+                    val origCost = rootSaleEvent.costBasisAllocated.coerceAtLeast(0L)
+
+                    val priorQty = priorReturns.sumOf { (it.quantityAfter - it.quantityBefore).coerceAtLeast(0) }
+                    val priorWeight = priorReturns.sumOf { (it.weightAfter - it.weightBefore).coerceAtLeast(0.0) }
+                    val priorCost = priorReturns.sumOf { it.costBasisAllocated.coerceAtLeast(0L) }
+
+                    val remainingQty = (origQty - priorQty).coerceAtLeast(0)
+                    val remainingWeight = (origWeight - priorWeight).coerceAtLeast(0.0)
+                    val remainingCost = (origCost - priorCost).coerceAtLeast(0L)
+
+                    return allocateCostForReturn(
+                        sourceItem = sourceItem,
+                        returnedQuantity = returnedQuantity,
+                        returnedNetWeight = returnedNetWeight,
+                        saleEventAllocatedCost = remainingCost,
+                        saleEventStatus = rootSaleEvent.costBasisStatus,
+                        saleEventQuantity = remainingQty,
+                        saleEventWeight = remainingWeight
+                    )
+                }
+            }
+        }
+        return allocateCostForReturn(
+            sourceItem = sourceItem,
+            returnedQuantity = returnedQuantity,
+            returnedNetWeight = returnedNetWeight
+        )
     }
 
     /**
