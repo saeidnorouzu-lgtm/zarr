@@ -386,7 +386,7 @@ fun CompleteMeltingDialog(
                                     modifier = Modifier.weight(1.05f)
                                 )
                                 GoldInputField(
-                                    label = "قیمت خرید گرمی (تومان)",
+                                    label = "قیمت خرید طلای ۱۸ عیار (تومان)",
                                     value = purchasePriceInput,
                                     onValueChange = { raw ->
                                         purchasePriceInput = PersianFormatters.normalizeToEnglishDigits(raw).filter { it in '0'..'9' }

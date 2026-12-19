@@ -565,6 +565,96 @@ object InventoryValuationUtil {
      * @param isInventoryStatsReady آیا آمار موجودی فیزیکی آماده است
      * @param nowMs زمان فعلی سیستم برای ارزیابی تازگی نرخ‌ها (تزریق‌پذیر برای تست قطعی)
      */
+    data class ItemMarketValuationResult(
+        val valueToman: Long?,
+        val rate: ResolvedMarketRate?,
+        val hasOverflow: Boolean = false
+    )
+
+    /**
+     * ارزش‌گذاری بازار یک پارت واحد با استفاده از ایندکس از پیش ساخته‌شده نرخ‌های معتبر بازار.
+     * منبع حقیقت مشترک بین ارزش‌گذاری کل انبار (INV-02) و گزارش سرمایه راکد (INV-03C).
+     */
+    fun valueSingleItem(
+        item: GoldItemEntity,
+        index: ResolvedInventoryMarketIndex,
+        caratRateCache: MutableMap<Int, BigDecimal> = HashMap(8)
+    ): ItemMarketValuationResult {
+        val unitCount = resolveFastUnitCount(item)
+        if (InventoryStockChecker.isStandardBankCoin(item)) {
+            val coinType = resolveBankCoinTypeUnchecked(item)
+            val coinRate = coinType?.let { index.bankCoinRates[it] }
+            if (coinRate != null && unitCount > 0) {
+                val itemValueBd = BigDecimal.valueOf(coinRate.priceToman)
+                    .multiply(BigDecimal.valueOf(unitCount.toLong()))
+                if (itemValueBd.compareTo(BIG_LONG_MAX) > 0) {
+                    return ItemMarketValuationResult(null, coinRate, hasOverflow = true)
+                }
+                return ItemMarketValuationResult(itemValueBd.toLong(), coinRate)
+            }
+            return ItemMarketValuationResult(null, null)
+        }
+
+        val itemNetWeight = if (item.netWeight > 0.0) {
+            item.netWeight
+        } else {
+            (item.weight - item.stoneWeight).coerceAtLeast(0.0)
+        }
+        if (!itemNetWeight.isFinite() || itemNetWeight <= 0.0) {
+            return ItemMarketValuationResult(null, null)
+        }
+
+        val effectiveCarat = if (item.carat > 0) {
+            item.carat
+        } else {
+            when {
+                item.goldType.equals("GOLD_24K", ignoreCase = true) ||
+                    item.goldType.equals("GOLD_INGOT", ignoreCase = true) ||
+                    item.goldType.contains("۲۴") ||
+                    item.goldType.contains("شمش") ||
+                    item.title.contains("۲۴") ||
+                    item.title.contains("شمش") -> 999
+                else -> 750
+            }
+        }
+        val baseRate = (if (effectiveCarat >= 990) index.rate24k else index.rate18k)
+            ?: return ItemMarketValuationResult(null, null)
+
+        val ratePerGramBd = caratRateCache.getOrPut(effectiveCarat) {
+            if (effectiveCarat >= 990) {
+                MoneyMath.bd(baseRate.priceToman)
+                    .multiply(MoneyMath.bd(effectiveCarat))
+                    .divide(
+                        MoneyMath.CARAT_999_BD,
+                        MoneyMath.DIVISION_SCALE,
+                        MoneyMath.ROUNDING_MODE
+                    )
+            } else {
+                MoneyMath.bd(baseRate.priceToman)
+                    .multiply(MoneyMath.bd(effectiveCarat))
+                    .divide(
+                        MoneyMath.CARAT_750_BD,
+                        MoneyMath.DIVISION_SCALE,
+                        MoneyMath.ROUNDING_MODE
+                    )
+            }
+        }
+
+        val weightBd = try {
+            MoneyMath.bdStrict(itemNetWeight, "وزن خالص کالا")
+        } catch (_: IllegalArgumentException) {
+            return ItemMarketValuationResult(null, null)
+        }
+
+        val itemValueBd = weightBd
+            .multiply(ratePerGramBd)
+            .setScale(0, MoneyMath.ROUNDING_MODE)
+        if (itemValueBd.compareTo(BIG_LONG_MAX) > 0) {
+            return ItemMarketValuationResult(null, baseRate, hasOverflow = true)
+        }
+        return ItemMarketValuationResult(itemValueBd.toLong(), baseRate)
+    }
+
     fun calculateValuation(
         physicallyPresentItems: List<GoldItemEntity>,
         marketItems: List<MarketItem>,
@@ -636,89 +726,35 @@ object InventoryValuationUtil {
 
         for (item in physicallyPresentItems) {
             val unitCount = resolveFastUnitCount(item)
-            if (InventoryStockChecker.isStandardBankCoin(item)) {
-                val coinType = resolveBankCoinTypeUnchecked(item)
-                val coinRate = coinType?.let { index.bankCoinRates[it] }
-                if (coinRate != null && unitCount > 0) {
-                    val itemValueBd = BigDecimal.valueOf(coinRate.priceToman)
-                        .multiply(BigDecimal.valueOf(unitCount.toLong()))
-                    totalValueBd = totalValueBd.add(itemValueBd)
-                    pricedItemCount++
-                    pricedUnitCount += unitCount
-                    recordUsedRate(coinRate)
-                } else {
-                    unpricedItemCount++
-                    unpricedUnitCount += unitCount
-                }
-            } else {
-                val itemNetWeight = if (item.netWeight > 0.0) {
-                    item.netWeight
-                } else {
-                    (item.weight - item.stoneWeight).coerceAtLeast(0.0)
-                }
-                if (!itemNetWeight.isFinite() || itemNetWeight <= 0.0) {
-                    unpricedItemCount++
-                    unpricedUnitCount += unitCount
-                    continue
-                }
-
-                val effectiveCarat = if (item.carat > 0) {
-                    item.carat
-                } else {
-                    when {
-                        item.goldType.equals("GOLD_24K", ignoreCase = true) ||
-                            item.goldType.equals("GOLD_INGOT", ignoreCase = true) ||
-                            item.goldType.contains("۲۴") ||
-                            item.goldType.contains("شمش") ||
-                            item.title.contains("۲۴") ||
-                            item.title.contains("شمش") -> 999
-                        else -> 750
-                    }
-                }
-                val baseRate = if (effectiveCarat >= 990) index.rate24k else index.rate18k
-
-                if (baseRate == null) {
-                    unpricedItemCount++
-                    unpricedUnitCount += unitCount
-                    continue
-                }
-
-                val ratePerGramBd = caratRateCache.getOrPut(effectiveCarat) {
-                    if (effectiveCarat >= 990) {
-                        MoneyMath.bd(baseRate.priceToman)
-                            .multiply(MoneyMath.bd(effectiveCarat))
-                            .divide(
-                                MoneyMath.CARAT_999_BD,
-                                MoneyMath.DIVISION_SCALE,
-                                MoneyMath.ROUNDING_MODE
-                            )
-                    } else {
-                        MoneyMath.bd(baseRate.priceToman)
-                            .multiply(MoneyMath.bd(effectiveCarat))
-                            .divide(
-                                MoneyMath.CARAT_750_BD,
-                                MoneyMath.DIVISION_SCALE,
-                                MoneyMath.ROUNDING_MODE
-                            )
-                    }
-                }
-
-                val weightBd = try {
-                    MoneyMath.bdStrict(itemNetWeight, "وزن خالص کالا")
-                } catch (_: IllegalArgumentException) {
-                    unpricedItemCount++
-                    unpricedUnitCount += unitCount
-                    continue
-                }
-
-                val itemValueBd = weightBd
-                    .multiply(ratePerGramBd)
-                    .setScale(0, MoneyMath.ROUNDING_MODE)
-
-                totalValueBd = totalValueBd.add(itemValueBd)
+            val single = valueSingleItem(item, index, caratRateCache)
+            if (single.hasOverflow) {
+                if (single.rate != null) recordUsedRate(single.rate)
+                return InventoryValuationResult(
+                    status = InventoryValuationStatus.UNAVAILABLE,
+                    totalValueToman = null,
+                    pricedItemCount = pricedItemCount,
+                    unpricedItemCount = unpricedItemCount + 1,
+                    totalItemCount = physicallyPresentItems.size,
+                    pricedUnitCount = pricedUnitCount,
+                    unpricedUnitCount = unpricedUnitCount + unitCount,
+                    totalUnitCount = pricedUnitCount + unpricedUnitCount + unitCount,
+                    usesStalePrice = usesStalePrice,
+                    oldestEffectiveTimestampMs = oldestTs,
+                    newestEffectiveTimestampMs = newestTs,
+                    usedRateTimestampsMs = usedTimestampsSet.sorted(),
+                    hasPrecisionOverflow = true
+                )
+            }
+            val itemValue = single.valueToman
+            val usedRate = single.rate
+            if (itemValue != null && usedRate != null) {
+                totalValueBd = totalValueBd.add(BigDecimal.valueOf(itemValue))
                 pricedItemCount++
                 pricedUnitCount += unitCount
-                recordUsedRate(baseRate)
+                recordUsedRate(usedRate)
+            } else {
+                unpricedItemCount++
+                unpricedUnitCount += unitCount
             }
         }
 

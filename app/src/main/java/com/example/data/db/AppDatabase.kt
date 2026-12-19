@@ -64,7 +64,7 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         const val DATABASE_NAME = "gold_calculator_db"
-        const val DATABASE_VERSION = 36
+        const val DATABASE_VERSION = 37
 
         /**
          * خط مبنای رسمی و مستقل اسکیمای دیتابیس (Production Baseline Schema Version).
@@ -1127,6 +1127,29 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * مهاجرت بدون اتلاف ۳۶ به ۳۷ (INV-03B Structured Cost Basis):
+         * افزودن ستون‌های ساختاریافته بهای تمام‌شده به جدول `inventory` و سهم بهای تمام‌شده رویداد
+         * به جدول `inventory_part_events`. هیچ مقدار جعلی صفر برای بهای نامشخص ساخته نمی‌شود
+         * (پیش‌فرض `costBasisStatus = 'UNKNOWN'`).
+         */
+        val MIGRATION_36_37 = object : Migration(36, 37) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `purchaseWagePercent` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `purchaseWageAmount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `purchaseTaxPercent` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `accessoriesAmount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `initialQuantity` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `initialNetWeight` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `initialCostBasis` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `remainingCostBasis` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `inventory` ADD COLUMN `costBasisStatus` TEXT NOT NULL DEFAULT 'UNKNOWN'")
+
+                db.execSQL("ALTER TABLE `inventory_part_events` ADD COLUMN `costBasisAllocated` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `inventory_part_events` ADD COLUMN `costBasisStatus` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11,
             MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15,
@@ -1135,7 +1158,7 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26,
             MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29, MIGRATION_29_30,
             MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34,
-            MIGRATION_34_35, MIGRATION_35_36
+            MIGRATION_34_35, MIGRATION_35_36, MIGRATION_36_37
         )
 
         fun readOnDiskDatabaseVersion(context: Context): Int? {

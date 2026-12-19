@@ -441,27 +441,29 @@ fun DualCalculationSummaryCard(
     val taxFrac = com.example.data.util.MoneyMath.bdStrict(taxPercent, "درصد مالیات")
         .divide(hundred, 10, java.math.RoundingMode.HALF_UP)
 
-    // ۱. بهای تمام شده خرید از بنکدار/تولیدکننده (افزودن اجرت ساخت خرید، متعلقات و هزینه‌های ذوب/سوخت‌شده به ارزش پایه)
-    val purchaseWageTotalBd = if (isBankCoin) {
-        purchasePriceBd.multiply(purchaseWageFrac).multiply(qtyBd)
-    } else {
-        totalWeightBd.multiply(purchasePriceBd.multiply(purchaseWageFrac))
-    }
-    val purchaseWageTotal = com.example.data.util.MoneyMath.toToman(purchaseWageTotalBd)
-    val rawBasePurchaseCostBd = if (isBankCoin) {
-        val purchaseTaxPerPiece = purchasePriceBd.multiply(purchaseWageFrac).multiply(taxFrac)
-        purchasePriceBd.multiply(qtyBd)
-            .add(purchaseTaxPerPiece.multiply(qtyBd))
-            .add(accessoriesBd.multiply(qtyBd))
-    } else {
-        val purchaseGoldTotal = totalWeightBd.multiply(purchasePriceBd)
-        val purchaseTaxTotal = purchaseWageTotalBd.multiply(taxFrac)
-        purchaseGoldTotal.add(accessoriesBd.multiply(calcQtyBd)).add(purchaseTaxTotal)
-    }
-    val abshodehExpenses = if (isAbshodeh) (meltingFee + burnedExpense) else 0L
-    val totalBatchPurchaseCost = if (rawBasePurchaseCostBd > java.math.BigDecimal.ZERO) {
-        (com.example.data.util.MoneyMath.toToman(rawBasePurchaseCostBd.add(purchaseWageTotalBd)) + abshodehExpenses).coerceAtLeast(0L)
-    } else 0L
+    // ۱. بهای تمام شده خرید از بنکدار/تولیدکننده (منبع حقیقت مشترک با InventoryCostBasisUtil)
+    val purchaseCostBreakdown = com.example.data.util.InventoryCostBasisUtil.calculateCostBasis(
+        goldType = when {
+            isBankCoin -> "COIN"
+            isParsianCoin -> "PARSIAN"
+            isAbshodeh -> "GOLD_MELTED"
+            else -> "GOLD_18K"
+        },
+        title = if (isParsianCoin) "پارسیان" else "",
+        carat = carat,
+        netWeight = netWeight,
+        quantity = qty,
+        purchasePricePerGram = purchasePricePerGram,
+        purchaseWagePercent = purchaseWagePercent,
+        purchaseTaxPercent = taxPercent,
+        accessoriesPerUnitOrBatch = accessoriesAmount,
+        meltingFee = if (isAbshodeh) meltingFee else 0L,
+        burnedExpense = if (isAbshodeh) burnedExpense else 0L,
+        isBatchTotalWeight = false,
+        accessoriesIsPerUnit = true
+    )
+    val purchaseWageTotal = purchaseCostBreakdown.purchaseWageTotal
+    val totalBatchPurchaseCost = purchaseCostBreakdown.initialCostBasis
 
     // ۲. قیمت برآوردی فروش به مشتری (ویترین)
     val totalBatchSalePriceBd = if (isBankCoin) {

@@ -302,7 +302,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         invoiceNumber: String = "",
         relatedBatchId: Long = 0L,
         affectedSerials: String = "",
-        changeSummary: String = ""
+        changeSummary: String = "",
+        costBasisAllocated: Long = 0L,
+        costBasisStatus: String = ""
     ): com.example.data.db.InventoryPartEventEntity =
         com.example.data.db.InventoryPartEventEntity(
             itemId = itemId,
@@ -327,8 +329,17 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             affectedSerials = affectedSerials.trim(),
             changeSummary = changeSummary.trim(),
             actorId = currentInventoryActorId,
-            actorName = currentInventoryActorName
+            actorName = currentInventoryActorName,
+            costBasisAllocated = costBasisAllocated.coerceAtLeast(0L),
+            costBasisStatus = costBasisStatus.trim()
         )
+
+    private fun parsePurchaseWagePercentFromNotes(notes: String): Double {
+        if (!notes.contains("اجرت خرید:")) return 0.0
+        return PersianFormatters.parseAmount(
+            notes.substringAfter("اجرت خرید:").substringBefore("%").substringBefore("|").trim()
+        ).takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+    }
 
     data class GlobalInventoryHistoryPage(
         val events: List<com.example.data.db.InventoryPartEventEntity>,
@@ -3064,7 +3075,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
         parentId: Long = 0L,
         meltingFee: Long = 0L,
         burnedExpense: Long = 0L,
-        assayNumber: String = ""
+        assayNumber: String = "",
+        purchaseWagePercent: Double = 0.0,
+        purchaseWageAmount: Long = 0L,
+        purchaseTaxPercent: Double = 0.0,
+        accessoriesAmount: Long = 0L
     ) {
         val imageProtectToken = if (imageUri.isNotBlank()) {
             "add_inv_${java.util.UUID.randomUUID()}".also { token ->
@@ -3151,7 +3166,17 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         true
                     }
 
-                    val item = com.example.data.db.GoldItemEntity(
+                    val resolvedPurchaseWagePct = if (purchaseWagePercent > 0.0 && purchaseWagePercent.isFinite()) {
+                        purchaseWagePercent
+                    } else {
+                        parsePurchaseWagePercentFromNotes(notes)
+                    }
+                    val resolvedAccessoriesAmt = if (accessoriesAmount > 0L) {
+                        accessoriesAmount
+                    } else {
+                        PersianFormatters.parseToman(accessories).coerceAtLeast(0L)
+                    }
+                    val rawItem = com.example.data.db.GoldItemEntity(
                         parentId = parentId,
                         barcode = barcode,
                         title = title.trim().ifBlank { category.ifBlank { "مصنوع طلا" } },
@@ -3176,8 +3201,13 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         assayNumber = assayNumber.trim(),
                         isActive = inheritedActive,
                         serialBarcodes = initialSerialBarcodes,
-                        soldSerialBarcodes = ""
+                        soldSerialBarcodes = "",
+                        purchaseWagePercent = resolvedPurchaseWagePct,
+                        purchaseWageAmount = purchaseWageAmount.coerceAtLeast(0L),
+                        purchaseTaxPercent = purchaseTaxPercent.coerceAtLeast(0.0),
+                        accessoriesAmount = resolvedAccessoriesAmt
                     )
+                    val item = com.example.data.util.InventoryCostBasisUtil.initializeForNewItem(rawItem)
                     db.withTransaction {
                         val insertedId = inventoryDao.insertItem(item)
                         val createdFamilyId = if (parentId > 0L) parentId else insertedId
@@ -3691,7 +3721,17 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             )
                         }
 
-                        inventoryDao.updateItem(resolvedItem)
+                        val resolvedWithCostBasis = com.example.data.util.InventoryCostBasisUtil.recomputeAfterEdit(
+                            existing = existingBeforeEdit,
+                            updated = resolvedItem.let { candidate ->
+                                val noteWage = parsePurchaseWagePercentFromNotes(candidate.notes)
+                                val effectiveWage = if (candidate.purchaseWagePercent > 0.0) candidate.purchaseWagePercent else noteWage
+                                if (effectiveWage != candidate.purchaseWagePercent) {
+                                    candidate.copy(purchaseWagePercent = effectiveWage)
+                                } else candidate
+                            }
+                        )
+                        inventoryDao.updateItem(resolvedWithCostBasis)
                         val familyId = if (resolvedItem.parentId > 0L) resolvedItem.parentId else resolvedItem.id
                         if (existingBeforeEdit != null) {
                             val diffSummary = com.example.data.util.InventoryHistoryUtil.buildEditDiffSummary(
@@ -4479,6 +4519,11 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             if (notes.isNotBlank()) append(" | $notes")
                             append(" - تاریخ: $shamsiDate")
                         }
+                        val singleMeltCostStatus = if (effectiveCostPerGram > 0L && totalCostBasis >= 0L) {
+                            com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
+                        } else {
+                            com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                        }
                         val newMeltedItem = com.example.data.db.GoldItemEntity(
                             barcode = resolvedBarcode,
                             title = "طلای آبشده",
@@ -4498,7 +4543,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             createdAt = System.currentTimeMillis(),
                             meltingFee = safeMeltingFee,
                             burnedExpense = burnedExpenseTotal,
-                            assayNumber = cleanAssay
+                            assayNumber = cleanAssay,
+                            initialQuantity = 1,
+                            initialNetWeight = netW,
+                            initialCostBasis = if (singleMeltCostStatus == com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE) totalCostBasis else 0L,
+                            remainingCostBasis = if (singleMeltCostStatus == com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE) totalCostBasis else 0L,
+                            costBasisStatus = singleMeltCostStatus
                         )
                         val newId = inventoryDao.insertItem(newMeltedItem)
 
@@ -4731,6 +4781,14 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         }
 
                         val nowTs = System.currentTimeMillis()
+                        val allBatchItemsHavePrice = liveReturnedItems.all { it.purchasePricePerGram > 0L }
+                        val batchMeltCostStatus = if (allBatchItemsHavePrice && weightedAvgRawPerGram > 0L) {
+                            com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
+                        } else if (totalRawPurchase > 0L) {
+                            com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL
+                        } else {
+                            com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                        }
                         val crucibleEntity = com.example.data.db.GoldItemEntity(
                             parentId = 0L,
                             barcode = crucibleBarcode,
@@ -4750,7 +4808,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             notes = crucibleNotes,
                             createdAt = nowTs,
                             meltingFee = cleanMeltingFee,
-                            burnedExpense = burnedExpenseTotal
+                            burnedExpense = burnedExpenseTotal,
+                            initialQuantity = 1,
+                            initialNetWeight = totalNet,
+                            initialCostBasis = if (batchMeltCostStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN) totalCostBasis else 0L,
+                            remainingCostBasis = if (batchMeltCostStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN) totalCostBasis else 0L,
+                            costBasisStatus = batchMeltCostStatus
                         )
                         val newMasterId = inventoryDao.insertItem(crucibleEntity)
 
@@ -5031,6 +5094,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             }
                         }
 
+                        val completedMeltCostKnown = preservedWeightedPurchasePrice > 0L && totalCostBasis > 0L &&
+                            crucibleItem.costBasisStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                        val completedMeltCostStatus = when {
+                            preservedWeightedPurchasePrice <= 0L -> com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                            crucibleItem.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL -> com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL
+                            else -> com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
+                        }
+                        val ingotCostShares = com.example.data.util.InventoryCostBasisUtil.allocateMeltSplitCosts(
+                            totalCostBasis = totalCostBasis,
+                            outputWeights750 = cleanIngots.map { MoneyMath.weight750Equivalent(it.weight, safeCarat).toDouble() },
+                            isKnown = completedMeltCostStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN || completedMeltCostKnown
+                        )
+
                         val firstIngot = cleanIngots.first()
                         inventoryDao.updateItem(
                             crucibleItem.copy(
@@ -5047,7 +5123,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 notes = buildIngotNotes(0, firstIngot),
                                 meltingFee = perIngotFees.first(),
                                 burnedExpense = perIngotBurned.first(),
-                                assayNumber = firstIngot.assayNumber.trim().ifBlank { cleanAssay }
+                                assayNumber = firstIngot.assayNumber.trim().ifBlank { cleanAssay },
+                                initialQuantity = 1,
+                                initialNetWeight = firstIngot.weight,
+                                initialCostBasis = ingotCostShares.firstOrNull() ?: 0L,
+                                remainingCostBasis = ingotCostShares.firstOrNull() ?: 0L,
+                                costBasisStatus = completedMeltCostStatus
                             )
                         )
 
@@ -5068,6 +5149,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     additionalReserved = generatedInBatch
                                 )
                                 generatedInBatch.add(com.example.data.util.GoldBarcodeUtil.normalizeBarcodeToken(partBarcode))
+                                val extraCostShare = ingotCostShares.getOrElse(realIdx) { 0L }
                                 val extraId = inventoryDao.insertItem(
                                     com.example.data.db.GoldItemEntity(
                                         parentId = familyId,
@@ -5090,7 +5172,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         meltingFee = perIngotFees[realIdx],
                                         burnedExpense = perIngotBurned[realIdx],
                                         assayNumber = spec.assayNumber.trim().ifBlank { cleanAssay },
-                                        isActive = crucibleItem.isActive
+                                        isActive = crucibleItem.isActive,
+                                        initialQuantity = 1,
+                                        initialNetWeight = spec.weight,
+                                        initialCostBasis = extraCostShare,
+                                        remainingCostBasis = extraCostShare,
+                                        costBasisStatus = completedMeltCostStatus
                                     )
                                 )
                                 createdExtraIngots.add(Triple(extraId, partBarcode, spec))
@@ -6998,6 +7085,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             } else ""
 
                             if (remainingQuantity <= 0 || isMeltedSale) {
+                                val fullSaleCost = com.example.data.util.InventoryCostBasisUtil.allocateCostForSale(
+                                    item = invItem,
+                                    soldQuantity = invItem.quantity,
+                                    soldNetWeight = invItem.netWeight,
+                                    isFullSale = true
+                                )
                                 val updatedRows = inventoryDao.updateItemReturningCount(
                                     invItem.copy(
                                         quantity = 0,
@@ -7008,7 +7101,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         soldInvoiceNumber = savedInvoice.invoiceNumber,
                                         soldTimestamp = nowTime,
                                         serialBarcodes = nextActiveSerialsCsv,
-                                        soldSerialBarcodes = nextSoldSerialsCsv
+                                        soldSerialBarcodes = nextSoldSerialsCsv,
+                                        remainingCostBasis = 0L
                                     )
                                 )
                                 if (updatedRows != 1) {
@@ -7037,7 +7131,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                         assayNumber = invItem.assayNumber,
                                         invoiceNumber = savedInvoice.invoiceNumber,
                                         affectedSerials = consumedSerialsCsv,
-                                        changeSummary = if (savedInvoice.customerName.isNotBlank()) "فروش کامل به ${savedInvoice.customerName}" else "فروش کامل"
+                                        changeSummary = if (savedInvoice.customerName.isNotBlank()) "فروش کامل به ${savedInvoice.customerName}" else "فروش کامل",
+                                        costBasisAllocated = fullSaleCost.allocatedCost,
+                                        costBasisStatus = fullSaleCost.status
                                     )
                                 )
                             } else {
@@ -7109,6 +7205,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     (remainingGrossWeight <= 0.001 || remainingNetWeight <= 0.001)
 
                                 if (isWeightExhaustedNonCoin) {
+                                    val exhaustedSaleCost = com.example.data.util.InventoryCostBasisUtil.allocateCostForSale(
+                                        item = invItem,
+                                        soldQuantity = invItem.quantity,
+                                        soldNetWeight = invItem.netWeight,
+                                        isFullSale = true
+                                    )
                                     val finalizedSoldSerials = if (isPackagedBatch) {
                                         com.example.data.util.GoldBarcodeUtil.serializeSerialList(soldSerials + activeSerials)
                                     } else {
@@ -7124,7 +7226,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             soldInvoiceNumber = savedInvoice.invoiceNumber,
                                             soldTimestamp = nowTime,
                                             serialBarcodes = "",
-                                            soldSerialBarcodes = finalizedSoldSerials
+                                            soldSerialBarcodes = finalizedSoldSerials,
+                                            remainingCostBasis = 0L
                                         )
                                     )
                                     if (updatedRows != 1) {
@@ -7156,10 +7259,18 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             assayNumber = invItem.assayNumber,
                                             invoiceNumber = savedInvoice.invoiceNumber,
                                             affectedSerials = allExhaustedSerials,
-                                            changeSummary = if (savedInvoice.customerName.isNotBlank()) "اتمام وزن و فروش کامل به ${savedInvoice.customerName}" else "اتمام وزن و فروش کامل"
+                                            changeSummary = if (savedInvoice.customerName.isNotBlank()) "اتمام وزن و فروش کامل به ${savedInvoice.customerName}" else "اتمام وزن و فروش کامل",
+                                            costBasisAllocated = exhaustedSaleCost.allocatedCost,
+                                            costBasisStatus = exhaustedSaleCost.status
                                         )
                                     )
                                 } else {
+                                    val partialSaleCost = com.example.data.util.InventoryCostBasisUtil.allocateCostForSale(
+                                        item = invItem,
+                                        soldQuantity = chunkCount,
+                                        soldNetWeight = deductNet,
+                                        isFullSale = false
+                                    )
                                     val updatedRows = inventoryDao.updateItemReturningCount(
                                         invItem.copy(
                                             quantity = remainingQuantity,
@@ -7168,7 +7279,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             netWeight = remainingNetWeight,
                                             status = com.example.data.db.GoldItemEntity.STATUS_AVAILABLE,
                                             serialBarcodes = nextActiveSerialsCsv,
-                                            soldSerialBarcodes = nextSoldSerialsCsv
+                                            soldSerialBarcodes = nextSoldSerialsCsv,
+                                            remainingCostBasis = partialSaleCost.remainingCost
                                         )
                                     )
                                     if (updatedRows != 1) {
@@ -7206,7 +7318,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             changeSummary = buildString {
                                                 append("فروش جزئی ${PersianFormatters.toPersianDigits(chunkCount.toString())} عدد")
                                                 if (savedInvoice.customerName.isNotBlank()) append(" به ${savedInvoice.customerName}")
-                                            }
+                                            },
+                                            costBasisAllocated = partialSaleCost.allocatedCost,
+                                            costBasisStatus = partialSaleCost.status
                                         )
                                     )
                                 }
@@ -7229,6 +7343,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                                 )
                                             }
                                             val fbItem = strictFallback.item
+                                            val fbSaleCost = com.example.data.util.InventoryCostBasisUtil.allocateCostForSale(
+                                                item = fbItem,
+                                                soldQuantity = fbItem.quantity,
+                                                soldNetWeight = fbItem.netWeight,
+                                                isFullSale = true
+                                            )
                                             val fbFamilyId = if (fbItem.parentId > 0L) fbItem.parentId else fbItem.id
                                             inventoryPartEventDao.insertEvent(
                                                 buildPartEvent(
@@ -7251,7 +7371,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                                     assayNumber = fbItem.assayNumber,
                                                     invoiceNumber = savedInvoice.invoiceNumber,
                                                     affectedSerials = if (fbItem.serialBarcodes.isNotBlank() || fbItem.soldSerialBarcodes.isNotBlank()) fallbackCode else "",
-                                                    changeSummary = if (savedInvoice.customerName.isNotBlank()) "فروش به ${savedInvoice.customerName}" else "فروش کالا"
+                                                    changeSummary = if (savedInvoice.customerName.isNotBlank()) "فروش به ${savedInvoice.customerName}" else "فروش کالا",
+                                                    costBasisAllocated = fbSaleCost.allocatedCost,
+                                                    costBasisStatus = fbSaleCost.status
                                                 )
                                             )
                                         }
@@ -8411,6 +8533,24 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     existing?.isActive ?: true
                                 }
 
+                                val retNetWeight = item.netWeight * chunkRatio
+                                val saleEventForReturn = if (existing != null && liveInvoice.invoiceNumber.isNotBlank()) {
+                                    inventoryPartEventDao.getLatestSaleEventForItemAndInvoice(
+                                        itemId = existing.id,
+                                        invoiceNumber = liveInvoice.invoiceNumber
+                                    )
+                                } else null
+                                val retCostAlloc = com.example.data.util.InventoryCostBasisUtil.allocateCostForReturn(
+                                    sourceItem = existing,
+                                    returnedQuantity = chunkCount,
+                                    returnedNetWeight = retNetWeight,
+                                    saleEventAllocatedCost = saleEventForReturn?.costBasisAllocated,
+                                    saleEventStatus = saleEventForReturn?.costBasisStatus.orEmpty(),
+                                    saleEventQuantity = saleEventForReturn?.let { (it.quantityBefore - it.quantityAfter).coerceAtLeast(0) } ?: 0,
+                                    saleEventWeight = saleEventForReturn?.let { (it.weightBefore - it.weightAfter).coerceAtLeast(0.0) } ?: 0.0
+                                )
+                                val retIsBankCoin = com.example.data.util.InventoryCostBasisUtil.isStandardBankCoin(retCategory, retTitle, returnBarcode)
+
                                 val newReturnedBatch = com.example.data.db.GoldItemEntity(
                                     parentId = targetParentId,
                                     barcode = returnBarcode,
@@ -8419,7 +8559,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     weight = item.grossWeight * chunkRatio,
                                     carat = if (existing != null && existing.carat > 0) existing.carat else item.carat,
                                     stoneWeight = item.stoneDeduction * chunkRatio,
-                                    netWeight = item.netWeight * chunkRatio,
+                                    netWeight = retNetWeight,
                                     wagePercent = existing?.wagePercent ?: item.wagePercent,
                                     wageAmount = MoneyMath.prorateToman(existing?.wageAmount ?: item.wageAmount, chunkCount, totalItemCount),
                                     profitPercent = existing?.profitPercent ?: item.profitPercent,
@@ -8433,7 +8573,16 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     createdAt = System.currentTimeMillis(),
                                     isActive = inheritedActive,
                                     assayNumber = existing?.assayNumber?.trim().orEmpty(),
-                                    serialBarcodes = retSerials
+                                    serialBarcodes = retSerials,
+                                    purchaseWagePercent = existing?.purchaseWagePercent ?: 0.0,
+                                    purchaseWageAmount = existing?.purchaseWageAmount ?: 0L,
+                                    purchaseTaxPercent = existing?.purchaseTaxPercent ?: 0.0,
+                                    accessoriesAmount = existing?.accessoriesAmount ?: 0L,
+                                    initialQuantity = chunkCount,
+                                    initialNetWeight = if (retIsBankCoin) 0.0 else retNetWeight,
+                                    initialCostBasis = retCostAlloc.allocatedCost,
+                                    remainingCostBasis = retCostAlloc.allocatedCost,
+                                    costBasisStatus = retCostAlloc.status
                                 )
                                 val retInsertedId = inventoryDao.insertItem(newReturnedBatch)
                                 val retFamilyId = if (targetParentId > 0L) targetParentId else retInsertedId
@@ -8472,7 +8621,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                             }
                                             if (liveInvoice.customerName.isNotBlank()) append(" • ${liveInvoice.customerName}")
                                             if (voidReason.trim().isNotBlank()) append(" | علت: ${voidReason.trim()}")
-                                        }
+                                        },
+                                        costBasisAllocated = retCostAlloc.allocatedCost,
+                                        costBasisStatus = retCostAlloc.status
                                     )
                                 )
                             }
@@ -11150,6 +11301,28 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
             inRepairOrMeltingWeight = computed.inRepairOrMeltingWeight
         )
     }
+
+    /**
+     * بارگذاری تنبل و سبک اسنپ‌شات پایه برای گزارش کالاهای راکد و سرمایه راکد (INV-03C).
+     * فقط هنگام باز شدن گزارش فراخوانی می‌شود و با تغییر لحظه‌ای نرخ بازار تکرار نمی‌گردد.
+     */
+    suspend fun loadDormancyBaseSnapshot(): com.example.data.util.DormancyBaseSnapshot =
+        withContext(Dispatchers.IO) {
+            if (!ensureDbCompatible()) {
+                return@withContext com.example.data.util.DormancyBaseSnapshot(
+                    sellableItems = emptyList(),
+                    latestEventsByItem = emptyMap()
+                )
+            }
+            val sellableItems = inventoryDao.getAllInventoryList().filter {
+                com.example.data.util.InventoryStockChecker.isSellableAvailable(it)
+            }
+            val eventRows = inventoryPartEventDao.getLatestDormancyEventsByItem()
+            com.example.data.util.DormancyBaseSnapshot(
+                sellableItems = sellableItems,
+                latestEventsByItem = com.example.data.util.InventoryDormancyUtil.indexEventsByItem(eventRows)
+            )
+        }
 
     override fun onCleared() {
         if (isExternalBarcodeManagerCreated) {

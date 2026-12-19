@@ -121,7 +121,13 @@ data class InventoryPartEventEntity(
     val actorId: String = "",
 
     /** نام نمایشی کاربر/فروشنده انجام‌دهنده عملیات */
-    val actorName: String = ""
+    val actorName: String = "",
+
+    /** سهم بهای تمام‌شده تخصیص‌یافته به این رویداد (تومان صحیح، INV-03B) */
+    val costBasisAllocated: Long = 0L,
+
+    /** وضعیت اعتبار بهای تمام‌شده رویداد (COMPLETE | PARTIAL | UNKNOWN یا خالی برای رویدادهای غیرمالی) */
+    val costBasisStatus: String = ""
 ) {
     companion object {
         const val EVENT_CREATED = "CREATED"

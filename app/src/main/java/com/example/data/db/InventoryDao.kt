@@ -141,7 +141,7 @@ interface InventoryDao {
     @Query("UPDATE inventory SET status = 'موجود' WHERE id = :id AND status = 'در حال فروش'")
     suspend fun unlockItemById(id: Long): Int
 
-    @Query("UPDATE inventory SET status = 'فروخته شده', soldTimestamp = :timestamp, soldInvoiceNumber = :invoiceNumber WHERE id = :id")
+    @Query("UPDATE inventory SET status = 'فروخته شده', soldTimestamp = :timestamp, soldInvoiceNumber = :invoiceNumber, remainingCostBasis = 0 WHERE id = :id")
     suspend fun markItemAsSoldById(id: Long, invoiceNumber: String, timestamp: Long): Int
 
     @Deprecated("Use updateStatusById(id, status) to avoid mutating colliding legacy barcodes.")

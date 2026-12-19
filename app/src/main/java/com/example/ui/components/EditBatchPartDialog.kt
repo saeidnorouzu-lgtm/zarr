@@ -450,7 +450,11 @@ fun EditBatchPartDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             GoldInputField(
-                                label = if (isBankCoin) "قیمت خرید هر عدد سکه (تومان)" else "قیمت خرید گرمی (تومان)",
+                                label = when {
+                                    isBankCoin -> "قیمت خرید هر عدد سکه (تومان)"
+                                    isAbshodeh || rawCategory.equals("GOLD_INGOT", ignoreCase = true) -> "قیمت خرید طلای ۱۸ عیار (تومان)"
+                                    else -> "قیمت خرید گرمی (تومان)"
+                                },
                                 value = purchasePriceInput,
                                 onValueChange = { purchasePriceInput = PersianFormatters.sanitizeDecimalInput(it) },
                                 trailingIcon = Icons.Default.MonetizationOn,
@@ -996,7 +1000,10 @@ fun EditBatchPartDialog(
                                 meltingFee = if (isPureAbshodehOnly) PersianFormatters.parseToman(meltingFeeInput) else batch.meltingFee,
                                 burnedExpense = if (isPureAbshodehOnly) PersianFormatters.parseToman(burnedExpenseInput) else batch.burnedExpense,
                                 assayNumber = if (showAssayField) assayNumberInput.trim() else batch.assayNumber,
-                                serialBarcodes = updatedSerialBarcodes
+                                serialBarcodes = updatedSerialBarcodes,
+                                purchaseWagePercent = PersianFormatters.parseAmount(purchaseWageInput).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                                purchaseTaxPercent = PersianFormatters.parseAmount(taxPercentInput).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                                accessoriesAmount = PersianFormatters.parseToman(accessoriesInput).coerceAtLeast(0L)
                             )
 
                             com.example.data.preferences.InventorySuggestionPreferences.saveSuggestions(

@@ -352,7 +352,11 @@ fun RestockGoldItemDialog(
                                      horizontalArrangement = Arrangement.spacedBy(6.dp)
                                  ) {
                                      GoldInputField(
-                                         label = if (isBankCoin) "قیمت خرید هر عدد سکه (تومان)" else "قیمت خرید گرمی (تومان)",
+                                         label = when {
+                                             isBankCoin -> "قیمت خرید هر عدد سکه (تومان)"
+                                             isAbshodeh || sourceItem.goldType.equals("GOLD_INGOT", ignoreCase = true) -> "قیمت خرید طلای ۱۸ عیار (تومان)"
+                                             else -> "قیمت خرید گرمی (تومان)"
+                                         },
                                          value = purchasePriceInput,
                                          onValueChange = { purchasePriceInput = PersianFormatters.sanitizeDecimalInput(it) },
                                          trailingIcon = Icons.Default.MonetizationOn,

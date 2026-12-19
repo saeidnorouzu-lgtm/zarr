@@ -29,6 +29,15 @@ data class InventoryEventMergeRef(
     val changeSummary: String
 )
 
+/**
+ * خروجی فشرده تجمیع‌شده آخرین رویدادهای مؤثر بر رکود هر پارت (بدون کوئری N+1).
+ */
+data class ItemDormancyEventAgg(
+    val itemId: Long,
+    val eventType: String,
+    val lastTimestamp: Long
+)
+
 @Dao
 interface InventoryPartEventDao {
 
@@ -101,6 +110,21 @@ interface InventoryPartEventDao {
 
     @Query("SELECT * FROM inventory_part_events WHERE familyId = :familyId ORDER BY timestamp DESC, id DESC")
     suspend fun getEventsForFamilySync(familyId: Long): List<InventoryPartEventEntity>
+
+    @Query(
+        """
+        SELECT * FROM inventory_part_events
+        WHERE itemId = :itemId
+          AND invoiceNumber = :invoiceNumber
+          AND eventType IN ('SOLD', 'PARTIAL_SOLD')
+        ORDER BY timestamp DESC, id DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLatestSaleEventForItemAndInvoice(
+        itemId: Long,
+        invoiceNumber: String
+    ): InventoryPartEventEntity?
 
     /**
      * کوئری صفحه‌بندی‌شده برای بخش «تاریخچه کل تغییرات انبار» (پوشش همه پارت‌ها، همه خانواده‌ها و پارت‌های حذف‌شده).
@@ -225,6 +249,16 @@ interface InventoryPartEventDao {
         """
     )
     suspend fun getEventMergeRefs(): List<InventoryEventMergeRef>
+
+    @Query(
+        """
+        SELECT itemId, eventType, MAX(timestamp) AS lastTimestamp
+        FROM inventory_part_events
+        WHERE eventType IN ('SOLD', 'PARTIAL_SOLD', 'RETURNED')
+        GROUP BY itemId, eventType
+        """
+    )
+    suspend fun getLatestDormancyEventsByItem(): List<ItemDormancyEventAgg>
 
     @Query("DELETE FROM inventory_part_events")
     suspend fun deleteAllEvents()

@@ -167,6 +167,16 @@ internal object BackupRecordValidator {
         requireNonNeg(item.purchasePricePerGram, "نرخ خرید قلم انبار شماره $index1Based")
         requireNonNeg(item.meltingFee, "هزینه ذوب قلم انبار شماره $index1Based")
         requireNonNeg(item.burnedExpense, "هزینه سوخته قلم انبار شماره $index1Based")
+        requireFiniteNonNeg(item.purchaseWagePercent, "درصد اجرت خرید قلم انبار شماره $index1Based")
+        requireNonNeg(item.purchaseWageAmount, "اجرت خرید ثابت قلم انبار شماره $index1Based")
+        requireFiniteNonNeg(item.purchaseTaxPercent, "درصد مالیات خرید قلم انبار شماره $index1Based")
+        requireNonNeg(item.accessoriesAmount, "متعلقات قلم انبار شماره $index1Based")
+        if (item.initialQuantity < 0) {
+            throw IllegalArgumentException("تعداد اولیه منفی در قلم انبار شماره $index1Based")
+        }
+        requireFiniteNonNeg(item.initialNetWeight, "وزن خالص اولیه قلم انبار شماره $index1Based")
+        requireNonNeg(item.initialCostBasis, "بهای تمام‌شده اولیه قلم انبار شماره $index1Based")
+        requireNonNeg(item.remainingCostBasis, "بهای تمام‌شده باقی‌مانده قلم انبار شماره $index1Based")
 
         if (item.imageUri.isNotBlank()) {
             val canonical = ProductImageStorage.normalizeToCanonicalRef(item.imageUri)
@@ -466,6 +476,7 @@ internal object BackupRecordValidator {
         if (ev.carat < 0 || ev.carat > 1000) {
             throw IllegalArgumentException("عیار نامعتبر (${ev.carat}) در رکورد تاریخچه انبار شماره $index1Based")
         }
+        requireNonNeg(ev.costBasisAllocated, "بهای تمام‌شده تخصیصی در رکورد تاریخچه انبار شماره $index1Based")
     }
 
     private fun collectAndCheckGoldItemImageRefs(

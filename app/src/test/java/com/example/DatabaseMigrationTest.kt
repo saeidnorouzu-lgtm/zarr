@@ -1340,5 +1340,102 @@ class DatabaseMigrationTest {
             roomDb.close()
         }
     }
+
+    @Test
+    fun `migrating from version 36 to 37 adds cost basis columns with UNKNOWN default and preserves all existing data`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_v36_to_v37_test.db"
+        createdDbNames.add(dbName)
+        context.deleteDatabase(dbName)
+
+        val v36SchemaFile = listOf(
+            java.io.File("schemas/com.example.data.db.AppDatabase/36.json"),
+            java.io.File("app/schemas/com.example.data.db.AppDatabase/36.json")
+        ).firstOrNull { it.exists() && it.isFile }
+        assertNotNull("Expected exported Room schema JSON for version 36", v36SchemaFile)
+        val v36DbObj = org.json.JSONObject(v36SchemaFile!!.readText()).getJSONObject("database")
+        val entitiesArray = v36DbObj.getJSONArray("entities")
+
+        val v36Helper = object : SQLiteOpenHelper(context, dbName, null, 36) {
+            override fun onCreate(db: SQLiteDatabase) {
+                for (i in 0 until entitiesArray.length()) {
+                    val entityObj = entitiesArray.getJSONObject(i)
+                    val tableName = entityObj.getString("tableName")
+                    val createSql = entityObj.getString("createSql").replace("\${TABLE_NAME}", tableName)
+                    db.execSQL(createSql)
+                    val indices = entityObj.optJSONArray("indices")
+                    if (indices != null) {
+                        for (j in 0 until indices.length()) {
+                            val idxSql = indices.getJSONObject(j)
+                                .getString("createSql")
+                                .replace("\${TABLE_NAME}", tableName)
+                            db.execSQL(idxSql)
+                        }
+                    }
+                }
+                db.execSQL(
+                    """
+                    INSERT INTO `inventory`
+                    (`barcode`, `title`, `goldType`, `weight`, `carat`, `stoneWeight`, `netWeight`, `wagePercent`,
+                     `wageAmount`, `purchasePricePerGram`, `status`, `createdAt`, `soldTimestamp`, `soldInvoiceNumber`,
+                     `notes`, `imageUri`, `profitPercent`, `quantity`, `accessories`, `location`, `parentId`,
+                     `meltingFee`, `burnedExpense`, `isActive`, `assayNumber`, `serialBarcodes`, `soldSerialBarcodes`)
+                    VALUES ('BR-V36-01', 'گردنبند ۱۸ عیار', 'GOLD_18K', 10.0, 750, 1.0, 9.0, 12.0, 0, 15000000,
+                            'موجود', 1750000000000, 0, '', 'یادداشت قبلی', 'img_ref_1', 7.0, 1, '500000', 'ویترین', 0,
+                            0, 0, 1, '', '', '')
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `inventory_part_events`
+                    (`itemId`, `familyId`, `barcode`, `itemTitle`, `goldType`, `eventType`, `timestamp`,
+                     `fromLocation`, `toLocation`, `fromStatus`, `toStatus`, `quantityBefore`, `quantityAfter`,
+                     `weightBefore`, `weightAfter`, `carat`, `assayNumber`, `invoiceNumber`, `relatedBatchId`,
+                     `affectedSerials`, `changeSummary`, `actorId`, `actorName`)
+                    VALUES (1, 1, 'BR-V36-01', 'گردنبند ۱۸ عیار', 'GOLD_18K', 'CREATED', 1750000000000,
+                            '', 'ویترین', '', 'موجود', 0, 1, 0.0, 9.0, 750, '', '', 0, '', 'ثبت اولیه', '', '')
+                    """.trimIndent()
+                )
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v36Helper.writableDatabase.close()
+        v36Helper.close()
+
+        val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+            .addMigrations(*AppDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val items = roomDb.inventoryDao().getAllInventoryList()
+            assertEquals(1, items.size)
+            val item = items.first()
+            assertEquals("BR-V36-01", item.barcode)
+            assertEquals("گردنبند ۱۸ عیار", item.title)
+            assertEquals(9.0, item.netWeight, 0.0001)
+            assertEquals(15_000_000L, item.purchasePricePerGram)
+            assertEquals("img_ref_1", item.imageUri)
+            // Must NOT fabricate 0 as complete cost basis for pre-37 rows
+            assertEquals(com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN, item.costBasisStatus)
+            assertEquals(0L, item.initialCostBasis)
+            assertEquals(0L, item.remainingCostBasis)
+            org.junit.Assert.assertNull(com.example.data.util.InventoryCostBasisUtil.resolveRemainingCostBasis(item))
+            assertEquals(0.0, item.purchaseWagePercent, 0.0001)
+            assertEquals(0.0, item.purchaseTaxPercent, 0.0001)
+            assertEquals(0L, item.accessoriesAmount)
+            assertEquals(0, item.initialQuantity)
+            assertEquals(0.0, item.initialNetWeight, 0.0001)
+
+            val events = roomDb.inventoryPartEventDao().getAllEventsList()
+            assertEquals(1, events.size)
+            assertEquals(0L, events.first().costBasisAllocated)
+            assertEquals("", events.first().costBasisStatus)
+            assertEquals("CREATED", events.first().eventType)
+        } finally {
+            roomDb.close()
+        }
+    }
 }
 

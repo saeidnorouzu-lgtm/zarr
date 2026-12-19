@@ -48,7 +48,16 @@ data class GoldItemEntity(
     val assayNumber: String = "", // شماره انگ / آزمایشگاه
     val isActive: Boolean = true, // وضعیت فعال/غیرفعال بودن مدل و پارت در انبار و فروش
     val serialBarcodes: String = "", // لیست بارکدهای سریالی فعال پارت (با کاما جدا شده، مخصوص سکه پارسیان، شمش و سکه بانکی)
-    val soldSerialBarcodes: String = "" // لیست بارکدهای سریالی فروخته‌شده از این پارت
+    val soldSerialBarcodes: String = "", // لیست بارکدهای سریالی فروخته‌شده از این پارت
+    val purchaseWagePercent: Double = 0.0, // درصد اجرت خرید (INV-03B)
+    val purchaseWageAmount: Long = 0L, // اجرت خرید ثابت (تومان صحیح)
+    val purchaseTaxPercent: Double = 0.0, // درصد مالیات خرید (INV-03B)
+    val accessoriesAmount: Long = 0L, // مبلغ ساختاریافته متعلقات خرید (تومان صحیح)
+    val initialQuantity: Int = 0, // تعداد اولیه هنگام ثبت پارت (۰ یعنی نامشخص/قدیمی)
+    val initialNetWeight: Double = 0.0, // وزن خالص اولیه هنگام ثبت پارت (گرم)
+    val initialCostBasis: Long = 0L, // بهای تمام‌شده اولیه کل پارت (تومان صحیح)
+    val remainingCostBasis: Long = 0L, // بهای تمام‌شده باقی‌مانده پارت (تومان صحیح)
+    val costBasisStatus: String = COST_BASIS_UNKNOWN // COMPLETE | PARTIAL | UNKNOWN
 ) {
     companion object {
         const val STATUS_AVAILABLE = "موجود"
@@ -58,6 +67,10 @@ data class GoldItemEntity(
         const val STATUS_IN_REPAIR = "در دست تعمیر"
         const val STATUS_IN_MELTING = "در حال ذوب"
         const val STATUS_MELTED = "ذوب شده"
+
+        const val COST_BASIS_COMPLETE = "COMPLETE"
+        const val COST_BASIS_PARTIAL = "PARTIAL"
+        const val COST_BASIS_UNKNOWN = "UNKNOWN"
 
         const val LOCATION_SHOWCASE = "ویترین"
         const val LOCATION_SAFE = "گاوصندوق"

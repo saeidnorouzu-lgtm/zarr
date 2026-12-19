@@ -4320,7 +4320,11 @@ private fun AddGoldItemDialog(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     GoldInputField(
-                        label = if (isBankCoin) "قیمت خرید هر عدد سکه (تومان)" else "قیمت خرید گرمی (تومان)",
+                        label = when {
+                            isBankCoin -> "قیمت خرید هر عدد سکه (تومان)"
+                            isAbshodeh || isPureAbshodehOnly -> "قیمت خرید طلای ۱۸ عیار (تومان)"
+                            else -> "قیمت خرید گرمی (تومان)"
+                        },
                         value = purchasePriceInput,
                         onValueChange = { purchasePriceInput = PersianFormatters.sanitizeDecimalInput(it) },
                         trailingIcon = Icons.Default.MonetizationOn,
@@ -7450,8 +7454,13 @@ private fun OldEditDialogUnused(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    val isAbshodehOrIngotLabel = isAbshodeh ||
+                        categoryName.contains("ابشده") ||
+                        title.contains("ابشده") ||
+                        item.goldType.equals("GOLD_MELTED", ignoreCase = true) ||
+                        item.goldType.equals("GOLD_INGOT", ignoreCase = true)
                     GoldInputField(
-                        label = "قیمت خرید گرمی (تومان)",
+                        label = if (isAbshodehOrIngotLabel) "قیمت خرید طلای ۱۸ عیار (تومان)" else "قیمت خرید گرمی (تومان)",
                         value = purchasePriceInput,
                         onValueChange = { purchasePriceInput = PersianFormatters.sanitizeDecimalInput(it) },
                         trailingIcon = Icons.Default.MonetizationOn,
@@ -7852,7 +7861,10 @@ private fun OldEditDialogUnused(
                                 barcode = barcodeInput.ifBlank { item.barcode },
                                 notes = updatedNotes,
                                 imageUri = imageUri,
-                                location = location
+                                location = location,
+                                purchaseWagePercent = PersianFormatters.parseAmount(purchaseWagePercentInput).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                                purchaseTaxPercent = PersianFormatters.parseAmount(taxPercentInput).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                                accessoriesAmount = PersianFormatters.parseToman(accessoriesInput).coerceAtLeast(0L)
                             )
                             com.example.data.preferences.InventorySuggestionPreferences.saveSuggestions(
                                 context = context,
@@ -7981,6 +7993,21 @@ private fun InventoryReportDialog(
     var applyDateFilter by remember { mutableStateOf(false) }
     var includeInactive by remember { mutableStateOf(false) }
     var showGlobalHistory by remember { mutableStateOf(false) }
+    var showDormancyReport by remember { mutableStateOf(false) }
+    var dormancyHistoryItem by remember { mutableStateOf<GoldItemEntity?>(null) }
+    var dormancyPreviewCount by remember { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(Unit) {
+        val snap = viewModel.loadDormancyBaseSnapshot()
+        val quickReport = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            com.example.data.util.InventoryDormancyUtil.buildDormancyReport(
+                snapshot = snap,
+                marketItems = emptyList(),
+                preset = com.example.data.util.DormancyPreset.DEFAULT
+            )
+        }
+        dormancyPreviewCount = quickReport.dormantItemCount
+    }
 
     var reportData by remember { mutableStateOf<GoldCalculatorViewModel.InventoryReportData?>(null) }
     var isLoading by remember { mutableStateOf(true) }
@@ -8458,18 +8485,22 @@ private fun InventoryReportDialog(
                         }
                     }
 
-                    // کارت کم‌فروش‌ترین‌ها / راکدترین‌ها
+                    // کارت کم‌فروش‌ترین‌ها / راکدترین‌ها (ورودی گزارش جامع کالاهای راکد و سرمایه راکد — INV-03C)
                     Card(
                         shape = RoundedCornerShape(10.dp),
                         colors = CardDefaults.cardColors(containerColor = AmberWarn.copy(alpha = 0.08f)),
-                        border = BorderStroke(1.dp, AmberWarn.copy(alpha = 0.4f)),
-                        modifier = Modifier.weight(1f)
+                        border = BorderStroke(1.2.dp, AmberWarn.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clickable { showDormancyReport = true }
+                            .testTag("report_open_dormancy_card")
                     ) {
                         Column(modifier = Modifier.padding(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Icon(Icons.Default.TrendingDown, contentDescription = null, tint = AmberWarn, modifier = Modifier.size(16.dp))
                                 Text(
-                                    text = if (applyDateFilter) "بی‌فروش این تاریخ" else "کم‌فروش و راکد",
+                                    text = "کم‌فروش و راکد",
                                     color = AmberWarn,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
@@ -8478,25 +8509,26 @@ private fun InventoryReportDialog(
                                 )
                             }
                             Spacer(modifier = Modifier.height(4.dp))
-                            val worstList = reportData?.worstSellingItems ?: emptyList()
-                            if (worstList.isEmpty()) {
-                                Text("کالای راکد ثبت نشده", color = colors.textSecondary, fontSize = 10.sp)
-                            } else {
-                                worstList.take(3).forEach { item ->
-                                    val metricText = if (InventoryStockChecker.isStandardBankCoin(item)) {
-                                        "${PersianFormatters.toPersianDigits(InventoryStockChecker.resolveInventoryUnitCount(item).toString())} عدد بانکی"
-                                    } else {
-                                        "${PersianFormatters.formatWeight(InventoryStockChecker.resolveEffectiveNetWeight(item))}g"
-                                    }
-                                    Text(
-                                        text = "• ${item.title} ($metricText)",
-                                        color = colors.textPrimary,
-                                        fontSize = 10.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
+                            val previewCount = dormancyPreviewCount
+                            Text(
+                                text = when {
+                                    previewCount == null -> "در حال بررسی رکود ۹۰ روزه..."
+                                    previewCount == 0 -> "بدون پارت راکد (≥۹۰ روز)"
+                                    else -> "${PersianFormatters.toPersianDigits(previewCount.toString())} پارت راکد (≥۹۰ روز)"
+                                },
+                                color = colors.textPrimary,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "لمس برای گزارش کامل سرمایه راکد",
+                                color = AmberWarn,
+                                fontSize = 9.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -8786,6 +8818,23 @@ private fun InventoryReportDialog(
         InventoryGlobalHistoryDialog(
             viewModel = viewModel,
             onDismiss = { showGlobalHistory = false }
+        )
+    }
+
+    if (showDormancyReport) {
+        com.example.ui.components.InventoryDormancyReportDialog(
+            viewModel = viewModel,
+            onDismiss = { showDormancyReport = false },
+            onOpenPartHistory = { item -> dormancyHistoryItem = item }
+        )
+    }
+
+    dormancyHistoryItem?.let { histItem ->
+        InventoryPartHistoryDialog(
+            batch = histItem,
+            partNumber = 1,
+            viewModel = viewModel,
+            onDismiss = { dormancyHistoryItem = null }
         )
     }
 }

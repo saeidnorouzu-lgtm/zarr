@@ -1050,6 +1050,15 @@ internal object BackupJsonStreamReader {
         var isActive = true
         var serialBarcodes = ""
         var soldSerialBarcodes = ""
+        var purchaseWagePercent = 0.0
+        var purchaseWageAmount = 0L
+        var purchaseTaxPercent = 0.0
+        var accessoriesAmount = 0L
+        var initialQuantity = 0
+        var initialNetWeight = 0.0
+        var initialCostBasis = 0L
+        var remainingCostBasis = 0L
+        var costBasisStatus = GoldItemEntity.COST_BASIS_UNKNOWN
 
         expectBeginObject(reader)
         while (reader.hasNext()) {
@@ -1082,6 +1091,15 @@ internal object BackupJsonStreamReader {
                 "isActive" -> isActive = nextBooleanOrDefault(reader, true)
                 "serialBarcodes" -> serialBarcodes = nextStringOrDefault(reader, "")
                 "soldSerialBarcodes" -> soldSerialBarcodes = nextStringOrDefault(reader, "")
+                "purchaseWagePercent" -> purchaseWagePercent = nextFiniteDoubleStrict(reader, "purchaseWagePercent", 0.0, required = false)
+                "purchaseWageAmount" -> purchaseWageAmount = nextTomanStrict(reader, "purchaseWageAmount", 0L, required = false)
+                "purchaseTaxPercent" -> purchaseTaxPercent = nextFiniteDoubleStrict(reader, "purchaseTaxPercent", 0.0, required = false)
+                "accessoriesAmount" -> accessoriesAmount = nextTomanStrict(reader, "accessoriesAmount", 0L, required = false)
+                "initialQuantity" -> initialQuantity = nextIntOrDefault(reader, 0)
+                "initialNetWeight" -> initialNetWeight = nextFiniteDoubleStrict(reader, "initialNetWeight", 0.0, required = false)
+                "initialCostBasis" -> initialCostBasis = nextTomanStrict(reader, "initialCostBasis", 0L, required = false)
+                "remainingCostBasis" -> remainingCostBasis = nextTomanStrict(reader, "remainingCostBasis", 0L, required = false)
+                "costBasisStatus" -> costBasisStatus = nextStringOrDefault(reader, GoldItemEntity.COST_BASIS_UNKNOWN)
                 else -> reader.skipValue()
             }
         }
@@ -1119,7 +1137,16 @@ internal object BackupJsonStreamReader {
             assayNumber = assayNumber,
             isActive = isActive,
             serialBarcodes = serialBarcodes,
-            soldSerialBarcodes = soldSerialBarcodes
+            soldSerialBarcodes = soldSerialBarcodes,
+            purchaseWagePercent = purchaseWagePercent,
+            purchaseWageAmount = purchaseWageAmount,
+            purchaseTaxPercent = purchaseTaxPercent,
+            accessoriesAmount = accessoriesAmount,
+            initialQuantity = initialQuantity,
+            initialNetWeight = initialNetWeight,
+            initialCostBasis = initialCostBasis,
+            remainingCostBasis = remainingCostBasis,
+            costBasisStatus = costBasisStatus
         )
     }
 
@@ -1521,6 +1548,8 @@ internal object BackupJsonStreamReader {
         var changeSummary = ""
         var actorId = ""
         var actorName = ""
+        var costBasisAllocated = 0L
+        var costBasisStatus = ""
 
         expectBeginObject(reader)
         while (reader.hasNext()) {
@@ -1549,6 +1578,8 @@ internal object BackupJsonStreamReader {
                 "changeSummary" -> changeSummary = nextStringOrDefault(reader, "")
                 "actorId" -> actorId = nextStringOrDefault(reader, "")
                 "actorName" -> actorName = nextStringOrDefault(reader, "")
+                "costBasisAllocated" -> costBasisAllocated = nextTomanStrict(reader, "costBasisAllocated", 0L, required = false)
+                "costBasisStatus" -> costBasisStatus = nextStringOrDefault(reader, "")
                 else -> reader.skipValue()
             }
         }
@@ -1578,7 +1609,9 @@ internal object BackupJsonStreamReader {
             affectedSerials = affectedSerials,
             changeSummary = changeSummary,
             actorId = actorId,
-            actorName = actorName
+            actorName = actorName,
+            costBasisAllocated = costBasisAllocated,
+            costBasisStatus = costBasisStatus
         )
     }
 
