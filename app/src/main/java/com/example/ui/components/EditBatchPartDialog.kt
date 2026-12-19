@@ -147,14 +147,21 @@ fun EditBatchPartDialog(
     var caratInput by remember { mutableStateOf(batch.carat.toString()) }
     var purchasePriceInput by remember { mutableStateOf(if (batch.purchasePricePerGram > 0L) batch.purchasePricePerGram.toString() else "") }
     var purchaseWageInput by remember {
-        val fromNotes = if (batch.notes.contains("اجرت خرید:")) {
+        val initial = if (batch.purchaseWagePercent > 0.0 && batch.purchaseWagePercent.isFinite()) {
+            if (batch.purchaseWagePercent % 1.0 == 0.0) batch.purchaseWagePercent.toLong().toString() else batch.purchaseWagePercent.toString()
+        } else if (batch.notes.contains("اجرت خرید:")) {
             batch.notes.substringAfter("اجرت خرید:").substringBefore("%").substringBefore("|").trim()
         } else ""
-        mutableStateOf(fromNotes)
+        mutableStateOf(initial)
     }
     var wagePercentInput by remember { mutableStateOf(if (batch.wagePercent > 0) (if (batch.wagePercent % 1.0 == 0.0) batch.wagePercent.toLong().toString() else batch.wagePercent.toString()) else "") }
     var profitPercentInput by remember { mutableStateOf(if (batch.profitPercent > 0) (if (batch.profitPercent % 1.0 == 0.0) batch.profitPercent.toLong().toString() else batch.profitPercent.toString()) else "7") }
-    var taxPercentInput by remember { mutableStateOf("0") }
+    var taxPercentInput by remember {
+        val initialTax = if (batch.purchaseTaxPercent > 0.0 && batch.purchaseTaxPercent.isFinite()) {
+            if (batch.purchaseTaxPercent % 1.0 == 0.0) batch.purchaseTaxPercent.toLong().toString() else batch.purchaseTaxPercent.toString()
+        } else "0"
+        mutableStateOf(initialTax)
+    }
     var accessoriesInput by remember { mutableStateOf(batch.accessories) }
     var meltingFeeInput by remember {
         mutableStateOf(

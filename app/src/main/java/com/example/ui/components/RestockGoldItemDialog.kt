@@ -105,7 +105,9 @@ fun RestockGoldItemDialog(
         notes: String,
         meltingFee: Long,
         burnedExpense: Long,
-        assayNumber: String
+        assayNumber: String,
+        purchaseWagePercent: Double,
+        purchaseTaxPercent: Double
     ) -> Unit
 ) {
     val colors = LocalAppColors.current
@@ -122,9 +124,19 @@ fun RestockGoldItemDialog(
     var stoneWeightInput by remember { mutableStateOf("0") }
     var quantityInput by remember { mutableStateOf("1") }
     var wagePercentInput by remember { mutableStateOf(if (sourceItem.wagePercent > 0) sourceItem.wagePercent.toString() else "") }
-    var purchaseWagePercentInput by remember { mutableStateOf("") }
+    var purchaseWagePercentInput by remember {
+        val initWage = if (sourceItem.purchaseWagePercent > 0.0 && sourceItem.purchaseWagePercent.isFinite()) {
+            if (sourceItem.purchaseWagePercent % 1.0 == 0.0) sourceItem.purchaseWagePercent.toLong().toString() else sourceItem.purchaseWagePercent.toString()
+        } else ""
+        mutableStateOf(initWage)
+    }
     var profitPercentInput by remember { mutableStateOf(if (sourceItem.profitPercent > 0) sourceItem.profitPercent.toString() else "7") }
-    var taxPercentInput by remember { mutableStateOf("0") }
+    var taxPercentInput by remember {
+        val initTax = if (sourceItem.purchaseTaxPercent > 0.0 && sourceItem.purchaseTaxPercent.isFinite()) {
+            if (sourceItem.purchaseTaxPercent % 1.0 == 0.0) sourceItem.purchaseTaxPercent.toLong().toString() else sourceItem.purchaseTaxPercent.toString()
+        } else "0"
+        mutableStateOf(initTax)
+    }
     var accessoriesInput by remember { mutableStateOf(sourceItem.accessories.ifBlank { "" }) }
     var purchasePriceInput by remember { mutableStateOf(if (sourceItem.purchasePricePerGram > 0L) sourceItem.purchasePricePerGram.toString() else "") }
     var meltingFeeInput by remember { mutableStateOf("") }
@@ -944,6 +956,12 @@ fun RestockGoldItemDialog(
                                         else -> parsedWeight
                                     }
                                     val finalStoneWeight = if (showStoneWeightAndAccessories) parsedStoneWeight else 0.0
+                                    val parsedPurchaseWagePct = PersianFormatters.parseAmount(purchaseWagePercentInput).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                                    val parsedPurchaseTaxPct = if (isCoinCategory) {
+                                        0.0
+                                    } else {
+                                        PersianFormatters.parseAmount(taxPercentInput).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                                    }
                                     onConfirmNewBatch(
                                         finalBatchWeight,
                                         finalStoneWeight,
@@ -958,7 +976,9 @@ fun RestockGoldItemDialog(
                                         finalNotes,
                                         parsedMeltingFee,
                                         parsedBurnedExpense,
-                                        if (isPureAbshodehOnly) assayNumberInput.trim() else ""
+                                        if (isPureAbshodehOnly) assayNumberInput.trim() else "",
+                                        parsedPurchaseWagePct,
+                                        parsedPurchaseTaxPct
                                     )
                                     onDismiss()
                                 },

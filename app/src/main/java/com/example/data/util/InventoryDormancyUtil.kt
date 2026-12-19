@@ -71,22 +71,33 @@ data class InventoryDormancyReport(
     val totalSellableKnownMarketToman: Long?,
     val sellableMissingCostCount: Int,
     val sellableMissingMarketCount: Int,
+    val sellablePartialCostCount: Int = 0,
     val dormantItems: List<DormantPartRecord>,
     val dormantItemCount: Int,
     val dormantUnitCount: Int,
     val dormantTotalNetWeight: Double,
     val dormantCostBasisToman: Long?,
     val dormantMarketValueToman: Long?,
-    val dormantCostPercent: Double?, // null در صورت ناقص بودن داده مخرج یا صورت
-    val dormantMarketPercent: Double?, // null در صورت ناقص بودن داده مخرج یا صورت
+    val dormantCostPercent: Double?, // null در صورت ناقص بودن داده مخرج، صورت، وضعیت PARTIAL یا تاریخ مبنا نامشخص
+    val dormantMarketPercent: Double?, // null در صورت ناقص بودن داده مخرج، صورت یا تاریخ مبنا نامشخص
     val dormantMissingCostCount: Int,
     val dormantMissingMarketCount: Int,
+    val dormantPartialCostCount: Int = 0,
     val unknownAnchorCount: Int,
     val usesStaleMarketPrice: Boolean,
     val oldestRateTimestampMs: Long?,
     val newestRateTimestampMs: Long?,
     val hasPrecisionOverflow: Boolean = false
-)
+) {
+    val hasIncompleteCostData: Boolean
+        get() = sellableMissingCostCount > 0 || sellablePartialCostCount > 0 || unknownAnchorCount > 0
+
+    val hasIncompleteDormantCostData: Boolean
+        get() = dormantMissingCostCount > 0 || dormantPartialCostCount > 0
+
+    val hasIncompleteMarketData: Boolean
+        get() = sellableMissingMarketCount > 0 || unknownAnchorCount > 0 || usesStaleMarketPrice
+}
 
 /**
  * اسنپ‌شات پایه دیتابیس (بدون وابستگی به نوسان لحظه‌ای قیمت بازار)
@@ -239,6 +250,7 @@ object InventoryDormancyUtil {
         var totalSellableCostBd = BigDecimal.ZERO
         var totalSellableMarketBd = BigDecimal.ZERO
         var sellableMissingCost = 0
+        var sellablePartialCost = 0
         var sellableMissingMarket = 0
 
         val dormantRecords = ArrayList<DormantPartRecord>()
@@ -247,6 +259,7 @@ object InventoryDormancyUtil {
         var dormantCostBd = BigDecimal.ZERO
         var dormantMarketBd = BigDecimal.ZERO
         var dormantMissingCost = 0
+        var dormantPartialCost = 0
         var dormantMissingMarket = 0
         var unknownAnchorCount = 0
         var usesStale = false
@@ -259,6 +272,10 @@ object InventoryDormancyUtil {
             totalSellableUnitCount += units
 
             val costToman = InventoryCostBasisUtil.resolveRemainingCostBasis(item)
+            val isPartialCost = item.costBasisStatus == GoldItemEntity.COST_BASIS_PARTIAL
+            if (isPartialCost) {
+                sellablePartialCost++
+            }
             if (costToman != null) {
                 totalSellableCostBd = totalSellableCostBd.add(BigDecimal.valueOf(costToman))
             } else {
@@ -302,6 +319,9 @@ object InventoryDormancyUtil {
             dormantUnitCount += units
             dormantNetWeight += effWeight
 
+            if (isPartialCost) {
+                dormantPartialCost++
+            }
             if (costToman != null) {
                 dormantCostBd = dormantCostBd.add(BigDecimal.valueOf(costToman))
             } else {
@@ -364,10 +384,12 @@ object InventoryDormancyUtil {
             else -> dormantMarketBd.toLong()
         }
 
-        // درصد فقط زمانی نمایش داده می‌شود که کل صورت و مخرج کامل و معتبر باشند
+        // درصد قطعی فقط زمانی نمایش داده می‌شود که کل صورت، مخرج، وضعیت PARTIAL و تاریخ مبنا کامل و معتبر باشند
         val costPercent: Double? = if (
             !totalCostOverflow &&
             sellableMissingCost == 0 &&
+            sellablePartialCost == 0 &&
+            unknownAnchorCount == 0 &&
             totalSellableCost != null &&
             totalSellableCost > 0L &&
             dormantCost != null
@@ -382,6 +404,7 @@ object InventoryDormancyUtil {
         val marketPercent: Double? = if (
             !totalMarketOverflow &&
             sellableMissingMarket == 0 &&
+            unknownAnchorCount == 0 &&
             totalSellableMarket != null &&
             totalSellableMarket > 0L &&
             dormantMarket != null
@@ -402,6 +425,7 @@ object InventoryDormancyUtil {
             totalSellableKnownMarketToman = totalSellableMarket,
             sellableMissingCostCount = sellableMissingCost,
             sellableMissingMarketCount = sellableMissingMarket,
+            sellablePartialCostCount = sellablePartialCost,
             dormantItems = dormantRecords,
             dormantItemCount = dormantRecords.size,
             dormantUnitCount = dormantUnitCount,
@@ -412,6 +436,7 @@ object InventoryDormancyUtil {
             dormantMarketPercent = marketPercent,
             dormantMissingCostCount = dormantMissingCost,
             dormantMissingMarketCount = dormantMissingMarket,
+            dormantPartialCostCount = dormantPartialCost,
             unknownAnchorCount = unknownAnchorCount,
             usesStaleMarketPrice = usesStale,
             oldestRateTimestampMs = oldestRateTs,

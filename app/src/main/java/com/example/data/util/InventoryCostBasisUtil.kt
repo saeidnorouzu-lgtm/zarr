@@ -353,6 +353,9 @@ object InventoryCostBasisUtil {
         saleEventQuantity: Int = 0,
         saleEventWeight: Double = 0.0
     ): ReturnCostAllocation {
+        if (saleEventStatus == GoldItemEntity.COST_BASIS_UNKNOWN) {
+            return ReturnCostAllocation(0L, GoldItemEntity.COST_BASIS_UNKNOWN, false)
+        }
         val isEventKnown = saleEventStatus == GoldItemEntity.COST_BASIS_COMPLETE ||
             saleEventStatus == GoldItemEntity.COST_BASIS_PARTIAL
         if (isEventKnown && saleEventAllocatedCost != null && saleEventAllocatedCost >= 0L) {

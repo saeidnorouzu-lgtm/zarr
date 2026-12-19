@@ -440,4 +440,58 @@ class ZarNegarDormancyReportTest {
         assertNotNull(report.dormantCostBasisToman)
         file.delete()
     }
+
+    @Test
+    fun `PARTIAL cost basis suppresses definitive cost percentage and labels CSV as incomplete`() {
+        val now = tehranTs(2026, 10, 1, 12, 0)
+        val old = now - 100L * 86_400_000L
+
+        val completeDormant = makeItem(1, weight = 10.0, createdAt = old, costBasis = 60_000_000L, costStatus = GoldItemEntity.COST_BASIS_COMPLETE)
+        val partialDormant = makeItem(2, weight = 5.0, createdAt = old, costBasis = 40_000_000L, costStatus = GoldItemEntity.COST_BASIS_PARTIAL)
+        val freshComplete = makeItem(3, weight = 10.0, createdAt = now - 10L * 86_400_000L, costBasis = 50_000_000L, costStatus = GoldItemEntity.COST_BASIS_COMPLETE)
+
+        val report = InventoryDormancyUtil.buildDormancyReport(
+            DormancyBaseSnapshot(listOf(completeDormant, partialDormant, freshComplete), emptyMap()),
+            defaultMarket(now),
+            DormancyPreset.D90,
+            now,
+            tehranTz
+        )
+
+        assertEquals(1, report.sellablePartialCostCount)
+        assertEquals(1, report.dormantPartialCostCount)
+        assertTrue(report.hasIncompleteCostData)
+        assertTrue(report.hasIncompleteDormantCostData)
+        assertEquals(100_000_000L, report.dormantCostBasisToman) // جمع قابل محاسبه نمایش داده می‌شود
+        assertNull(report.dormantCostPercent) // درصد قطعی نمایش داده نمی‌شود
+        assertNotNull(report.dormantMarketPercent) // نرخ بازار همه کامل است و مبناها همگی معلوم
+
+        val csv = InventoryDormancyExportUtil.buildCsvContent(report, report.dormantItems, "1405/07/09")
+        assertTrue(csv.contains("100000000 (اطلاعات ناقص)"))
+        assertTrue(csv.contains("نامشخص (اطلاعات ناقص)"))
+    }
+
+    @Test
+    fun `unknown dormancy anchor alone suppresses both cost and market definitive percentages`() {
+        val now = tehranTs(2026, 10, 1, 12, 0)
+        val old = now - 100L * 86_400_000L
+
+        val knownDormant = makeItem(1, weight = 10.0, createdAt = old, costBasis = 50_000_000L, costStatus = GoldItemEntity.COST_BASIS_COMPLETE)
+        val unknownAnchor = makeItem(2, weight = 10.0, createdAt = 0L, costBasis = 50_000_000L, costStatus = GoldItemEntity.COST_BASIS_COMPLETE)
+
+        val report = InventoryDormancyUtil.buildDormancyReport(
+            DormancyBaseSnapshot(listOf(knownDormant, unknownAnchor), emptyMap()),
+            defaultMarket(now),
+            DormancyPreset.D90,
+            now,
+            tehranTz
+        )
+
+        assertEquals(1, report.unknownAnchorCount)
+        assertEquals(0, report.sellableMissingCostCount)
+        assertEquals(0, report.sellablePartialCostCount)
+        assertEquals(0, report.sellableMissingMarketCount)
+        assertNull(report.dormantCostPercent)
+        assertNull(report.dormantMarketPercent)
+    }
 }

@@ -4490,7 +4490,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 MoneyMath.toToman(input750Bd.multiply(MoneyMath.bd(item.purchasePricePerGram), MoneyMath.MATH_CONTEXT))
                             }
                         } else 0L
-                        val purchaseWagePct = if (item.notes.contains("اجرت خرید:")) {
+                        val purchaseWagePct = if (item.purchaseWagePercent > 0.0 && item.purchaseWagePercent.isFinite()) {
+                            item.purchaseWagePercent
+                        } else if (item.notes.contains("اجرت خرید:")) {
                             PersianFormatters.parseAmount(
                                 item.notes.substringAfter("اجرت خرید:").substringBefore("%").substringBefore("|").trim()
                             )
@@ -4498,8 +4500,15 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         val lostPurchaseWage = if (rawPurchaseTotal > 0L && purchaseWagePct > 0.0) {
                             MoneyMath.percentOf(rawPurchaseTotal, purchaseWagePct)
                         } else 0L
-                        val lostAccessories = PersianFormatters.parseToman(item.accessories).coerceAtLeast(0L)
-                        val burnedExpenseTotal = lostPurchaseWage + lostAccessories
+                        val lostPurchaseTax = if (lostPurchaseWage > 0L && item.purchaseTaxPercent > 0.0 && item.purchaseTaxPercent.isFinite()) {
+                            MoneyMath.percentOf(lostPurchaseWage, item.purchaseTaxPercent)
+                        } else 0L
+                        val lostAccessories = if (item.accessoriesAmount > 0L) {
+                            item.accessoriesAmount
+                        } else {
+                            PersianFormatters.parseToman(item.accessories).coerceAtLeast(0L)
+                        }
+                        val burnedExpenseTotal = lostPurchaseWage + lostPurchaseTax + lostAccessories
                         val totalDropAndFees = burnedExpenseTotal + safeMeltingFee
                         val totalCostBasis = (rawPurchaseTotal + totalDropAndFees).coerceAtLeast(0L)
                         val effectiveCostPerGram = when {
@@ -4519,10 +4528,12 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             if (notes.isNotBlank()) append(" | $notes")
                             append(" - تاریخ: $shamsiDate")
                         }
-                        val singleMeltCostStatus = if (effectiveCostPerGram > 0L && totalCostBasis >= 0L) {
-                            com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
-                        } else {
-                            com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                        val singleMeltCostStatus = when {
+                            effectiveCostPerGram <= 0L || item.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN ->
+                                com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                            item.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL ->
+                                com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL
+                            else -> com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
                         }
                         val newMeltedItem = com.example.data.db.GoldItemEntity(
                             barcode = resolvedBarcode,
@@ -4546,8 +4557,8 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             assayNumber = cleanAssay,
                             initialQuantity = 1,
                             initialNetWeight = netW,
-                            initialCostBasis = if (singleMeltCostStatus == com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE) totalCostBasis else 0L,
-                            remainingCostBasis = if (singleMeltCostStatus == com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE) totalCostBasis else 0L,
+                            initialCostBasis = if (singleMeltCostStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN) totalCostBasis else 0L,
+                            remainingCostBasis = if (singleMeltCostStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN) totalCostBasis else 0L,
                             costBasisStatus = singleMeltCostStatus
                         )
                         val newId = inventoryDao.insertItem(newMeltedItem)
@@ -4724,7 +4735,9 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             val carat = (caratsByItemId[item.id] ?: com.example.ui.components.resolveDefaultMeltCarat(item)).coerceIn(100, 999)
                             val w750Bd = MoneyMath.weight750Equivalent(netW, carat)
 
-                            val purchaseWagePct = if (item.notes.contains("اجرت خرید:")) {
+                            val purchaseWagePct = if (item.purchaseWagePercent > 0.0 && item.purchaseWagePercent.isFinite()) {
+                                item.purchaseWagePercent
+                            } else if (item.notes.contains("اجرت خرید:")) {
                                 PersianFormatters.parseAmount(
                                     item.notes.substringAfter("اجرت خرید:").substringBefore("%").substringBefore("|").trim()
                                 )
@@ -4738,14 +4751,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                 }
                             } else 0L
                             val wageVal = if (rawVal > 0L && purchaseWagePct > 0.0) MoneyMath.percentOf(rawVal, purchaseWagePct) else 0L
-                            val accVal = (accessoriesByItemId[item.id] ?: PersianFormatters.parseToman(item.accessories)).coerceAtLeast(0L)
+                            val taxVal = if (wageVal > 0L && item.purchaseTaxPercent > 0.0 && item.purchaseTaxPercent.isFinite()) {
+                                MoneyMath.percentOf(wageVal, item.purchaseTaxPercent)
+                            } else 0L
+                            val accVal = (accessoriesByItemId[item.id]
+                                ?: item.accessoriesAmount.takeIf { it > 0L }
+                                ?: PersianFormatters.parseToman(item.accessories)).coerceAtLeast(0L)
 
                             totalGrossBd = totalGrossBd.add(MoneyMath.bdStrict(grossW, "وزن ناخالص ذوب"))
                             totalStoneBd = totalStoneBd.add(MoneyMath.bdStrict(stoneW, "وزن سنگ ذوب"))
                             totalNetBd = totalNetBd.add(MoneyMath.bdStrict(netW, "وزن خالص ذوب"))
                             totalWeight750Bd = totalWeight750Bd.add(w750Bd)
                             totalRawPurchase += rawVal
-                            totalLostWage += wageVal
+                            totalLostWage += (wageVal + taxVal)
                             totalLostAccessories += accVal
                             weightedCaratNumeratorBd = weightedCaratNumeratorBd.add(MoneyMath.bdStrict(netW, "وزن خالص ذوب").multiply(MoneyMath.bd(carat), MoneyMath.MATH_CONTEXT))
 
@@ -4781,13 +4799,20 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                         }
 
                         val nowTs = System.currentTimeMillis()
-                        val allBatchItemsHavePrice = liveReturnedItems.all { it.purchasePricePerGram > 0L }
-                        val batchMeltCostStatus = if (allBatchItemsHavePrice && weightedAvgRawPerGram > 0L) {
-                            com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
-                        } else if (totalRawPurchase > 0L) {
-                            com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL
-                        } else {
-                            com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                        val allBatchItemsComplete = liveReturnedItems.all {
+                            it.purchasePricePerGram > 0L &&
+                                it.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
+                        }
+                        val anyBatchItemKnown = liveReturnedItems.any {
+                            it.purchasePricePerGram > 0L &&
+                                it.costBasisStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                        }
+                        val batchMeltCostStatus = when {
+                            allBatchItemsComplete && weightedAvgRawPerGram > 0L ->
+                                com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
+                            anyBatchItemKnown && totalRawPurchase > 0L ->
+                                com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL
+                            else -> com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
                         }
                         val crucibleEntity = com.example.data.db.GoldItemEntity(
                             parentId = 0L,
@@ -5094,17 +5119,19 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                             }
                         }
 
-                        val completedMeltCostKnown = preservedWeightedPurchasePrice > 0L && totalCostBasis > 0L &&
-                            crucibleItem.costBasisStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
                         val completedMeltCostStatus = when {
-                            preservedWeightedPurchasePrice <= 0L -> com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
-                            crucibleItem.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL -> com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL
+                            crucibleItem.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN ->
+                                com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                            preservedWeightedPurchasePrice <= 0L || totalCostBasis <= 0L ->
+                                com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
+                            crucibleItem.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL ->
+                                com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL
                             else -> com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE
                         }
                         val ingotCostShares = com.example.data.util.InventoryCostBasisUtil.allocateMeltSplitCosts(
                             totalCostBasis = totalCostBasis,
                             outputWeights750 = cleanIngots.map { MoneyMath.weight750Equivalent(it.weight, safeCarat).toDouble() },
-                            isKnown = completedMeltCostStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN || completedMeltCostKnown
+                            isKnown = completedMeltCostStatus != com.example.data.db.GoldItemEntity.COST_BASIS_UNKNOWN
                         )
 
                         val firstIngot = cleanIngots.first()
@@ -8563,7 +8590,7 @@ class GoldCalculatorViewModel(application: Application) : AndroidViewModel(appli
                                     wagePercent = existing?.wagePercent ?: item.wagePercent,
                                     wageAmount = MoneyMath.prorateToman(existing?.wageAmount ?: item.wageAmount, chunkCount, totalItemCount),
                                     profitPercent = existing?.profitPercent ?: item.profitPercent,
-                                    purchasePricePerGram = if (existing != null && existing.purchasePricePerGram > 0L) existing.purchasePricePerGram else item.pricePerGram,
+                                    purchasePricePerGram = if (existing != null && existing.purchasePricePerGram > 0L) existing.purchasePricePerGram else 0L,
                                     status = com.example.data.db.GoldItemEntity.STATUS_RETURNED,
                                     location = com.example.data.db.GoldItemEntity.LOCATION_SAFE,
                                     quantity = chunkCount,

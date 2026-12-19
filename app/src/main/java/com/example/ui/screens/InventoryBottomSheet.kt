@@ -1347,7 +1347,7 @@ fun InventoryBottomSheet(
             existingBarcodes = allExistingBarcodes,
             onOpenManageCategories = { showManageCategoriesDialog = true },
             onDismiss = { showAddItemDialog = false },
-            onSaveToInventory = { category, title, goldType, weight, carat, stoneWeight, wagePercent, wageAmount, purchasePrice, profitPercent, quantity, accessories, location, customBarcode, notes, imageUri, meltingFee, burnedExpense, assayNumber ->
+            onSaveToInventory = { category, title, goldType, weight, carat, stoneWeight, wagePercent, wageAmount, purchasePrice, profitPercent, quantity, accessories, location, customBarcode, notes, imageUri, meltingFee, burnedExpense, assayNumber, purchaseWagePercent, purchaseTaxPercent ->
                 viewModel.addInventoryItem(
                     category = category,
                     title = title,
@@ -1367,10 +1367,12 @@ fun InventoryBottomSheet(
                     location = location,
                     meltingFee = meltingFee,
                     burnedExpense = burnedExpense,
-                    assayNumber = assayNumber
+                    assayNumber = assayNumber,
+                    purchaseWagePercent = purchaseWagePercent,
+                    purchaseTaxPercent = purchaseTaxPercent
                 )
             },
-            onSaveAndPrint = { category, title, goldType, weight, carat, stoneWeight, wagePercent, wageAmount, purchasePrice, profitPercent, quantity, accessories, location, customBarcode, notes, imageUri, meltingFee, burnedExpense, assayNumber ->
+            onSaveAndPrint = { category, title, goldType, weight, carat, stoneWeight, wagePercent, wageAmount, purchasePrice, profitPercent, quantity, accessories, location, customBarcode, notes, imageUri, meltingFee, burnedExpense, assayNumber, purchaseWagePercent, purchaseTaxPercent ->
                 viewModel.addInventoryItem(
                     category = category,
                     title = title,
@@ -1390,7 +1392,9 @@ fun InventoryBottomSheet(
                     location = location,
                     meltingFee = meltingFee,
                     burnedExpense = burnedExpense,
-                    assayNumber = assayNumber
+                    assayNumber = assayNumber,
+                    purchaseWagePercent = purchaseWagePercent,
+                    purchaseTaxPercent = purchaseTaxPercent
                 )
                 showAddItemDialog = false
                 val generatedBc = customBarcode?.let { GoldBarcodeUtil.normalizeBarcodeToken(it) }?.takeIf { it.isNotBlank() }
@@ -2006,7 +2010,7 @@ fun InventoryBottomSheet(
             existingBatches = familyBatches,
             allInventoryBarcodes = allExistingBarcodes,
             onDismiss = { itemToRestock = null },
-            onConfirmNewBatch = { weight, stoneWeight, quantity, wagePercent, wageAmount, purchasePrice, profitPercent, accessories, location, customBarcode, notes, meltingFee, burnedExpense, assayNumber ->
+            onConfirmNewBatch = { weight, stoneWeight, quantity, wagePercent, wageAmount, purchasePrice, profitPercent, accessories, location, customBarcode, notes, meltingFee, burnedExpense, assayNumber, purchaseWagePercent, purchaseTaxPercent ->
                 viewModel.addInventoryItem(
                     category = resolvedCategory,
                     title = target.title,
@@ -2027,7 +2031,9 @@ fun InventoryBottomSheet(
                     parentId = targetFamilyId,
                     meltingFee = meltingFee,
                     burnedExpense = burnedExpense,
-                    assayNumber = assayNumber
+                    assayNumber = assayNumber,
+                    purchaseWagePercent = purchaseWagePercent,
+                    purchaseTaxPercent = purchaseTaxPercent
                 )
                 itemToRestock = null
             }
@@ -3821,7 +3827,9 @@ private fun AddGoldItemDialog(
         imageUri: String,
         meltingFee: Long,
         burnedExpense: Long,
-        assayNumber: String
+        assayNumber: String,
+        purchaseWagePercent: Double,
+        purchaseTaxPercent: Double
     ) -> Unit,
     onSaveAndPrint: (
         category: String,
@@ -3842,7 +3850,9 @@ private fun AddGoldItemDialog(
         imageUri: String,
         meltingFee: Long,
         burnedExpense: Long,
-        assayNumber: String
+        assayNumber: String,
+        purchaseWagePercent: Double,
+        purchaseTaxPercent: Double
     ) -> Unit
 ) {
     val colors = LocalAppColors.current
@@ -5113,6 +5123,13 @@ private fun AddGoldItemDialog(
                             val trimmedAssayNumber = if (isPureAbshodehOnly) assayNumberInput.trim() else ""
                             val finalSaleWagePercent = if (isCoinCategory || isPureAbshodehOnly) 0.0 else PersianFormatters.parseAmount(wagePercentInput)
 
+                            val parsedPurchaseWagePercent = PersianFormatters.parseAmount(purchaseWagePercentInput).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                            val parsedPurchaseTaxPercent = if (isCoinCategory) {
+                                0.0
+                            } else {
+                                PersianFormatters.parseAmount(taxPercentInput).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                            }
+
                             if (isPrintAfterSave) {
                                 onSaveAndPrint(
                                     selectedCategory,
@@ -5133,7 +5150,9 @@ private fun AddGoldItemDialog(
                                     imageUri,
                                     parsedMeltingFee,
                                     parsedBurnedExpense,
-                                    trimmedAssayNumber
+                                    trimmedAssayNumber,
+                                    parsedPurchaseWagePercent,
+                                    parsedPurchaseTaxPercent
                                 )
                                 android.widget.Toast.makeText(context, "کالا با موفقیت ثبت و برای چاپ ارسال شد.", android.widget.Toast.LENGTH_SHORT).show()
                             } else {
@@ -5156,7 +5175,9 @@ private fun AddGoldItemDialog(
                                     imageUri,
                                     parsedMeltingFee,
                                     parsedBurnedExpense,
-                                    trimmedAssayNumber
+                                    trimmedAssayNumber,
+                                    parsedPurchaseWagePercent,
+                                    parsedPurchaseTaxPercent
                                 )
                                 android.widget.Toast.makeText(context, "کالا با موفقیت در انبار ثبت شد.", android.widget.Toast.LENGTH_SHORT).show()
                             }
@@ -7175,14 +7196,21 @@ private fun OldEditDialogUnused(
     var caratInput by remember { mutableStateOf(item.carat.toString()) }
     var wagePercentInput by remember { mutableStateOf(if (item.wagePercent > 0) (if (item.wagePercent % 1.0 == 0.0) item.wagePercent.toLong().toString() else item.wagePercent.toString()) else "") }
     var purchaseWagePercentInput by remember {
-        val fromNotes = if (item.notes.contains("اجرت خرید:")) {
+        val initial = if (item.purchaseWagePercent > 0.0 && item.purchaseWagePercent.isFinite()) {
+            if (item.purchaseWagePercent % 1.0 == 0.0) item.purchaseWagePercent.toLong().toString() else item.purchaseWagePercent.toString()
+        } else if (item.notes.contains("اجرت خرید:")) {
             item.notes.substringAfter("اجرت خرید:").substringBefore("%").substringBefore("|").trim()
         } else ""
-        mutableStateOf(fromNotes)
+        mutableStateOf(initial)
     }
     var purchasePriceInput by remember { mutableStateOf(if (item.purchasePricePerGram > 0L) item.purchasePricePerGram.toString() else "") }
     var profitPercentInput by remember { mutableStateOf(if (item.profitPercent > 0) (if (item.profitPercent % 1.0 == 0.0) item.profitPercent.toLong().toString() else item.profitPercent.toString()) else "7") }
-    var taxPercentInput by remember { mutableStateOf("0") }
+    var taxPercentInput by remember {
+        val initialTax = if (item.purchaseTaxPercent > 0.0 && item.purchaseTaxPercent.isFinite()) {
+            if (item.purchaseTaxPercent % 1.0 == 0.0) item.purchaseTaxPercent.toLong().toString() else item.purchaseTaxPercent.toString()
+        } else "0"
+        mutableStateOf(initialTax)
+    }
     var quantityInput by remember { mutableStateOf(item.quantity.toString()) }
     var accessoriesInput by remember { mutableStateOf(item.accessories) }
     var barcodeInput by remember { mutableStateOf(item.barcode) }

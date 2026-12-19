@@ -433,4 +433,98 @@ class ZarNegarCostBasisTest {
             1
         )
     }
+
+    @Test
+    fun `purchase tax 10 percent on 10 percent wage yields 111M and non-financial edit preserves it`() {
+        // مثال دقیق مالک برنامه: خام 100M + اجرت خرید 10% (10M) + مالیات 10% روی اجرت (1M) = 111M
+        val saved = InventoryCostBasisUtil.initializeForNewItem(
+            GoldItemEntity(
+                barcode = "TAX-111",
+                title = "انگشتر مالیات‌دار",
+                goldType = "انگشتر",
+                weight = 10.0,
+                netWeight = 10.0,
+                carat = 750,
+                quantity = 1,
+                purchasePricePerGram = 10_000_000L,
+                purchaseWagePercent = 10.0,
+                purchaseTaxPercent = 10.0
+            )
+        )
+        assertEquals(111_000_000L, saved.initialCostBasis)
+        assertEquals(111_000_000L, saved.remainingCostBasis)
+        assertEquals(10.0, saved.purchaseTaxPercent, 0.0001)
+        assertEquals(GoldItemEntity.COST_BASIS_COMPLETE, saved.costBasisStatus)
+
+        // ویرایش غیرمالی (فقط توضیحات) با حفظ purchaseTaxPercent = 10.0 نباید بهای تمام‌شده را تغییر دهد
+        val editedNotesOnly = InventoryCostBasisUtil.recomputeAfterEdit(
+            existing = saved,
+            updated = saved.copy(notes = "ویرایش توضیحات بدون تغییر مالی")
+        )
+        assertEquals(111_000_000L, editedNotesOnly.initialCostBasis)
+        assertEquals(111_000_000L, editedNotesOnly.remainingCostBasis)
+        assertEquals(10.0, editedNotesOnly.purchaseTaxPercent, 0.0001)
+
+        // اثبات حساسیت: اگر مالیات ناخواسته 0 ذخیره شود بها به 110M سقوط می‌کند
+        val droppedTax = InventoryCostBasisUtil.recomputeAfterEdit(
+            existing = saved,
+            updated = saved.copy(purchaseTaxPercent = 0.0)
+        )
+        assertEquals(110_000_000L, droppedTax.initialCostBasis)
+    }
+
+    @Test
+    fun `explicit UNKNOWN sale event never falls back to sourceItem initialCostBasis`() {
+        val source = InventoryCostBasisUtil.initializeForNewItem(
+            GoldItemEntity(
+                id = 50L,
+                barcode = "SRC-50",
+                title = "دستبند",
+                goldType = "دستبند",
+                weight = 10.0,
+                netWeight = 10.0,
+                quantity = 1,
+                purchasePricePerGram = 10_000_000L
+            )
+        )
+        val alloc = InventoryCostBasisUtil.allocateCostForReturn(
+            sourceItem = source,
+            returnedQuantity = 1,
+            returnedNetWeight = 10.0,
+            saleEventAllocatedCost = 0L,
+            saleEventStatus = GoldItemEntity.COST_BASIS_UNKNOWN,
+            saleEventQuantity = 1,
+            saleEventWeight = 10.0
+        )
+        assertFalse(alloc.isKnown)
+        assertEquals(GoldItemEntity.COST_BASIS_UNKNOWN, alloc.status)
+        assertEquals(0L, alloc.allocatedCost)
+    }
+
+    @Test
+    fun `sequential partial returns preserve proportional cost from recorded sale event`() {
+        val r1 = InventoryCostBasisUtil.allocateCostForReturn(
+            sourceItem = null,
+            returnedQuantity = 4,
+            returnedNetWeight = 4.0,
+            saleEventAllocatedCost = 100_000_000L,
+            saleEventStatus = GoldItemEntity.COST_BASIS_COMPLETE,
+            saleEventQuantity = 10,
+            saleEventWeight = 10.0
+        )
+        val r2 = InventoryCostBasisUtil.allocateCostForReturn(
+            sourceItem = null,
+            returnedQuantity = 6,
+            returnedNetWeight = 6.0,
+            saleEventAllocatedCost = 100_000_000L,
+            saleEventStatus = GoldItemEntity.COST_BASIS_COMPLETE,
+            saleEventQuantity = 10,
+            saleEventWeight = 10.0
+        )
+        assertEquals(40_000_000L, r1.allocatedCost)
+        assertEquals(60_000_000L, r2.allocatedCost)
+        assertEquals(100_000_000L, r1.allocatedCost + r2.allocatedCost)
+        assertEquals(GoldItemEntity.COST_BASIS_COMPLETE, r1.status)
+        assertEquals(GoldItemEntity.COST_BASIS_COMPLETE, r2.status)
+    }
 }

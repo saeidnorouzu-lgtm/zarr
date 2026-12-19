@@ -57,13 +57,17 @@ object InventoryDormancyExportUtil {
         sb.appendLine(
             listOf(
                 "جمع بهای تمام‌شده راکد (تومان)",
-                report.dormantCostBasisToman?.toString() ?: "نامشخص",
+                report.dormantCostBasisToman?.let { amt ->
+                    if (report.hasIncompleteDormantCostData) "$amt (اطلاعات ناقص)" else amt.toString()
+                } ?: "نامشخص",
                 "درصد سرمایه راکد (بهای تمام‌شده)",
-                report.dormantCostPercent?.toString() ?: "نامشخص (داده ناقص)",
+                report.dormantCostPercent?.toString() ?: "نامشخص (اطلاعات ناقص)",
                 "جمع ارزش روز راکد (تومان)",
-                report.dormantMarketValueToman?.toString() ?: "نامشخص",
+                report.dormantMarketValueToman?.let { amt ->
+                    if (report.dormantMissingMarketCount > 0) "$amt (اطلاعات ناقص)" else amt.toString()
+                } ?: "نامشخص",
                 "درصد سرمایه راکد (ارزش روز)",
-                report.dormantMarketPercent?.toString() ?: "نامشخص (داده ناقص)"
+                report.dormantMarketPercent?.toString() ?: "نامشخص (اطلاعات ناقص)"
             ).joinToString(",") { escapeCsvCell(it) }
         )
         sb.appendLine()
@@ -238,8 +242,10 @@ object InventoryDormancyExportUtil {
                 var y = if (pageIndex == 0) {
                     canvas.drawRect(margin, 68f, rightEdge, 112f, headerBgPaint)
                     canvas.drawRect(margin, 68f, rightEdge, 112f, borderPaint)
-                    val costTxt = report.dormantCostBasisToman?.let { "${PersianFormatters.formatCurrency(it)} تومان" } ?: "نامشخص"
-                    val mktTxt = report.dormantMarketValueToman?.let { "${PersianFormatters.formatCurrency(it)} تومان" } ?: "نامشخص"
+                    val costTag = if (report.hasIncompleteDormantCostData && report.dormantCostBasisToman != null) " (اطلاعات ناقص)" else ""
+                    val mktTag = if (report.dormantMissingMarketCount > 0 && report.dormantMarketValueToman != null) " (اطلاعات ناقص)" else ""
+                    val costTxt = report.dormantCostBasisToman?.let { "${PersianFormatters.formatCurrency(it)} تومان$costTag" } ?: "نامشخص"
+                    val mktTxt = report.dormantMarketValueToman?.let { "${PersianFormatters.formatCurrency(it)} تومان$mktTag" } ?: "نامشخص"
                     val costPctTxt = InventoryDormancyUtil.formatPercentFa(report.dormantCostPercent)
                     val mktPctTxt = InventoryDormancyUtil.formatPercentFa(report.dormantMarketPercent)
                     canvas.drawText(

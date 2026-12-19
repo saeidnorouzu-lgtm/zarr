@@ -560,18 +560,24 @@ private fun DormancySummaryCard(report: InventoryDormancyReport) {
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("بهای تمام‌شده راکد", fontSize = 10.sp, color = colors.textSecondary)
+                    val costIncompleteTag = if (report.hasIncompleteDormantCostData && report.dormantCostBasisToman != null) " (اطلاعات ناقص)" else ""
                     Text(
-                        text = report.dormantCostBasisToman?.let { "${PersianFormatters.formatCurrency(it)} تومان" } ?: "نامشخص",
+                        text = report.dormantCostBasisToman?.let { "${PersianFormatters.formatCurrency(it)} تومان$costIncompleteTag" } ?: "نامشخص",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = colors.textPrimary
+                        color = if (report.hasIncompleteDormantCostData) AmberWarn else colors.textPrimary
                     )
                     Text(
                         text = if (report.dormantCostPercent != null) {
                             "سهم از قابل فروش: ${InventoryDormancyUtil.formatPercentFa(report.dormantCostPercent)}"
-                        } else if (report.sellableMissingCostCount > 0) {
-                            "درصد نامشخص (نقص ${PersianFormatters.toPersianDigits(report.sellableMissingCostCount.toString())} قلم)"
-                        } else "درصد نامشخص",
+                        } else {
+                            val reasons = buildList {
+                                if (report.sellableMissingCostCount > 0) add("نامشخص: ${PersianFormatters.toPersianDigits(report.sellableMissingCostCount.toString())}")
+                                if (report.sellablePartialCostCount > 0) add("ناقص: ${PersianFormatters.toPersianDigits(report.sellablePartialCostCount.toString())}")
+                                if (report.unknownAnchorCount > 0) add("مبنا نامشخص: ${PersianFormatters.toPersianDigits(report.unknownAnchorCount.toString())}")
+                            }
+                            if (reasons.isNotEmpty()) "درصد نامشخص (${reasons.joinToString("، ")})" else "درصد نامشخص"
+                        },
                         fontSize = 9.5.sp,
                         color = colors.textMuted
                     )
@@ -579,31 +585,40 @@ private fun DormancySummaryCard(report: InventoryDormancyReport) {
 
                 Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                     Text("ارزش روز بازار راکد", fontSize = 10.sp, color = colors.textSecondary)
+                    val marketIncompleteTag = if (report.dormantMissingMarketCount > 0 && report.dormantMarketValueToman != null) " (اطلاعات ناقص)" else ""
                     Text(
-                        text = report.dormantMarketValueToman?.let { "${PersianFormatters.formatCurrency(it)} تومان" } ?: "نامشخص",
+                        text = report.dormantMarketValueToman?.let { "${PersianFormatters.formatCurrency(it)} تومان$marketIncompleteTag" } ?: "نامشخص",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = EmeraldGlow
+                        color = if (report.dormantMissingMarketCount > 0) AmberWarn else EmeraldGlow
                     )
                     Text(
                         text = if (report.dormantMarketPercent != null) {
                             "سهم از قابل فروش: ${InventoryDormancyUtil.formatPercentFa(report.dormantMarketPercent)}"
-                        } else if (report.sellableMissingMarketCount > 0) {
-                            "درصد نامشخص (نقص نرخ ${PersianFormatters.toPersianDigits(report.sellableMissingMarketCount.toString())} قلم)"
-                        } else "درصد نامشخص",
+                        } else {
+                            val reasons = buildList {
+                                if (report.sellableMissingMarketCount > 0) add("نقص نرخ: ${PersianFormatters.toPersianDigits(report.sellableMissingMarketCount.toString())}")
+                                if (report.unknownAnchorCount > 0) add("مبنا نامشخص: ${PersianFormatters.toPersianDigits(report.unknownAnchorCount.toString())}")
+                            }
+                            if (reasons.isNotEmpty()) "درصد نامشخص (${reasons.joinToString("، ")})" else "درصد نامشخص"
+                        },
                         fontSize = 9.5.sp,
                         color = colors.textMuted
                     )
                 }
             }
 
-            if (report.dormantMissingCostCount > 0 || report.dormantMissingMarketCount > 0 ||
-                report.unknownAnchorCount > 0 || report.usesStaleMarketPrice
+            if (report.dormantMissingCostCount > 0 || report.dormantPartialCostCount > 0 ||
+                report.dormantMissingMarketCount > 0 || report.unknownAnchorCount > 0 ||
+                report.sellablePartialCostCount > 0 || report.usesStaleMarketPrice
             ) {
                 HorizontalDivider(color = AmberWarn.copy(alpha = 0.25f))
                 val warnings = buildList {
                     if (report.dormantMissingCostCount > 0) {
-                        add("${PersianFormatters.toPersianDigits(report.dormantMissingCostCount.toString())} قلم بدون بهای تمام‌شده کامل")
+                        add("${PersianFormatters.toPersianDigits(report.dormantMissingCostCount.toString())} قلم راکد با بهای نامشخص")
+                    }
+                    if (report.sellablePartialCostCount > 0) {
+                        add("${PersianFormatters.toPersianDigits(report.sellablePartialCostCount.toString())} قلم با بهای تمام‌شده ناقص")
                     }
                     if (report.dormantMissingMarketCount > 0) {
                         add("${PersianFormatters.toPersianDigits(report.dormantMissingMarketCount.toString())} قلم بدون نرخ معتبر بازار")
@@ -701,10 +716,11 @@ private fun DormantPartCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                val itemCostTag = if (item.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL) " (اطلاعات ناقص)" else ""
                 Text(
-                    text = "بها: ${record.costBasisToman?.let { "${PersianFormatters.formatCurrency(it)} ت" } ?: "نامشخص"}",
+                    text = "بها: ${record.costBasisToman?.let { "${PersianFormatters.formatCurrency(it)} ت$itemCostTag" } ?: "نامشخص"}",
                     fontSize = 11.sp,
-                    color = colors.textPrimary
+                    color = if (item.costBasisStatus == com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL) AmberWarn else colors.textPrimary
                 )
                 Text(
                     text = "بازار: ${record.marketValueToman?.let { "${PersianFormatters.formatCurrency(it)} ت" } ?: "نامشخص"}",
@@ -728,7 +744,12 @@ private fun DormantPartCard(
                         DetailLine("وزن خالص:", "${PersianFormatters.formatWeight(record.effectiveNetWeight)} گرم")
                     }
                     DetailLine("تاریخ مبنا:", "${record.anchorDateShamsi} (${record.anchorType.labelFa})")
-                    DetailLine("وضعیت بهای تمام‌شده:", item.costBasisStatus)
+                    val costStatusFa = when (item.costBasisStatus) {
+                        com.example.data.db.GoldItemEntity.COST_BASIS_COMPLETE -> "کامل"
+                        com.example.data.db.GoldItemEntity.COST_BASIS_PARTIAL -> "اطلاعات ناقص"
+                        else -> "نامشخص"
+                    }
+                    DetailLine("وضعیت بهای تمام‌شده:", costStatusFa)
                     Spacer(modifier = Modifier.height(4.dp))
                     OutlinedButton(
                         onClick = onOpenHistory,

@@ -1352,56 +1352,116 @@ class DatabaseMigrationTest {
             java.io.File("schemas/com.example.data.db.AppDatabase/36.json"),
             java.io.File("app/schemas/com.example.data.db.AppDatabase/36.json")
         ).firstOrNull { it.exists() && it.isFile }
-        assertNotNull("Expected exported Room schema JSON for version 36", v36SchemaFile)
-        val v36DbObj = org.json.JSONObject(v36SchemaFile!!.readText()).getJSONObject("database")
-        val entitiesArray = v36DbObj.getJSONArray("entities")
 
-        val v36Helper = object : SQLiteOpenHelper(context, dbName, null, 36) {
-            override fun onCreate(db: SQLiteDatabase) {
-                for (i in 0 until entitiesArray.length()) {
-                    val entityObj = entitiesArray.getJSONObject(i)
-                    val tableName = entityObj.getString("tableName")
-                    val createSql = entityObj.getString("createSql").replace("\${TABLE_NAME}", tableName)
-                    db.execSQL(createSql)
-                    val indices = entityObj.optJSONArray("indices")
-                    if (indices != null) {
-                        for (j in 0 until indices.length()) {
-                            val idxSql = indices.getJSONObject(j)
-                                .getString("createSql")
-                                .replace("\${TABLE_NAME}", tableName)
-                            db.execSQL(idxSql)
+        if (v36SchemaFile != null) {
+            val v36DbObj = org.json.JSONObject(v36SchemaFile.readText()).getJSONObject("database")
+            val entitiesArray = v36DbObj.getJSONArray("entities")
+            val v36Helper = object : SQLiteOpenHelper(context, dbName, null, 36) {
+                override fun onCreate(db: SQLiteDatabase) {
+                    for (i in 0 until entitiesArray.length()) {
+                        val entityObj = entitiesArray.getJSONObject(i)
+                        val tableName = entityObj.getString("tableName")
+                        val createSql = entityObj.getString("createSql").replace("\${TABLE_NAME}", tableName)
+                        db.execSQL(createSql)
+                        val indices = entityObj.optJSONArray("indices")
+                        if (indices != null) {
+                            for (j in 0 until indices.length()) {
+                                val idxSql = indices.getJSONObject(j)
+                                    .getString("createSql")
+                                    .replace("\${TABLE_NAME}", tableName)
+                                db.execSQL(idxSql)
+                            }
                         }
                     }
+                    db.execSQL(
+                        """
+                        INSERT INTO `inventory`
+                        (`barcode`, `title`, `goldType`, `weight`, `carat`, `stoneWeight`, `netWeight`, `wagePercent`,
+                         `wageAmount`, `purchasePricePerGram`, `status`, `createdAt`, `soldTimestamp`, `soldInvoiceNumber`,
+                         `notes`, `imageUri`, `profitPercent`, `quantity`, `accessories`, `location`, `parentId`,
+                         `meltingFee`, `burnedExpense`, `isActive`, `assayNumber`, `serialBarcodes`, `soldSerialBarcodes`)
+                        VALUES ('BR-V36-01', 'گردنبند ۱۸ عیار', 'GOLD_18K', 10.0, 750, 1.0, 9.0, 12.0, 0, 15000000,
+                                'موجود', 1750000000000, 0, '', 'یادداشت قبلی', 'img_ref_1', 7.0, 1, '500000', 'ویترین', 0,
+                                0, 0, 1, '', '', '')
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        INSERT INTO `inventory_part_events`
+                        (`itemId`, `familyId`, `barcode`, `itemTitle`, `goldType`, `eventType`, `timestamp`,
+                         `fromLocation`, `toLocation`, `fromStatus`, `toStatus`, `quantityBefore`, `quantityAfter`,
+                         `weightBefore`, `weightAfter`, `carat`, `assayNumber`, `invoiceNumber`, `relatedBatchId`,
+                         `affectedSerials`, `changeSummary`, `actorId`, `actorName`)
+                        VALUES (1, 1, 'BR-V36-01', 'گردنبند ۱۸ عیار', 'GOLD_18K', 'CREATED', 1750000000000,
+                                '', 'ویترین', '', 'موجود', 0, 1, 0.0, 9.0, 750, '', '', 0, '', 'ثبت اولیه', '', '')
+                        """.trimIndent()
+                    )
                 }
-                db.execSQL(
-                    """
-                    INSERT INTO `inventory`
-                    (`barcode`, `title`, `goldType`, `weight`, `carat`, `stoneWeight`, `netWeight`, `wagePercent`,
-                     `wageAmount`, `purchasePricePerGram`, `status`, `createdAt`, `soldTimestamp`, `soldInvoiceNumber`,
-                     `notes`, `imageUri`, `profitPercent`, `quantity`, `accessories`, `location`, `parentId`,
-                     `meltingFee`, `burnedExpense`, `isActive`, `assayNumber`, `serialBarcodes`, `soldSerialBarcodes`)
-                    VALUES ('BR-V36-01', 'گردنبند ۱۸ عیار', 'GOLD_18K', 10.0, 750, 1.0, 9.0, 12.0, 0, 15000000,
-                            'موجود', 1750000000000, 0, '', 'یادداشت قبلی', 'img_ref_1', 7.0, 1, '500000', 'ویترین', 0,
-                            0, 0, 1, '', '', '')
-                    """.trimIndent()
-                )
-                db.execSQL(
-                    """
-                    INSERT INTO `inventory_part_events`
-                    (`itemId`, `familyId`, `barcode`, `itemTitle`, `goldType`, `eventType`, `timestamp`,
-                     `fromLocation`, `toLocation`, `fromStatus`, `toStatus`, `quantityBefore`, `quantityAfter`,
-                     `weightBefore`, `weightAfter`, `carat`, `assayNumber`, `invoiceNumber`, `relatedBatchId`,
-                     `affectedSerials`, `changeSummary`, `actorId`, `actorName`)
-                    VALUES (1, 1, 'BR-V36-01', 'گردنبند ۱۸ عیار', 'GOLD_18K', 'CREATED', 1750000000000,
-                            '', 'ویترین', '', 'موجود', 0, 1, 0.0, 9.0, 750, '', '', 0, '', 'ثبت اولیه', '', '')
-                    """.trimIndent()
-                )
-            }
 
-            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+            }
+            v36Helper.writableDatabase.close()
+            v36Helper.close()
+        } else {
+            val v35SchemaFile = listOf(
+                java.io.File("schemas/com.example.data.db.AppDatabase/35.json"),
+                java.io.File("app/schemas/com.example.data.db.AppDatabase/35.json")
+            ).firstOrNull { it.exists() && it.isFile }
+            assertNotNull("Expected exported Room schema JSON for version 35 or 36", v35SchemaFile)
+            val v35DbObj = org.json.JSONObject(v35SchemaFile!!.readText()).getJSONObject("database")
+            val entitiesArray = v35DbObj.getJSONArray("entities")
+            val config = androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(36) {
+                    override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        for (i in 0 until entitiesArray.length()) {
+                            val entityObj = entitiesArray.getJSONObject(i)
+                            val tableName = entityObj.getString("tableName")
+                            val createSql = entityObj.getString("createSql").replace("\${TABLE_NAME}", tableName)
+                            db.execSQL(createSql)
+                            val indices = entityObj.optJSONArray("indices")
+                            if (indices != null) {
+                                for (j in 0 until indices.length()) {
+                                    val idxSql = indices.getJSONObject(j)
+                                        .getString("createSql")
+                                        .replace("\${TABLE_NAME}", tableName)
+                                    db.execSQL(idxSql)
+                                }
+                            }
+                        }
+                        AppDatabase.MIGRATION_35_36.migrate(db)
+                        db.execSQL(
+                            """
+                            INSERT INTO `inventory`
+                            (`barcode`, `title`, `goldType`, `weight`, `carat`, `stoneWeight`, `netWeight`, `wagePercent`,
+                             `wageAmount`, `purchasePricePerGram`, `status`, `createdAt`, `soldTimestamp`, `soldInvoiceNumber`,
+                             `notes`, `imageUri`, `profitPercent`, `quantity`, `accessories`, `location`, `parentId`,
+                             `meltingFee`, `burnedExpense`, `isActive`, `assayNumber`, `serialBarcodes`, `soldSerialBarcodes`)
+                            VALUES ('BR-V36-01', 'گردنبند ۱۸ عیار', 'GOLD_18K', 10.0, 750, 1.0, 9.0, 12.0, 0, 15000000,
+                                    'موجود', 1750000000000, 0, '', 'یادداشت قبلی', 'img_ref_1', 7.0, 1, '500000', 'ویترین', 0,
+                                    0, 0, 1, '', '', '')
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO `inventory_part_events`
+                            (`itemId`, `familyId`, `barcode`, `itemTitle`, `goldType`, `eventType`, `timestamp`,
+                             `fromLocation`, `toLocation`, `fromStatus`, `toStatus`, `quantityBefore`, `quantityAfter`,
+                             `weightBefore`, `weightAfter`, `carat`, `assayNumber`, `invoiceNumber`, `relatedBatchId`,
+                             `affectedSerials`, `changeSummary`, `actorId`, `actorName`)
+                            VALUES (1, 1, 'BR-V36-01', 'گردنبند ۱۸ عیار', 'GOLD_18K', 'CREATED', 1750000000000,
+                                    '', 'ویترین', '', 'موجود', 0, 1, 0.0, 9.0, 750, '', '', 0, '', 'ثبت اولیه', '', '')
+                            """.trimIndent()
+                        )
+                    }
+
+                    override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+            val helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(config)
+            helper.writableDatabase.close()
+            helper.close()
         }
-        v36Helper.writableDatabase.close()
-        v36Helper.close()
 
         val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
             .addMigrations(*AppDatabase.ALL_MIGRATIONS)
